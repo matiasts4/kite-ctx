@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kite-exec",
+    "crates/kite-graph",
+    "crates/kite-ctx",
+    "crates/kite-cli-core",
+    "crates/kite-ctx-cli",
+]
+default-members = ["crates/kite-ctx-cli"]
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
