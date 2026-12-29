@@ -8,7 +8,7 @@
 
 [![Release](https://img.shields.io/github/v/release/matiasts4/kite-ctx?style=flat&color=2563eb&label=release)](https://github.com/matiasts4/kite-ctx/releases/latest)
 [![CI](https://github.com/matiasts4/kite-ctx/actions/workflows/ci.yml/badge.svg)](https://github.com/matiasts4/kite-ctx/actions/workflows/ci.yml)
-![Tokens Saved](https://img.shields.io/badge/tokens--89.5%25-16a34a?style=flat)
+![Tokens Saved](https://img.shields.io/badge/tokens---89.5%25-16a34a?style=flat)
 ![Lossless Recall](https://img.shields.io/badge/recall-100%25%20lossless-16a34a?style=flat)
 ![Runtime](https://img.shields.io/badge/runtime-Zero%20Python%20%2F%20ML-d97706?style=flat)
 [![License](https://img.shields.io/badge/license-Apache--2.0-475569?style=flat)](LICENSE)
