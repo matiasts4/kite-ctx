@@ -1,0 +1,13 @@
+Package {
+    name: "kite-ctx"
+    version: "0.1.0"
+    entry: "kite_ctx.cli.main"
+    deps: [
+        Dep { name: "kite_ctx.core" }
+        Dep { name: "kite_ctx.store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "kite_ctx.protocol" }
+        Dep { name: "kite_ctx.graph", caps: [.Random] }
+        Dep { name: "kite_ctx.runtime", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

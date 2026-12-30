@@ -1,0 +1,325 @@
+namespace kite_ctx.runtime.capsule
+
+priv fn make_math_body_v1() -> str {
+    "pub fn compute_total(x: i32) -> i32 {\n    let a = x + 1;\n    let b = a * 2;\n    let c = b + 3;\n    let d = c * 4;\n    let e = d + 5;\n    let f = e + 6;\n    let g = f * 2;\n    let h = g + 7;\n    let i = h + 8;\n    let j = i + 9;\n    let k = j + 10;\n    k\n}"
+}
+
+priv fn make_math_body_v2() -> str {
+    "pub fn compute_total(x: i32) -> i32 {\n    let a = x + 1;\n    let b = a * 2;\n    let c = b + 99;\n    let d = c * 4;\n    let e = d + 5;\n    let f = e + 6;\n    let g = f * 2;\n    let h = g + 7;\n    let i = h + 8;\n    let j = i + 9;\n    let k = j + 10;\n    k\n}"
+}
+
+priv fn make_math_snapshot(root: str, hash: str) -> GraphSnapshot {
+    let hit = SymbolHit {
+        sym_id: 1u32
+        rel_path: "src/math.rs"
+        name: "compute_total"
+        fqn: "math::compute_total"
+        kind: "fn"
+        start_line: 1u32
+        end_line: 14u32
+        sig_end_line: 1u32
+        body_blake3: hash.clone()
+        sig_blake3: "sig-compute-total"
+        is_exported: true
+        is_test: false
+        score: 100.0
+    }
+    let nr = NeighborRef {
+        sym_id: 2u32
+        rel_path: "src/math_test.rs"
+        fqn: "math_test::test_compute_total"
+        start_line: 2u32
+        sig_end_line: 2u32
+        direction: "in"
+        edge_kind: "calls"
+    }
+    let n_map: Map<u32, Vec<NeighborRef>> = Map.new<u32, Vec<NeighborRef>>()
+    n_map.insert(1u32, [move nr])
+    GraphSnapshot {
+        base_root: root.clone()
+        symbols: [move hit]
+        neighbors: move n_map
+        paths: [CallPath { from_fqn: "math_test::test_compute_total", edge_kind: "calls", to_fqn: "math::compute_total" }]
+        impact_nodes: [ImpactNode { depth: 1u32, via_edge: "calls", fqn: "math_test::test_compute_total", rel_path: "src/math_test.rs" }]
+        affected_tests: [AffectedTest { rel_path: "src/math_test.rs", reason: "imports src/math.rs" }]
+        stats: GraphStats {
+            files: 2u64
+            symbols: 2u64
+            edges: 1u64
+            approx_ram_bytes: 1024u64
+            last_disk_bytes: 512u64
+            incremental_updates: 0u64
+        }
+    }
+}
+
+priv layer MockGraphV1: GraphQueryProvider {
+    fn open_or_build(base_root: str) -> GraphSnapshot fails { kite_ctx.core.CtxError } {
+        make_math_snapshot(base_root, "hash-v1")
+    }
+    fn update_file(base_root: str, _rel_path: str) -> Option<GraphSnapshot> fails { kite_ctx.core.CtxError } {
+        let snap = make_math_snapshot(base_root, "hash-v2")
+        snap.stats.incremental_updates = 1u64
+        .Some(move snap)
+    }
+    fn save_snapshot(_base_root: str, _snapshot_path: str) fails { kite_ctx.core.CtxError } {
+        ()
+    }
+    fn read_lines(_root: str, rel_path: str, _start_line: u32, end_line: u32) -> str {
+        if rel_path == "src/math_test.rs" {
+            "fn test_compute_total() {"
+        } else if end_line <= 1u32 {
+            "pub fn compute_total(x: i32) -> i32 {"
+        } else {
+            make_math_body_v1()
+        }
+    }
+    fn parse_overlay(_slot_root: str, rel_path: str) -> SlotFileOverlay {
+        let sym = SymbolHit {
+            sym_id: overlay_sym_id(rel_path, 0u32)
+            rel_path: rel_path.clone()
+            name: "overlay_helper"
+            fqn: "overlay::overlay_helper"
+            kind: "fn"
+            start_line: 1u32
+            end_line: 3u32
+            sig_end_line: 1u32
+            body_blake3: "hash-ov"
+            sig_blake3: "sig-ov"
+            is_exported: true
+            is_test: false
+            score: 1.0
+        }
+        SlotFileOverlay {
+            mtime_ns: 100u64
+            size_bytes: 64u64
+            deleted: false
+            symbols: [move sym]
+        }
+    }
+    fn git_dirty_files(_root: str) -> Option<Vec<str>> {
+        .Some(["src/math.rs"])
+    }
+    fn git_diff_for_files(_root: str, _files: [str]) -> Option<str> {
+        .Some("@@ -4 +4 @@\n-    let c = b + 3;\n+    let c = b + 99;")
+    }
+}
+
+priv layer MockGraphV2: GraphQueryProvider {
+    fn open_or_build(base_root: str) -> GraphSnapshot fails { kite_ctx.core.CtxError } {
+        make_math_snapshot(base_root, "hash-v2")
+    }
+    fn update_file(base_root: str, _rel_path: str) -> Option<GraphSnapshot> fails { kite_ctx.core.CtxError } {
+        let snap = make_math_snapshot(base_root, "hash-v2")
+        snap.stats.incremental_updates = 1u64
+        .Some(move snap)
+    }
+    fn save_snapshot(_base_root: str, _snapshot_path: str) fails { kite_ctx.core.CtxError } {
+        ()
+    }
+    fn read_lines(_root: str, rel_path: str, _start_line: u32, end_line: u32) -> str {
+        if rel_path == "src/math_test.rs" {
+            "fn test_compute_total() {"
+        } else if end_line <= 1u32 {
+            "pub fn compute_total(x: i32) -> i32 {"
+        } else {
+            make_math_body_v2()
+        }
+    }
+    fn parse_overlay(_slot_root: str, _rel_path: str) -> SlotFileOverlay {
+        SlotFileOverlay {
+            mtime_ns: 200u64
+            size_bytes: 0u64
+            deleted: true
+            symbols: []
+        }
+    }
+    fn git_dirty_files(_root: str) -> Option<Vec<str>> {
+        .Some(["src/math.rs"])
+    }
+    fn git_diff_for_files(_root: str, _files: [str]) -> Option<str> {
+        .Some("@@ -4 +4 @@\n-    let c = b + 3;\n+    let c = b + 99;")
+    }
+}
+
+test "capsule_budget_clamp_constants" {
+    std.test.assert_eq("default", clamp_budget(.None), DEFAULT_CAPSULE_BUDGET_TOKENS)
+    std.test.assert_eq("min", clamp_budget(.Some(10u64)), MIN_CAPSULE_BUDGET_TOKENS)
+    std.test.assert_eq("max", clamp_budget(.Some(99_999u64)), MAX_CAPSULE_BUDGET_TOKENS)
+    std.test.assert_eq("mid", clamp_budget(.Some(1_500u64)), 1_500u64)
+}
+
+test "graph_pool_lru_eviction_and_slot_overlays" {
+    provide { GraphQueryProvider = MockGraphV1 } {
+        let pool = GraphPool.new(2u64)
+        let _v1 = pool.get_or_open_view("/repo/one")?
+        let _v2 = pool.get_or_open_view("/repo/two")?
+        std.test.assert_eq("len_2", pool.len(), 2u64)
+        std.test.assert_eq("evict_0", pool.eviction_count(), 0u64)
+
+        // Touch /repo/one so /repo/two becomes LRU
+        let _v1b = pool.get_or_open_view("/repo/one")?
+        // Open /repo/three -> evicts /repo/two
+        let _v3 = pool.get_or_open_view("/repo/three")?
+        std.test.assert_eq("len_still_2", pool.len(), 2u64)
+        std.test.assert_eq("evict_1", pool.eviction_count(), 1u64)
+
+        let stats = pool.pool_stats()
+        std.test.assert_eq("stats_len", stats.len(), 2u64)
+        assert stats[0u64].root == "/repo/one"
+        assert stats[1u64].root == "/repo/three"
+
+        // Slot overlay adds symbol without mutating base graph
+        let patched = pool.notify_slot_file_changed("/repo/one", "/repo/one-slot-a", "src/extra.rs")
+        assert patched
+        let slot_view = pool.get_or_open_slot_view("/repo/one", "/repo/one-slot-a")?
+        std.test.assert_eq("overlay_count", slot_view.overlay_file_count(), 1u64)
+        let ov_hits = slot_view.search_symbols("overlay_helper", 5u64)
+        std.test.assert_eq("ov_hits", ov_hits.len(), 1u64)
+        assert (ov_hits[0u64].sym_id & OVERLAY_SYM_BIT) != 0u32
+        // Base view stays untouched
+        let base_view = pool.get_or_open_view("/repo/one")?
+        std.test.assert_eq("base_no_overlay", base_view.overlay_file_count(), 0u64)
+        std.test.assert_eq("base_no_helper", base_view.search_symbols("overlay_helper", 5u64).len(), 0u64)
+    }
+}
+
+test "capsule_turn1_full_turn2_stub_and_turn3_diff_plus_queries" {
+    let pool = GraphPool.new(2u64)
+    let epistemic = CapsuleEpistemicCache.new()
+
+    provide { GraphQueryProvider = MockGraphV1, kite_ctx.core.CcrSink = kite_ctx.core.PureHashCcrSink } {
+        // Turn 1: full body + git diff + affected tests
+        let r1 = compile_context_capsule(
+            mut pool,
+            CapsuleRequest {
+                cwd: "/repo/math"
+                query: "compute_total"
+                symbols: .None
+                files: .None
+                budget_tokens: .Some(1_200u64)
+                session_id: .Some("cap-s1")
+                parent_session_id: .None
+                swarm_id: .None
+                include_tests: .Some(true)
+                include_git_diff: .Some(true)
+                fresh: .Some(false)
+            },
+            mut epistemic,
+        )?
+        assert r1.focal_count >= 1u64
+        std.test.assert_eq("r1_stubbed", r1.stubbed_count, 0u64)
+        assert r1.text.contains("let c = b + 3;")
+        assert r1.text.contains("## Recent Git Diff")
+        assert r1.delivered_tokens <= 1_200u64
+        std.test.assert_eq("r1_tests", r1.affected_tests.len(), 1u64)
+
+        // Turn 2: unchanged -> epistemic stub
+        let r2 = compile_context_capsule(
+            mut pool,
+            CapsuleRequest {
+                cwd: "/repo/math"
+                query: "compute_total"
+                symbols: .None
+                files: .None
+                budget_tokens: .Some(1_200u64)
+                session_id: .Some("cap-s1")
+                parent_session_id: .None
+                swarm_id: .None
+                include_tests: .Some(true)
+                include_git_diff: .Some(false)
+                fresh: .Some(false)
+            },
+            mut epistemic,
+        )?
+        assert r2.stubbed_count >= 1u64
+        assert r2.text.contains("[Seen, unchanged:")
+
+        // Explore
+        let exp = execute_graph_explore(
+            mut pool,
+            GraphExploreRequest {
+                cwd: "/repo/math"
+                query: "compute_total"
+                limit: .Some(5u64)
+                budget_tokens: .Some(1_000u64)
+                session_id: .None
+                swarm_id: .None
+                fresh: .Some(true)
+            },
+            mut epistemic,
+        )?
+        assert !exp.symbols.is_empty()
+        assert exp.text.contains("## Paths")
+
+        // Impact
+        let imp = execute_graph_impact(
+            mut pool,
+            GraphImpactRequest {
+                cwd: "/repo/math"
+                target: "compute_total"
+                max_depth: .Some(3u64)
+                limit: .Some(16u64)
+            },
+        )?
+        assert imp.text.contains("Impact for `compute_total`")
+        assert !imp.affected_tests.is_empty()
+
+        // Affected
+        let aff = execute_graph_affected(
+            mut pool,
+            GraphAffectedRequest {
+                cwd: "/repo/math"
+                files: .Some(["src/math.rs"])
+                limit: .Some(16u64)
+            },
+        )?
+        std.test.assert_eq("aff_files", aff.changed_files.len(), 1u64)
+        assert aff.changed_files[0u64] == "src/math.rs"
+        assert !aff.affected_tests.is_empty()
+    }
+
+    // Turn 3: edit file & notify pool -> compact SymbolDiff
+    provide { GraphQueryProvider = MockGraphV2, kite_ctx.core.CcrSink = kite_ctx.core.PureHashCcrSink } {
+        let changed = pool.notify_file_changed("/repo/math", "src/math.rs")?
+        assert changed
+        let r3 = compile_context_capsule(
+            mut pool,
+            CapsuleRequest {
+                cwd: "/repo/math"
+                query: "compute_total"
+                symbols: .None
+                files: .None
+                budget_tokens: .Some(1_200u64)
+                session_id: .Some("cap-s1")
+                parent_session_id: .None
+                swarm_id: .None
+                include_tests: .Some(true)
+                include_git_diff: .Some(false)
+                fresh: .Some(false)
+            },
+            mut epistemic,
+        )?
+        assert r3.diffed_count >= 1u64
+        assert r3.text.contains("+     let c = b + 99;")
+    }
+}
+
+test "capsule_pack_under_budget_spills_overflow_to_ccr" {
+    provide { kite_ctx.core.CcrSink = kite_ctx.core.PureHashCcrSink } {
+        let big = ""
+        let i: u64 = 0u64
+        while i < 80u64 {
+            big.push("line ${i} payload for overflow budget test\n")
+            i += 1u64
+        }
+        let sections: Vec<(str, str)> = [
+            ("Focal Symbols", big),
+            ("Affected Tests", "- src/math_test.rs (direct)"),
+        ]
+        let (packed, ccr_opt) = pack_under_budget(sections.view_of(), MIN_CAPSULE_BUDGET_TOKENS, "graph_capsule")
+        assert ccr_opt is .Some(_)
+        assert kite_ctx.core.estimate_tokens(packed) <= MIN_CAPSULE_BUDGET_TOKENS
+        assert packed.contains("<<ccr:")
+    }
+}

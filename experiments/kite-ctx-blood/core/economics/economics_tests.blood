@@ -1,0 +1,382 @@
+namespace kite_ctx.core.economics
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+priv fn assert_close(label: str, got: f64, want: f64, eps: f64) needs { std.test.Asserts } {
+    if abs_f64(got - want) >= eps {
+        std.r#test.fail_msg("${label}: got ${got}, want ${want}")
+    }
+}
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos + needle.len() <= haystack.len() {
+        let hit: Option<u64> = try {
+            .Some(haystack.find_from(needle, pos)?)
+        } catch {
+            NotFound => .None
+        }
+        let .Some(idx) = hit else {
+            break
+        }
+        count += 1u64
+        pos = idx + needle.len()
+    }
+    count
+}
+
+priv fn char_len(s: str) -> u64 {
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    let n = s.len()
+    while pos < n {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        count += 1u64
+    }
+    count
+}
+
+priv fn mk_turn(role: str, text: str, tool_calls: Vec<EpisodeToolCall>, is_error: bool) -> EpisodeTurnInput {
+    EpisodeTurnInput {
+        role: role.clone()
+        text: text.clone()
+        tool_calls: tool_calls.clone()
+        is_error: is_error
+    }
+}
+
+priv fn mk_tool(name: str, args: str, output: str, is_error: bool) -> EpisodeToolCall {
+    EpisodeToolCall {
+        name: name.clone()
+        args_summary: args.clone()
+        output: output.clone()
+        is_error: is_error
+    }
+}
+
+priv fn repeat_str(s: str, times: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * times)
+    let i: u64 = 0u64
+    while i < times {
+        out.push_str(s)
+        i += 1u64
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed => ""
+    }
+}
+
+// ── pricing tests ────────────────────────────────────────────────────────────
+
+test "pricing computes cache weighted rate below uncached" {
+    let profiles = default_pricing_profiles()
+    let neon = resolve_pricing_from_rows(profiles, "gemini-4-neon")
+    let uncached = neon.input_usd_per_1m / 1_000_000.0
+    let weighted = weighted_input_usd_per_token(neon, DEFAULT_CACHED_CONTEXT_SHARE)
+    assert weighted > 0.0
+    assert weighted < uncached
+    // 0.20 * 2.50 + 0.80 * 0.25 = 0.50 + 0.20 = 0.70 / 1M
+    assert_close("neon weighted 1M", weighted * 1_000_000.0, 0.70, 0.000001)
+}
+
+test "pricing normalizes provider prefix and variant" {
+    std.r#test.assert_eq("haiku", normalize_model_id("anthropic/claude-haiku-4.5:nitro"), "claude-haiku-4.5")
+    std.r#test.assert_eq("gemini", normalize_model_id("  openrouter/google/gemini-4-pro:floor  "), "gemini-4-pro")
+    std.r#test.assert_eq("gpt", normalize_model_id("GPT-6.1"), "gpt-6.1")
+    std.r#test.assert_eq("empty", normalize_model_id("   "), "")
+}
+
+test "pricing resolves effective weights for tiers" {
+    let (fable_w, fable_by) = resolve_effective_weights(.Some("anthropic/claude-fable-5:nitro"))
+    std.r#test.assert_eq("fable by", fable_by.as_str(), "exact")
+    assert_close("fable cache_read", fable_w.cache_read, 0.025, 0.0000001)
+    assert_close("fable write_5m", fable_w.cache_write_5m, 1.25, 0.0000001)
+    assert_close("fable write_1h", fable_w.cache_write_1h, 2.0, 0.0000001)
+    assert_close("fable output", fable_w.output, 5.0, 0.0000001)
+
+    let (opus_w, opus_by) = resolve_effective_weights(.Some("claude-opus-5-5-20260101"))
+    std.r#test.assert_eq("opus by", opus_by.as_str(), "family")
+    assert_close("opus cache_read", opus_w.cache_read, 0.05, 0.0000001)
+    assert_close("opus write_5m", opus_w.cache_write_5m, 1.25, 0.0000001)
+    assert_close("opus write_1h", opus_w.cache_write_1h, 2.0, 0.0000001)
+
+    let (gem_w, gem_by) = resolve_effective_weights(.Some("gemini-4-pro"))
+    std.r#test.assert_eq("gem by", gem_by.as_str(), "exact")
+    assert_close("gem cache_read", gem_w.cache_read, 0.05, 0.0000001)
+    assert_close("gem output", gem_w.output, 6.0, 0.0000001)
+
+    let (gpt6_w, gpt6_by) = resolve_effective_weights(.Some("openai/gpt-6.1-turbo"))
+    std.r#test.assert_eq("gpt6 by", gpt6_by.as_str(), "family")
+    assert_close("gpt6 cache_read", gpt6_w.cache_read, 0.05, 0.0000001)
+    assert_close("gpt6 write_5m", gpt6_w.cache_write_5m, 1.25, 0.0000001)
+
+    let (haiku_w, haiku_by) = resolve_effective_weights(.Some("anthropic/claude-haiku-4.5:nitro"))
+    std.r#test.assert_eq("haiku by", haiku_by.as_str(), "exact")
+    assert_close("haiku cache_read", haiku_w.cache_read, 0.10, 0.0000001)
+
+    let (fb_w, fb_by) = resolve_effective_weights(.Some("local-custom-llm-7b"))
+    std.r#test.assert_eq("fb by", fb_by.as_str(), "fallback")
+    assert_close("fb cache_read", fb_w.cache_read, 0.10, 0.0000001)
+
+    let (_, none_by) = resolve_effective_weights(.None)
+    std.r#test.assert_eq("none by", none_by.as_str(), "fallback")
+}
+
+test "pricing computes effective tokens across cache tiers" {
+    let (weights, _) = resolve_effective_weights(.Some("claude-fable-5"))
+    let eff = effective_tokens_for_weights(1_000u64, 40_000u64, 2_000u64, 1_000u64, 500u64, weights)
+    // 1000 + 1000 + 2500 + 2000 + 2500 = 9000
+    assert_close("effective tokens", eff, 9_000.0, 0.000001)
+}
+
+test "pricing cache read factor for model" {
+    assert_close("sonnet factor", cache_read_factor_for_model("sonnet"), 0.10, 0.000001)
+    assert_close("gemini neon factor", cache_read_factor_for_model("gemini-4-neon"), 0.10, 0.000001)
+    assert_close("fable clamped floor", cache_read_factor_for_model("claude-fable-5"), 0.05, 0.000001)
+}
+
+// ── kv_aligner_core tests ────────────────────────────────────────────────────
+
+test "kv detects uuid and iso timestamp" {
+    let prompt = "You are Kite. Session 550e8400-e29b-41d4-a716-446655440000 started at 2026-11-18T01:30:00Z."
+    let findings = scan_volatile_tokens(prompt)
+    std.r#test.assert_eq("findings count", findings.len(), 2u64)
+    assert findings[0u64].category == .Uuid
+    assert findings[1u64].category == .IsoTimestamp
+}
+
+test "kv detects spanish and english relative timestamps" {
+    let clean = "You are Argos, concise voice assistant. Respond in JSON."
+    std.r#test.assert_eq("clean count", scan_volatile_tokens(clean).len(), 0u64)
+
+    let dirty = "Context updated hace 5s, last build hace 12 min, agent ping 5m ago, sync 30s ago."
+    let findings = scan_volatile_tokens(dirty)
+    std.r#test.assert_eq("dirty count", findings.len(), 4u64)
+    assert findings[0u64].category == .RelativeTimestamp
+    std.r#test.assert_eq("m0", findings[0u64].matched, "hace 5s")
+    std.r#test.assert_eq("m1", findings[1u64].matched, "hace 12 min")
+    std.r#test.assert_eq("m2", findings[2u64].matched, "5m ago")
+    std.r#test.assert_eq("m3", findings[3u64].matched, "30s ago")
+}
+
+test "kv detects dom volatile attrs" {
+    let dirty = "Element :r1a: id=\"mui-4281\" src=\"/app.tsx?t=1732741234567\" csrf_token=AbCdEf123456 nonce=\"n98765432\""
+    let findings = scan_volatile_tokens(dirty)
+    let dom_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < findings.len() {
+        if findings[i].category == .DomVolatileAttr {
+            dom_count += 1u64
+        }
+        i += 1u64
+    }
+    std.r#test.assert_eq("dom findings", dom_count, 5u64)
+}
+
+test "kv detects jwt and hex hash" {
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    let hash = "0123456789abcdef0123456789abcdef"
+    let prompt = "Bearer ${jwt} digest=${hash}"
+    let findings = scan_volatile_tokens(prompt)
+    std.r#test.assert_eq("jwt+hash count", findings.len(), 2u64)
+    assert findings[0u64].category == .JwtToken
+    assert findings[1u64].category == .HexHash
+}
+
+test "kv evaluate net cost warm vs expired" {
+    let warm = evaluate_net_cost("anthropic", 500u64, 20_000u64, 3u64, 10.0)
+    assert !warm.allow_mutation
+    assert warm.p_alive > 0.9
+
+    let expired = evaluate_net_cost("anthropic", 500u64, 20_000u64, 3u64, 400.0)
+    assert expired.allow_mutation
+    assert_close("expired p_alive", expired.p_alive, 0.0, 0.000001)
+    assert_close("expired penalty", expired.penalty, 0.0, 0.000001)
+
+    let openai = CacheEconomics.for_provider("openai")
+    std.r#test.assert_eq("openai provider", openai.provider, "openai")
+    assert_close("openai ttl", openai.ttl_secs, 600.0, 0.000001)
+}
+
+// ── trajectory_distiller tests ───────────────────────────────────────────────
+
+test "distiller detects english and spanish corrections" {
+    let positives: Vec<str> = [
+        "No, actually use cargo check instead of cargo build.",
+        "Please don't do that again.",
+        "Use ripgrep instead of grep.",
+        "Never do a force push on shared branches.",
+        "Por favor corrige el import en ese módulo.",
+        "En vez de editar el archivo raíz, crea uno nuevo.",
+        "No hagas eso sin ejecutar pruebas primero.",
+        "Siempre usa hidden_command en Windows.",
+        "Prefiero que devuelvas un Result explícito.",
+        "No,\n  en realidad quiero que mantengas el orden.",
+    ]
+    let i: u64 = 0u64
+    while i < positives.len() {
+        if !detect_user_correction(positives[i]) {
+            std.r#test.fail_msg("expected correction cue in: ${positives[i]}")
+        }
+        i += 1u64
+    }
+
+    let negatives: Vec<str> = [
+        "",
+        "   ",
+        "Looks great, ship it!",
+        "Everything passed with 0 errors.",
+        "No problem, continue with the next module.",
+        "That actually worked cleanly.",
+        "Don't worry about that warning.",
+        "Todo salió bien, gracias.",
+    ]
+    let j: u64 = 0u64
+    while j < negatives.len() {
+        if detect_user_correction(negatives[j]) {
+            std.r#test.fail_msg("unexpected correction cue in: ${negatives[j]}")
+        }
+        j += 1u64
+    }
+}
+
+test "distiller renders paired tool calls and crushes json" {
+    let items: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 12u64 {
+        items.push("{\"id\":${i},\"service\":\"kite-ctx-worker-service\",\"status\":\"healthy\"}")
+        i += 1u64
+    }
+    let json_joined = std.text.join(items, ",")
+    let json_out = "[${json_joined}]"
+
+    let turns: Vec<EpisodeTurnInput> = [
+        mk_turn("user", "Inspect cluster status", [], false),
+        mk_turn("assistant", "Checking cluster nodes.", [mk_tool("cluster_status", "env=prod", json_out, false)], false),
+    ]
+    let skills: Vec<str> = ["ops-check", "ops-check"]
+    let distilled = distill_trajectory(turns, skills, 0u64)
+
+    assert !distilled.truncated
+    std.r#test.assert_eq("total tool calls", distilled.total_tool_calls, 1u64)
+    std.r#test.assert_eq("error recoveries", distilled.error_recoveries, 0u64)
+    std.r#test.assert_eq("skills len", distilled.viewed_skills.len(), 1u64)
+    std.r#test.assert_eq("skill0", distilled.viewed_skills[0u64], "ops-check")
+    assert !distilled.user_correction_detected
+    assert distilled.text.contains("viewed_skills: ops-check")
+    assert distilled.text.contains("<tool_call name=\"cluster_status\">env=prod</tool_call>")
+    assert distilled.text.contains("<tool_result name=\"cluster_status\" ok=\"true\">")
+    assert distilled.text.contains("</tool_result>")
+    assert distilled.text.contains("[12]{id:int,service:str,status:str}")
+}
+
+test "distiller enforces 6000 char cap and preserves recovery pair" {
+    let turns: Vec<EpisodeTurnInput> = [
+        mk_turn("user", "Fix the failing compilation and verify tests.", [], false),
+        mk_turn(
+            "assistant",
+            "Running initial check.",
+            [
+                mk_tool("shell", "cargo check --bin kite-code", "error[E0425]: cannot find value `missing_ident` in this scope", true),
+                mk_tool("shell", "cargo check -p kite-ctx", "Finished dev [unoptimized + debuginfo] target(s) in 0.8s", false),
+            ],
+            false,
+        ),
+    ]
+
+    let noisy_payload = repeat_str("verbose diagnostic line áéíóú 🚀 payload segment\n", 45u64)
+    let i: u64 = 0u64
+    while i < 14u64 {
+        turns.push(mk_turn(
+            "assistant",
+            "Routine inspection step ${i} with extra context.",
+            [mk_tool("read_logs", "step=${i}", "step=${i}\n${noisy_payload}", false)],
+            false,
+        ))
+        i += 1u64
+    }
+    turns.push(mk_turn("user", "No, actually keep only the minimal diff.", [], false))
+
+    let distilled = distill_trajectory(turns, ["rust-debug"], 0u64)
+    assert distilled.truncated
+    let clen = char_len(distilled.text)
+    if clen > DEFAULT_DISTILLED_EPISODE_MAX_CHARS {
+        std.r#test.fail_msg("expected <= ${DEFAULT_DISTILLED_EPISODE_MAX_CHARS}, got ${clen}")
+    }
+    std.r#test.assert_eq("total tool calls", distilled.total_tool_calls, 16u64)
+    std.r#test.assert_eq("error recoveries", distilled.error_recoveries, 1u64)
+    assert distilled.user_correction_detected
+
+    assert distilled.text.contains("cannot find value `missing_ident`")
+    assert distilled.text.contains("ok=\"false\"")
+    assert distilled.text.contains("Finished dev")
+    assert distilled.text.contains("ok=\"true\"")
+    assert distilled.text.contains("No, actually keep only the minimal diff.")
+
+    let open_calls = count_occurrences(distilled.text, "<tool_call ")
+    let close_calls = count_occurrences(distilled.text, "</tool_call>")
+    let open_results = count_occurrences(distilled.text, "<tool_result ")
+    let close_results = count_occurrences(distilled.text, "</tool_result>")
+    std.r#test.assert_eq("calls paired", open_calls, close_calls)
+    std.r#test.assert_eq("results paired", open_results, close_results)
+    std.r#test.assert_eq("calls == results", open_calls, open_results)
+    assert open_calls >= 2u64
+}
+
+test "distiller counts multiple recoveries and escapes closing tags" {
+    let turns: Vec<EpisodeTurnInput> = [
+        mk_turn(
+            "assistant",
+            "Step 1",
+            [
+                mk_tool("cmd", "a", "boom </tool_result>", true),
+                mk_tool("cmd", "b", "still failing", true),
+                mk_tool("cmd", "c", "recovered once", false),
+            ],
+            false,
+        ),
+        mk_turn("assistant", "Step 2", [mk_tool("cmd", "d", "second failure", true)], true),
+        mk_turn("user", "Try again with --all", [], false),
+        mk_turn("assistant", "Step 3", [mk_tool("cmd", "e", "recovered twice", false)], false),
+    ]
+    let distilled = distill_trajectory(turns, [], 6_000u64)
+    std.r#test.assert_eq("tool calls", distilled.total_tool_calls, 5u64)
+    std.r#test.assert_eq("recoveries", distilled.error_recoveries, 2u64)
+    assert !distilled.user_correction_detected
+    assert !distilled.text.contains("boom </tool_result>")
+    std.r#test.assert_eq(
+        "results balanced",
+        count_occurrences(distilled.text, "<tool_result "),
+        count_occurrences(distilled.text, "</tool_result>"),
+    )
+}
+
+test "distiller ignores assistant only correction phrases" {
+    let turns: Vec<EpisodeTurnInput> = [
+        mk_turn("user", "Refactor the parser module.", [], false),
+        mk_turn("assistant", "Instead of mutating in place, I returned a new struct and never do unsafe casts.", [], false),
+    ]
+    let distilled = distill_trajectory(turns, [], 0u64)
+    assert !distilled.user_correction_detected
+}
+
+test "distiller enforces tight multibyte char budget" {
+    let turns: Vec<EpisodeTurnInput> = [
+        mk_turn("assistant", "Multibyte test 🚀🔥日本", [mk_tool("echo", "🚀", repeat_str("áéíóú 🚀 ", 100u64), false)], false),
+    ]
+    let distilled = distill_trajectory(turns, ["utf8-skill"], 300u64)
+    assert distilled.truncated
+    let clen = char_len(distilled.text)
+    if clen > 300u64 {
+        std.r#test.fail_msg("expected <= 300 chars, got ${clen}")
+    }
+}

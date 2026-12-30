@@ -1,0 +1,1605 @@
+namespace kite_ctx.graph
+
+// Multi-language deterministic symbol, import, call, and type-relation extractor.
+// Uses std.hash.blake3 for body and signature hashes.
+
+@derive(Copy, Eq, Ord, Show)
+pub enum LanguageKind {
+    Rust
+    TypeScript
+    Tsx
+    JavaScript
+    Python
+    Go
+    Fallback
+}
+
+pub fn LanguageKind.to_u8(k: LanguageKind) -> u8 {
+    match k {
+        .Rust => 0u8
+        .TypeScript => 1u8
+        .Tsx => 2u8
+        .JavaScript => 3u8
+        .Python => 4u8
+        .Go => 5u8
+        .Fallback => 6u8
+    }
+}
+
+pub fn LanguageKind.from_u8(v: u8) -> Option<LanguageKind> {
+    match v {
+        0u8 => .Some(.Rust)
+        1u8 => .Some(.TypeScript)
+        2u8 => .Some(.Tsx)
+        3u8 => .Some(.JavaScript)
+        4u8 => .Some(.Python)
+        5u8 => .Some(.Go)
+        6u8 => .Some(.Fallback)
+        _ => .None
+    }
+}
+
+pub fn LanguageKind.as_str(k: LanguageKind) -> str {
+    match k {
+        .Rust => "rust"
+        .TypeScript => "typescript"
+        .Tsx => "tsx"
+        .JavaScript => "javascript"
+        .Python => "python"
+        .Go => "go"
+        .Fallback => "fallback"
+    }
+}
+
+priv fn path_ext_lower(rel_path: str) -> str {
+    let n = rel_path.len()
+    let i = n
+    while i > 0u64 {
+        let b = rel_path.byte(i - 1u64)
+        if b == 46u8 {
+            if i == n || i == 1u64 {
+                return ""
+            }
+            let ext: view str = rel_path[i..n]
+            return std.text.ascii_lower_str(ext.to_owned())
+        }
+        if b == 47u8 || b == 92u8 {
+            return ""
+        }
+        i -= 1u64
+    }
+    ""
+}
+
+pub fn LanguageKind.from_path(rel_path: str) -> Option<LanguageKind> {
+    let ext = path_ext_lower(rel_path)
+    if ext.is_empty() {
+        return .None
+    }
+    match ext {
+        "rs" => .Some(.Rust)
+        "ts" => .Some(.TypeScript)
+        "mts" => .Some(.TypeScript)
+        "cts" => .Some(.TypeScript)
+        "tsx" => .Some(.Tsx)
+        "js" => .Some(.JavaScript)
+        "jsx" => .Some(.JavaScript)
+        "mjs" => .Some(.JavaScript)
+        "cjs" => .Some(.JavaScript)
+        "py" => .Some(.Python)
+        "pyi" => .Some(.Python)
+        "go" => .Some(.Go)
+        "java" => .Some(.Fallback)
+        "kt" => .Some(.Fallback)
+        "kts" => .Some(.Fallback)
+        "cs" => .Some(.Fallback)
+        "c" => .Some(.Fallback)
+        "cc" => .Some(.Fallback)
+        "cpp" => .Some(.Fallback)
+        "cxx" => .Some(.Fallback)
+        "h" => .Some(.Fallback)
+        "hpp" => .Some(.Fallback)
+        "rb" => .Some(.Fallback)
+        "php" => .Some(.Fallback)
+        "swift" => .Some(.Fallback)
+        "scala" => .Some(.Fallback)
+        "sh" => .Some(.Fallback)
+        "bash" => .Some(.Fallback)
+        "sql" => .Some(.Fallback)
+        "toml" => .Some(.Fallback)
+        "yaml" => .Some(.Fallback)
+        "yml" => .Some(.Fallback)
+        "json" => .Some(.Fallback)
+        "md" => .Some(.Fallback)
+        "css" => .Some(.Fallback)
+        "scss" => .Some(.Fallback)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Ord, Show)
+pub enum SymKind {
+    Function
+    Method
+    Struct
+    Enum
+    Trait
+    Interface
+    Class
+    TypeAlias
+    Const
+    Module
+    Test
+}
+
+pub fn SymKind.to_u8(k: SymKind) -> u8 {
+    match k {
+        .Function => 0u8
+        .Method => 1u8
+        .Struct => 2u8
+        .Enum => 3u8
+        .Trait => 4u8
+        .Interface => 5u8
+        .Class => 6u8
+        .TypeAlias => 7u8
+        .Const => 8u8
+        .Module => 9u8
+        .Test => 10u8
+    }
+}
+
+pub fn SymKind.from_u8(v: u8) -> Option<SymKind> {
+    match v {
+        0u8 => .Some(.Function)
+        1u8 => .Some(.Method)
+        2u8 => .Some(.Struct)
+        3u8 => .Some(.Enum)
+        4u8 => .Some(.Trait)
+        5u8 => .Some(.Interface)
+        6u8 => .Some(.Class)
+        7u8 => .Some(.TypeAlias)
+        8u8 => .Some(.Const)
+        9u8 => .Some(.Module)
+        10u8 => .Some(.Test)
+        _ => .None
+    }
+}
+
+pub fn SymKind.as_str(k: SymKind) -> str {
+    match k {
+        .Function => "function"
+        .Method => "method"
+        .Struct => "struct"
+        .Enum => "enum"
+        .Trait => "trait"
+        .Interface => "interface"
+        .Class => "class"
+        .TypeAlias => "type_alias"
+        .Const => "const"
+        .Module => "module"
+        .Test => "test"
+    }
+}
+
+pub fn SymKind.is_type_like(k: SymKind) -> bool {
+    match k {
+        .Struct => true
+        .Enum => true
+        .Trait => true
+        .Interface => true
+        .Class => true
+        .TypeAlias => true
+        _ => false
+    }
+}
+
+pub struct ParsedSymbol {
+    pub name: str
+    pub fqn: str
+    pub kind: SymKind
+    pub start_line: u32
+    pub end_line: u32
+    pub sig_end_line: u32
+    pub body_blake3: [u8; 32]
+    pub sig_blake3: [u8; 32]
+    pub is_exported: bool
+    pub is_test: bool
+}
+
+pub struct ParsedImport {
+    pub specifier: str
+    pub symbols: Vec<str>
+}
+
+pub struct ParsedCall {
+    pub caller_fqn_idx: Option<u64>
+    pub callee_name: str
+}
+
+pub struct ParsedTypeRel {
+    pub src_fqn_idx: u64
+    pub target_name: str
+    pub kind: EdgeKind
+}
+
+pub struct ParsedFile {
+    pub language: LanguageKind
+    pub is_test_file: bool
+    pub symbols: Vec<ParsedSymbol>
+    pub imports: Vec<ParsedImport>
+    pub calls: Vec<ParsedCall>
+    pub type_rels: Vec<ParsedTypeRel>
+}
+
+pub fn is_test_path(rel_path: str) -> bool {
+    let norm = std.text.ascii_lower_str(rel_path.replace("\\", "/"))
+    let file_name = last_segment(norm, 47u8)
+    norm.contains("/tests/")
+        || norm.contains("/__tests__/")
+        || norm.starts_with("tests/")
+        || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_tests.rs")
+        || file_name == "tests.rs"
+        || file_name.ends_with(".test.ts")
+        || file_name.ends_with(".spec.ts")
+        || file_name.ends_with(".test.tsx")
+        || file_name.ends_with(".spec.tsx")
+        || file_name.ends_with(".test.js")
+        || file_name.ends_with(".spec.js")
+        || file_name.ends_with("_test.go")
+        || (file_name.starts_with("test_") && file_name.ends_with(".py"))
+        || file_name.ends_with("_test.py")
+}
+
+pub fn module_prefix_from_path(rel_path: str) -> str {
+    let norm = rel_path.replace("\\", "/")
+    let no_ext = strip_last_ext(norm)
+    let p = no_ext
+    if p.ends_with("/mod") {
+        let trimmed: view str = p[0u64..(p.len() - 4u64)]
+        p = trimmed.to_owned()
+    }
+    if p.ends_with("/index") {
+        let trimmed: view str = p[0u64..(p.len() - 6u64)]
+        p = trimmed.to_owned()
+    }
+    p
+}
+
+priv fn last_segment(s: str, sep: u8) -> str {
+    let i = s.len()
+    while i > 0u64 {
+        if s.byte(i - 1u64) == sep {
+            let tail: view str = s[i..s.len()]
+            return tail.to_owned()
+        }
+        i -= 1u64
+    }
+    s.clone()
+}
+
+priv fn strip_last_ext(s: str) -> str {
+    let i = s.len()
+    while i > 0u64 {
+        let b = s.byte(i - 1u64)
+        if b == 46u8 {
+            let head: view str = s[0u64..(i - 1u64)]
+            return head.to_owned()
+        }
+        if b == 47u8 {
+            return s.clone()
+        }
+        i -= 1u64
+    }
+    s.clone()
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn take_ident(s: str, start: u64) -> str {
+    let p = start
+    while p < s.len() && is_ident_char(s.byte(p)) {
+        p += 1u64
+    }
+    let out: view str = s[start..p]
+    out.to_owned()
+}
+
+priv fn skip_ws(s: str, start: u64) -> u64 {
+    let p = start
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    p
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(t.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) || (first == 96u8 && last == 96u8) {
+            let inner: view str = t[1u64..(t.len() - 1u64)]
+            return inner.to_owned()
+        }
+    }
+    t
+}
+
+priv fn strip_after_prefix(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) {
+        let rest: view str = s[prefix.len()..s.len()]
+        return .Some(rest.to_owned())
+    }
+    .None
+}
+
+priv fn leading_indent(s: str) -> u64 {
+    let p: u64 = 0u64
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == 32u8 || b == 9u8 {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    p
+}
+
+priv fn brace_delta(line: str) -> i64 {
+    let delta: i64 = 0i64
+    let in_str: u8 = 0u8
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if in_str != 0u8 {
+            if b == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if b == in_str {
+                in_str = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8 {
+            break
+        }
+        if b == 34u8 || b == 39u8 {
+            in_str = b
+            i += 1u64
+            continue
+        }
+        if b == 123u8 {
+            delta += 1i64
+        } else if b == 125u8 {
+            delta -= 1i64
+        }
+        i += 1u64
+    }
+    delta
+}
+
+priv fn is_call_keyword(name: str) -> bool {
+    match name {
+        "if" => true
+        "else" => true
+        "for" => true
+        "while" => true
+        "loop" => true
+        "match" => true
+        "switch" => true
+        "case" => true
+        "return" => true
+        "fn" => true
+        "func" => true
+        "function" => true
+        "def" => true
+        "class" => true
+        "struct" => true
+        "enum" => true
+        "trait" => true
+        "impl" => true
+        "type" => true
+        "let" => true
+        "const" => true
+        "var" => true
+        "pub" => true
+        "use" => true
+        "import" => true
+        "from" => true
+        "export" => true
+        "new" => true
+        "catch" => true
+        "try" => true
+        "except" => true
+        "finally" => true
+        "with" => true
+        "typeof" => true
+        "sizeof" => true
+        "assert" => true
+        "assert_eq" => true
+        "assert_ne" => true
+        "println" => true
+        "eprintln" => true
+        "format" => true
+        "vec" => true
+        "Some" => true
+        "None" => true
+        "Ok" => true
+        "Err" => true
+        "super" => true
+        "await" => true
+        "yield" => true
+        _ => false
+    }
+}
+
+pub fn last_call_ident(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.ends_with("!") {
+        let t: view str = trimmed[0u64..(trimmed.len() - 1u64)]
+        trimmed = t.to_owned()
+    }
+    let n = trimmed.len()
+    let end = n
+    while end > 0u64 {
+        let b = trimmed.byte(end - 1u64)
+        if is_ident_char(b) {
+            break
+        }
+        end -= 1u64
+    }
+    let start = end
+    while start > 0u64 && is_ident_char(trimmed.byte(start - 1u64)) {
+        start -= 1u64
+    }
+    if end <= start || end - start < 2u64 {
+        return .None
+    }
+    let ident: view str = trimmed[start..end]
+    .Some(ident.to_owned())
+}
+
+priv fn push_unique_call(
+    mut calls: Vec<ParsedCall>,
+    mut seen: Set<str>,
+    caller: Option<u64>,
+    callee: str
+) {
+    if callee.len() < 2u64 || is_call_keyword(callee) {
+        return
+    }
+    let key = match caller {
+        .Some(idx) => "${idx}:${callee}"
+        .None => "none:${callee}"
+    }
+    if seen.insert(key) {
+        calls.push(ParsedCall {
+            caller_fqn_idx: caller
+            callee_name: callee.clone()
+        })
+    }
+}
+
+priv fn extract_line_calls(
+    line: str,
+    caller: Option<u64>,
+    decl_name: str,
+    mut calls: Vec<ParsedCall>,
+    mut seen: Set<str>
+) {
+    let n = line.len()
+    let i: u64 = 0u64
+    let in_str: u8 = 0u8
+    while i < n {
+        let b = line.byte(i)
+        if in_str != 0u8 {
+            if b == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if b == in_str {
+                in_str = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && line.byte(i + 1u64) == 47u8 {
+            break
+        }
+        if b == 34u8 || b == 39u8 {
+            in_str = b
+            i += 1u64
+            continue
+        }
+        if b == 40u8 && i > 0u64 {
+            // Walk back past whitespace
+            let end = i
+            while end > 0u64 && (line.byte(end - 1u64) == 32u8 || line.byte(end - 1u64) == 9u8) {
+                end -= 1u64
+            }
+            // Skip macro '!'
+            if end > 0u64 && line.byte(end - 1u64) == 33u8 {
+                end -= 1u64
+            }
+            let start = end
+            while start > 0u64 && is_ident_char(line.byte(start - 1u64)) {
+                start -= 1u64
+            }
+            if end > start && is_ident_start(line.byte(start)) {
+                let ident: view str = line[start..end]
+                let name = ident.to_owned()
+                if name != decl_name && name.len() >= 2u64 && !is_call_keyword(name) {
+                    push_unique_call(mut calls, mut seen, caller, name)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn make_symbol(
+    name: str,
+    fqn: str,
+    kind: SymKind,
+    start_line: u32,
+    end_line: u32,
+    sig_line: str,
+    body_text: str,
+    is_exported: bool,
+    is_test: bool
+) -> ParsedSymbol {
+    let sig_hash = std.hash.blake3(sig_line)
+    let body_hash = std.hash.blake3(body_text)
+    ParsedSymbol {
+        name: name.clone()
+        fqn: fqn.clone()
+        kind: kind
+        start_line: start_line
+        end_line: end_line
+        sig_end_line: start_line
+        body_blake3: body_hash
+        sig_blake3: sig_hash
+        is_exported: is_exported
+        is_test: is_test
+    }
+}
+
+priv fn find_sym_idx(syms: [ParsedSymbol], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < syms.len() {
+        if syms[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn clean_type_name(raw: str) -> str {
+    let t = raw.trim()
+    let cut = t.len()
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == 60u8 || b == 123u8 || b == 32u8 || b == 9u8 || b == 44u8 || b == 91u8 || b == 40u8 || b == 58u8 {
+            cut = i
+            break
+        }
+        i += 1u64
+    }
+    let head: view str = t[0u64..cut]
+    let base = last_segment(head.to_owned(), 58u8)
+    base.trim()
+}
+
+pub fn parse_source(rel_path: str, content: str) -> ParsedFile {
+    let lang = LanguageKind.from_path(rel_path) ?? .Fallback
+    match lang {
+        .Rust => parse_rust(rel_path, content)
+        .TypeScript => parse_ts_like(rel_path, content, .TypeScript)
+        .Tsx => parse_ts_like(rel_path, content, .Tsx)
+        .JavaScript => parse_ts_like(rel_path, content, .JavaScript)
+        .Python => parse_python(rel_path, content)
+        .Go => parse_go(rel_path, content)
+        .Fallback => parse_fallback(rel_path, content)
+    }
+}
+
+// ---------- Rust ----------
+
+priv fn parse_rust_use(raw_trimmed: str) -> Option<ParsedImport> {
+    let rest = raw_trimmed.clone()
+    if rest.starts_with("pub(crate) ") {
+        let r: view str = rest[11u64..rest.len()]
+        rest = r.to_owned()
+    } else if rest.starts_with("pub ") {
+        let r: view str = rest[4u64..rest.len()]
+        rest = r.to_owned()
+    }
+    let after_use = strip_after_prefix(rest, "use ") ?? return .None
+    let clean = after_use.trim()
+    if clean.ends_with(";") {
+        let c: view str = clean[0u64..(clean.len() - 1u64)]
+        clean = c.trim()
+    }
+    if clean.is_empty() {
+        return .None
+    }
+    let symbols: Vec<str> = []
+    let spec = clean.clone()
+    let brace_pos = clean.find("::{") catch { NotFound => clean.len() }
+    if brace_pos < clean.len() {
+        let base: view str = clean[0u64..brace_pos]
+        spec = base.trim()
+        let inner_start = brace_pos + 3u64
+        let inner_end = clean.find_from("}", inner_start) catch { NotFound => clean.len() }
+        let inner: view str = clean[inner_start..inner_end]
+        let parts = inner.to_owned().split(",")
+        let pi: u64 = 0u64
+        while pi < parts.len() {
+            let p = parts[pi].trim()
+            let as_pos = p.find(" as ") catch { NotFound => p.len() }
+            let sym: view str = p[0u64..as_pos]
+            let s = sym.trim()
+            if !s.is_empty() && s != "*" && s != "self" {
+                symbols.push(move s)
+            }
+            pi += 1u64
+        }
+    } else {
+        let last = last_segment(clean, 58u8)
+        let as_pos = last.find(" as ") catch { NotFound => last.len() }
+        let sym: view str = last[0u64..as_pos]
+        let s = sym.trim()
+        if !s.is_empty() && s != "*" && s != "self" {
+            symbols.push(move s)
+        }
+    }
+    .Some(ParsedImport { specifier: move spec, symbols: move symbols })
+}
+
+priv fn parse_rust(rel_path: str, content: str) -> ParsedFile {
+    let is_test_file = is_test_path(rel_path)
+    let prefix = module_prefix_from_path(rel_path)
+    let symbols: Vec<ParsedSymbol> = []
+    let imports: Vec<ParsedImport> = []
+    let calls: Vec<ParsedCall> = []
+    let type_rels: Vec<ParsedTypeRel> = []
+    let seen_calls = Set.new<str>()
+
+    let lines = content.lines()
+    let depth: i64 = 0i64
+    let owner_type: str = ""
+    let owner_depth: i64 = -1i64
+    let test_mod_depth: i64 = -1i64
+    let active_caller: Option<u64> = .None
+    let caller_depth: i64 = -1i64
+    let prev_is_test = false
+    let prev_is_cfg_test = false
+
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let raw = lines[li]
+        let line_no = (li + 1u64).to_u32()
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            li += 1u64
+            continue
+        }
+        if trimmed.starts_with("#[") {
+            if trimmed.contains("test]") || trimmed.contains("::test") {
+                prev_is_test = true
+            }
+            if trimmed.contains("cfg(test)") {
+                prev_is_cfg_test = true
+            }
+            li += 1u64
+            continue
+        }
+
+        let in_test_mod = test_mod_depth >= 0i64 && depth >= test_mod_depth
+        let is_pub = trimmed.starts_with("pub ") || trimmed.starts_with("pub(")
+        let work = trimmed.clone()
+        if work.starts_with("pub(crate) ") {
+            let w: view str = work[11u64..work.len()]
+            work = w.to_owned()
+        } else if work.starts_with("pub(super) ") {
+            let w: view str = work[11u64..work.len()]
+            work = w.to_owned()
+        } else if work.starts_with("pub ") {
+            let w: view str = work[4u64..work.len()]
+            work = w.to_owned()
+        }
+        if work.starts_with("async ") {
+            let w: view str = work[6u64..work.len()]
+            work = w.to_owned()
+        }
+        if work.starts_with("unsafe ") {
+            let w: view str = work[7u64..work.len()]
+            work = w.to_owned()
+        }
+        if work.starts_with("const fn ") {
+            let w: view str = work[6u64..work.len()]
+            work = w.to_owned()
+        }
+
+        let decl_name: str = ""
+        let matched_item = false
+
+        if trimmed.starts_with("use ") || trimmed.starts_with("pub use ") || trimmed.starts_with("pub(crate) use ") {
+            let imp = parse_rust_use(trimmed)
+            if imp is .Some(im) {
+                imports.push(move im)
+            }
+            matched_item = true
+        } else if work.starts_with("fn ") {
+            let p = skip_ws(work, 3u64)
+            let name = take_ident(work, p)
+            if !name.is_empty() {
+                let is_test = prev_is_test || (in_test_mod && name.starts_with("test_"))
+                if is_test {
+                    is_test_file = true
+                }
+                let kind = if is_test {
+                    SymKind.Test
+                } else if !owner_type.is_empty() {
+                    SymKind.Method
+                } else {
+                    SymKind.Function
+                }
+                let fqn = if !owner_type.is_empty() {
+                    "${owner_type}::${name}"
+                } else {
+                    "${prefix}::${name}"
+                }
+                let idx = symbols.len()
+                symbols.push(make_symbol(name.clone(), fqn, kind, line_no, line_no, raw, raw, is_pub, is_test))
+                active_caller = .Some(idx)
+                caller_depth = depth
+                decl_name = name
+                matched_item = true
+            }
+        } else if work.starts_with("struct ") || work.starts_with("enum ") || work.starts_with("trait ") || work.starts_with("type ") || work.starts_with("const ") || work.starts_with("static ") || work.starts_with("mod ") {
+            let sp = work.find(" ") catch { NotFound => work.len() }
+            let kw: view str = work[0u64..sp]
+            let kw_s = kw.to_owned()
+            let p = skip_ws(work, sp)
+            let name = take_ident(work, p)
+            if !name.is_empty() {
+                let kind = match kw_s {
+                    "struct" => SymKind.Struct
+                    "enum" => SymKind.Enum
+                    "trait" => SymKind.Trait
+                    "type" => SymKind.TypeAlias
+                    "const" => SymKind.Const
+                    "static" => SymKind.Const
+                    _ => SymKind.Module
+                }
+                let fqn = "${prefix}::${name}"
+                let is_test_mod = kw_s == "mod" && (prev_is_cfg_test || name == "tests")
+                if is_test_mod {
+                    is_test_file = true
+                }
+                symbols.push(make_symbol(name.clone(), fqn, kind, line_no, line_no, raw, raw, is_pub, is_test_mod))
+                if kw_s == "mod" && work.contains("{") && is_test_mod {
+                    test_mod_depth = depth
+                }
+                if kw_s == "trait" && work.contains("{") {
+                    owner_type = name.clone()
+                    owner_depth = depth
+                }
+                decl_name = name
+                matched_item = true
+            }
+        } else if work.starts_with("impl") && work.len() > 4u64 && (work.byte(4u64) == 32u8 || work.byte(4u64) == 60u8) {
+            let after = strip_after_prefix(work, "impl") ?? ""
+            // Skip generics <...>
+            let rest = after.trim()
+            if rest.starts_with("<") {
+                let close = rest.find(">") catch { NotFound => rest.len() }
+                if close < rest.len() {
+                    let r: view str = rest[(close + 1u64)..rest.len()]
+                    rest = r.trim()
+                }
+            }
+            let for_pos = rest.find(" for ") catch { NotFound => rest.len() }
+            if for_pos < rest.len() {
+                let tr_raw: view str = rest[0u64..for_pos]
+                let ty_raw: view str = rest[(for_pos + 5u64)..rest.len()]
+                let tr_name = clean_type_name(tr_raw.to_owned())
+                let ty_name = clean_type_name(ty_raw.to_owned())
+                if !ty_name.is_empty() && !tr_name.is_empty() {
+                    let src_idx = match find_sym_idx(symbols, ty_name) {
+                        .Some(i) => i
+                        .None => {
+                            let i = symbols.len()
+                            let fqn = "${prefix}::${ty_name}"
+                            symbols.push(make_symbol(ty_name.clone(), fqn, .Struct, line_no, line_no, raw, raw, false, in_test_mod))
+                            i
+                        }
+                    }
+                    type_rels.push(ParsedTypeRel {
+                        src_fqn_idx: src_idx
+                        target_name: move tr_name
+                        kind: .Implements
+                    })
+                    owner_type = ty_name
+                    owner_depth = depth
+                }
+            } else {
+                let ty_name = clean_type_name(rest)
+                if !ty_name.is_empty() {
+                    owner_type = ty_name
+                    owner_depth = depth
+                }
+            }
+            matched_item = true
+        }
+
+        if !matched_item {
+            extract_line_calls(raw, active_caller, decl_name, mut calls, mut seen_calls)
+        } else if work.starts_with("fn ") && work.contains("{") {
+            let bp = work.find("{") catch { NotFound => work.len() }
+            if bp < work.len() {
+                let body_part: view str = work[(bp + 1u64)..work.len()]
+                extract_line_calls(body_part.to_owned(), active_caller, decl_name, mut calls, mut seen_calls)
+            }
+        }
+
+        prev_is_test = false
+        prev_is_cfg_test = false
+
+        let d = brace_delta(raw)
+        depth += d
+        if depth < 0i64 {
+            depth = 0i64
+        }
+        if caller_depth >= 0i64 && depth <= caller_depth {
+            active_caller = .None
+            caller_depth = -1i64
+        }
+        if owner_depth >= 0i64 && depth <= owner_depth {
+            owner_type = ""
+            owner_depth = -1i64
+        }
+        if test_mod_depth >= 0i64 && depth <= test_mod_depth {
+            test_mod_depth = -1i64
+        }
+        li += 1u64
+    }
+
+    ParsedFile {
+        language: .Rust
+        is_test_file: is_test_file
+        symbols: move symbols
+        imports: move imports
+        calls: move calls
+        type_rels: move type_rels
+    }
+}
+
+// ---------- TypeScript / TSX / JavaScript ----------
+
+priv fn parse_ts_import(trimmed: str) -> Option<ParsedImport> {
+    let from_pos = trimmed.find(" from ") catch { NotFound => trimmed.len() }
+    if from_pos == trimmed.len() {
+        return .None
+    }
+    let after: view str = trimmed[(from_pos + 6u64)..trimmed.len()]
+    let spec_raw = after.trim()
+    if spec_raw.ends_with(";") {
+        let s: view str = spec_raw[0u64..(spec_raw.len() - 1u64)]
+        spec_raw = s.trim()
+    }
+    let specifier = strip_quotes(spec_raw)
+    if specifier.is_empty() {
+        return .None
+    }
+    let symbols: Vec<str> = []
+    let head: view str = trimmed[0u64..from_pos]
+    let clause = head.to_owned()
+    let bopen = clause.find("{") catch { NotFound => clause.len() }
+    if bopen < clause.len() {
+        let bclose = clause.find_from("}", bopen + 1u64) catch { NotFound => clause.len() }
+        let inner: view str = clause[(bopen + 1u64)..bclose]
+        let parts = inner.to_owned().split(",")
+        let i: u64 = 0u64
+        while i < parts.len() {
+            let p = parts[i].trim()
+            if p.starts_with("type ") {
+                let q: view str = p[5u64..p.len()]
+                p = q.trim()
+            }
+            let as_pos = p.find(" as ") catch { NotFound => p.len() }
+            let sym: view str = p[0u64..as_pos]
+            let s = sym.trim()
+            if !s.is_empty() {
+                symbols.push(move s)
+            }
+            i += 1u64
+        }
+    }
+    .Some(ParsedImport { specifier: move specifier, symbols: move symbols })
+}
+
+priv fn extract_ts_heritage(line: str, src_idx: u64, mut rels: Vec<ParsedTypeRel>) {
+    let ext_pos = line.find(" extends ") catch { NotFound => line.len() }
+    if ext_pos < line.len() {
+        let rest: view str = line[(ext_pos + 9u64)..line.len()]
+        let r = rest.to_owned()
+        let end_pos = r.find(" implements ") catch { NotFound => r.len() }
+        let b_pos = r.find("{") catch { NotFound => r.len() }
+        if b_pos < end_pos {
+            end_pos = b_pos
+        }
+        let seg: view str = r[0u64..end_pos]
+        let parts = seg.to_owned().split(",")
+        let i: u64 = 0u64
+        while i < parts.len() {
+            let ty = clean_type_name(parts[i])
+            if !ty.is_empty() {
+                rels.push(ParsedTypeRel { src_fqn_idx: src_idx, target_name: move ty, kind: .Inherits })
+            }
+            i += 1u64
+        }
+    }
+    let imp_pos = line.find(" implements ") catch { NotFound => line.len() }
+    if imp_pos < line.len() {
+        let rest: view str = line[(imp_pos + 12u64)..line.len()]
+        let r = rest.to_owned()
+        let b_pos = r.find("{") catch { NotFound => r.len() }
+        let seg: view str = r[0u64..b_pos]
+        let parts = seg.to_owned().split(",")
+        let i: u64 = 0u64
+        while i < parts.len() {
+            let ty = clean_type_name(parts[i])
+            if !ty.is_empty() {
+                rels.push(ParsedTypeRel { src_fqn_idx: src_idx, target_name: move ty, kind: .Implements })
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn parse_ts_like(rel_path: str, content: str, lang: LanguageKind) -> ParsedFile {
+    let is_test_file = is_test_path(rel_path)
+    let prefix = module_prefix_from_path(rel_path)
+    let symbols: Vec<ParsedSymbol> = []
+    let imports: Vec<ParsedImport> = []
+    let calls: Vec<ParsedCall> = []
+    let type_rels: Vec<ParsedTypeRel> = []
+    let seen_calls = Set.new<str>()
+
+    let lines = content.lines()
+    let depth: i64 = 0i64
+    let owner_class: str = ""
+    let owner_depth: i64 = -1i64
+    let active_caller: Option<u64> = .None
+    let caller_depth: i64 = -1i64
+
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let raw = lines[li]
+        let line_no = (li + 1u64).to_u32()
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with("*") {
+            li += 1u64
+            continue
+        }
+        if trimmed.starts_with("import ") {
+            let imp = parse_ts_import(trimmed)
+            if imp is .Some(im) {
+                imports.push(move im)
+            }
+            li += 1u64
+            continue
+        }
+
+        let exported = trimmed.starts_with("export ")
+        let work = trimmed.clone()
+        if exported {
+            let w: view str = work[7u64..work.len()]
+            work = w.to_owned()
+            if work.starts_with("default ") {
+                let d: view str = work[8u64..work.len()]
+                work = d.to_owned()
+            }
+            if work.starts_with("declare ") {
+                let d: view str = work[8u64..work.len()]
+                work = d.to_owned()
+            }
+        }
+        if work.starts_with("async ") {
+            let w: view str = work[6u64..work.len()]
+            work = w.to_owned()
+        }
+        if work.starts_with("abstract ") {
+            let w: view str = work[9u64..work.len()]
+            work = w.to_owned()
+        }
+
+        let matched = false
+        let decl_name: str = ""
+
+        if work.starts_with("function ") || work.starts_with("function* ") {
+            let p = if work.starts_with("function* ") { 10u64 } else { 9u64 }
+            p = skip_ws(work, p)
+            let name = take_ident(work, p)
+            if !name.is_empty() {
+                let fqn = "${prefix}::${name}"
+                let idx = symbols.len()
+                symbols.push(make_symbol(name.clone(), fqn, .Function, line_no, line_no, raw, raw, exported, false))
+                active_caller = .Some(idx)
+                caller_depth = depth
+                decl_name = name
+                matched = true
+            }
+        } else if work.starts_with("class ") {
+            let p = skip_ws(work, 6u64)
+            let name = take_ident(work, p)
+            if !name.is_empty() {
+                let fqn = "${prefix}::${name}"
+                let idx = symbols.len()
+                symbols.push(make_symbol(name.clone(), fqn, .Class, line_no, line_no, raw, raw, exported, false))
+                extract_ts_heritage(work, idx, mut type_rels)
+                owner_class = name
+                owner_depth = depth
+                matched = true
+            }
+        } else if work.starts_with("interface ") {
+            let p = skip_ws(work, 10u64)
+            let name = take_ident(work, p)
+            if !name.is_empty() {
+                let fqn = "${prefix}::${name}"
+                let idx = symbols.len()
+                symbols.push(make_symbol(name.clone(), fqn, .Interface, line_no, line_no, raw, raw, exported, false))
+                extract_ts_heritage(work, idx, mut type_rels)
+                matched = true
+            }
+        } else if work.starts_with("type ") && work.contains("=") {
+            let p = skip_ws(work, 5u64)
+            let name = take_ident(work, p)
+            if !name.is_empty() {
+                let fqn = "${prefix}::${name}"
+                symbols.push(make_symbol(name, fqn, .TypeAlias, line_no, line_no, raw, raw, exported, false))
+                matched = true
+            }
+        } else if work.starts_with("enum ") {
+            let p = skip_ws(work, 5u64)
+            let name = take_ident(work, p)
+            if !name.is_empty() {
+                let fqn = "${prefix}::${name}"
+                symbols.push(make_symbol(name, fqn, .Enum, line_no, line_no, raw, raw, exported, false))
+                matched = true
+            }
+        } else if work.starts_with("const ") || work.starts_with("let ") {
+            let p = if work.starts_with("const ") { 6u64 } else { 4u64 }
+            p = skip_ws(work, p)
+            let name = take_ident(work, p)
+            if !name.is_empty() {
+                let is_arrow = work.contains("=>") || work.contains("function(") || work.contains("function (")
+                if is_arrow {
+                    let fqn = "${prefix}::${name}"
+                    let idx = symbols.len()
+                    symbols.push(make_symbol(name.clone(), fqn, .Function, line_no, line_no, raw, raw, exported, false))
+                    active_caller = .Some(idx)
+                    caller_depth = depth
+                    decl_name = name
+                    matched = true
+                } else if exported {
+                    let fqn = "${prefix}::${name}"
+                    symbols.push(make_symbol(name, fqn, .Const, line_no, line_no, raw, raw, true, false))
+                    matched = true
+                }
+            }
+        } else if trimmed.starts_with("describe(") || trimmed.starts_with("it(") || trimmed.starts_with("test(") {
+            is_test_file = true
+            let paren = trimmed.find("(") catch { NotFound => trimmed.len() }
+            let fn_name_v: view str = trimmed[0u64..paren]
+            let label = fn_name_v.to_owned()
+            let comma = trimmed.find_from(",", paren + 1u64) catch { NotFound => trimmed.len() }
+            if comma < trimmed.len() {
+                let lbl_v: view str = trimmed[(paren + 1u64)..comma]
+                let cleaned = strip_quotes(lbl_v.to_owned())
+                if !cleaned.is_empty() {
+                    label = cleaned
+                }
+            }
+            let fqn = "${prefix}::${label}"
+            let idx = symbols.len()
+            symbols.push(make_symbol(label, fqn, .Test, line_no, line_no, raw, raw, false, true))
+            active_caller = .Some(idx)
+            caller_depth = depth
+            matched = true
+        } else if !owner_class.is_empty() && depth == owner_depth + 1i64 {
+            let mwork = work.clone()
+            if mwork.starts_with("public ") {
+                let w: view str = mwork[7u64..mwork.len()]
+                mwork = w.to_owned()
+            } else if mwork.starts_with("private ") {
+                let w: view str = mwork[8u64..mwork.len()]
+                mwork = w.to_owned()
+            } else if mwork.starts_with("protected ") {
+                let w: view str = mwork[10u64..mwork.len()]
+                mwork = w.to_owned()
+            }
+            if mwork.starts_with("static ") {
+                let w: view str = mwork[7u64..mwork.len()]
+                mwork = w.to_owned()
+            }
+            let mname = take_ident(mwork, 0u64)
+            if !mname.is_empty() && !is_call_keyword(mname) && mwork.contains("(") && mwork.contains("{") {
+                let fqn = "${owner_class}::${mname}"
+                let idx = symbols.len()
+                symbols.push(make_symbol(mname.clone(), fqn, .Method, line_no, line_no, raw, raw, exported, false))
+                active_caller = .Some(idx)
+                caller_depth = depth
+                decl_name = mname
+                matched = true
+            }
+        }
+
+        if !matched {
+            extract_line_calls(raw, active_caller, decl_name, mut calls, mut seen_calls)
+        } else if work.contains("=>") {
+            let ap = work.find("=>") catch { NotFound => work.len() }
+            if ap + 2u64 < work.len() {
+                let after: view str = work[(ap + 2u64)..work.len()]
+                extract_line_calls(after.to_owned(), active_caller, decl_name, mut calls, mut seen_calls)
+            }
+        }
+
+        let d = brace_delta(raw)
+        depth += d
+        if depth < 0i64 {
+            depth = 0i64
+        }
+        if caller_depth >= 0i64 && depth <= caller_depth {
+            active_caller = .None
+            caller_depth = -1i64
+        }
+        if owner_depth >= 0i64 && depth <= owner_depth {
+            owner_class = ""
+            owner_depth = -1i64
+        }
+        li += 1u64
+    }
+
+    ParsedFile {
+        language: lang
+        is_test_file: is_test_file
+        symbols: move symbols
+        imports: move imports
+        calls: move calls
+        type_rels: move type_rels
+    }
+}
+
+// ---------- Python ----------
+
+priv fn parse_python(rel_path: str, content: str) -> ParsedFile {
+    let is_test_file = is_test_path(rel_path)
+    let prefix = module_prefix_from_path(rel_path)
+    let symbols: Vec<ParsedSymbol> = []
+    let imports: Vec<ParsedImport> = []
+    let calls: Vec<ParsedCall> = []
+    let type_rels: Vec<ParsedTypeRel> = []
+    let seen_calls = Set.new<str>()
+
+    let lines = content.lines()
+    let owner_class: str = ""
+    let owner_indent: i64 = -1i64
+    let active_caller: Option<u64> = .None
+    let caller_indent: i64 = -1i64
+
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let raw = lines[li]
+        let line_no = (li + 1u64).to_u32()
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            li += 1u64
+            continue
+        }
+        let indent = leading_indent(raw).to_i64()
+        if caller_indent >= 0i64 && indent <= caller_indent {
+            active_caller = .None
+            caller_indent = -1i64
+        }
+        if owner_indent >= 0i64 && indent <= owner_indent {
+            owner_class = ""
+            owner_indent = -1i64
+        }
+
+        if trimmed.starts_with("import ") {
+            let rest = strip_after_prefix(trimmed, "import ") ?? ""
+            let parts = rest.split(",")
+            let pi: u64 = 0u64
+            while pi < parts.len() {
+                let p = parts[pi].trim()
+                let as_pos = p.find(" as ") catch { NotFound => p.len() }
+                let spec_v: view str = p[0u64..as_pos]
+                let spec = spec_v.trim()
+                if !spec.is_empty() {
+                    imports.push(ParsedImport { specifier: move spec, symbols: [] })
+                }
+                pi += 1u64
+            }
+            li += 1u64
+            continue
+        }
+        if trimmed.starts_with("from ") && trimmed.contains(" import ") {
+            let rest = strip_after_prefix(trimmed, "from ") ?? ""
+            let imp_pos = rest.find(" import ") catch { NotFound => rest.len() }
+            if imp_pos < rest.len() {
+                let spec_v: view str = rest[0u64..imp_pos]
+                let spec = spec_v.trim()
+                let syms_v: view str = rest[(imp_pos + 8u64)..rest.len()]
+                let syms_raw = syms_v.trim()
+                if syms_raw.starts_with("(") {
+                    let s: view str = syms_raw[1u64..syms_raw.len()]
+                    syms_raw = s.to_owned()
+                }
+                if syms_raw.ends_with(")") {
+                    let s: view str = syms_raw[0u64..(syms_raw.len() - 1u64)]
+                    syms_raw = s.to_owned()
+                }
+                let syms: Vec<str> = []
+                let parts = syms_raw.split(",")
+                let pi: u64 = 0u64
+                while pi < parts.len() {
+                    let p = parts[pi].trim()
+                    let as_pos = p.find(" as ") catch { NotFound => p.len() }
+                    let sv: view str = p[0u64..as_pos]
+                    let s = sv.trim()
+                    if !s.is_empty() && s != "*" {
+                        syms.push(move s)
+                    }
+                    pi += 1u64
+                }
+                imports.push(ParsedImport { specifier: move spec, symbols: move syms })
+            }
+            li += 1u64
+            continue
+        }
+
+        let work = trimmed.clone()
+        if work.starts_with("async def ") {
+            let w: view str = work[6u64..work.len()]
+            work = w.to_owned()
+        }
+        if work.starts_with("def ") {
+            let name = take_ident(work, 4u64)
+            if !name.is_empty() {
+                let is_test = name.starts_with("test_")
+                if is_test {
+                    is_test_file = true
+                }
+                let kind = if is_test {
+                    SymKind.Test
+                } else if !owner_class.is_empty() {
+                    SymKind.Method
+                } else {
+                    SymKind.Function
+                }
+                let fqn = if !owner_class.is_empty() {
+                    "${owner_class}.${name}"
+                } else {
+                    "${prefix}::${name}"
+                }
+                let exported = !name.starts_with("_")
+                let idx = symbols.len()
+                symbols.push(make_symbol(name, fqn, kind, line_no, line_no, raw, raw, exported, is_test))
+                active_caller = .Some(idx)
+                caller_indent = indent
+                li += 1u64
+                continue
+            }
+        }
+        if work.starts_with("class ") {
+            let name = take_ident(work, 6u64)
+            if !name.is_empty() {
+                let is_test = name.starts_with("Test")
+                if is_test {
+                    is_test_file = true
+                }
+                let fqn = "${prefix}::${name}"
+                let exported = !name.starts_with("_")
+                let idx = symbols.len()
+                symbols.push(make_symbol(name.clone(), fqn, .Class, line_no, line_no, raw, raw, exported, is_test))
+                let popen = work.find("(") catch { NotFound => work.len() }
+                if popen < work.len() {
+                    let pclose = work.find_from(")", popen + 1u64) catch { NotFound => work.len() }
+                    let bases_v: view str = work[(popen + 1u64)..pclose]
+                    let parts = bases_v.to_owned().split(",")
+                    let bi: u64 = 0u64
+                    while bi < parts.len() {
+                        let base = clean_type_name(parts[bi])
+                        if !base.is_empty() && base != "object" {
+                            type_rels.push(ParsedTypeRel {
+                                src_fqn_idx: idx
+                                target_name: move base
+                                kind: .Inherits
+                            })
+                        }
+                        bi += 1u64
+                    }
+                }
+                owner_class = name
+                owner_indent = indent
+                li += 1u64
+                continue
+            }
+        }
+
+        extract_line_calls(raw, active_caller, "", mut calls, mut seen_calls)
+        li += 1u64
+    }
+
+    ParsedFile {
+        language: .Python
+        is_test_file: is_test_file
+        symbols: move symbols
+        imports: move imports
+        calls: move calls
+        type_rels: move type_rels
+    }
+}
+
+// ---------- Go ----------
+
+priv fn is_go_exported(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let b = name.byte(0u64)
+    b >= 65u8 && b <= 90u8
+}
+
+priv fn extract_go_receiver(raw: str) -> str {
+    let t = raw.trim()
+    let parts = t.split(" ")
+    if parts.len() == 0u64 {
+        return ""
+    }
+    let last = parts[parts.len() - 1u64].trim()
+    while last.starts_with("*") {
+        let l: view str = last[1u64..last.len()]
+        last = l.to_owned()
+    }
+    clean_type_name(last)
+}
+
+priv fn parse_go(rel_path: str, content: str) -> ParsedFile {
+    let is_test_file = is_test_path(rel_path)
+    let prefix = module_prefix_from_path(rel_path)
+    let symbols: Vec<ParsedSymbol> = []
+    let imports: Vec<ParsedImport> = []
+    let calls: Vec<ParsedCall> = []
+    let type_rels: Vec<ParsedTypeRel> = []
+    let seen_calls = Set.new<str>()
+
+    let lines = content.lines()
+    let depth: i64 = 0i64
+    let in_import_block = false
+    let active_caller: Option<u64> = .None
+    let caller_depth: i64 = -1i64
+
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let raw = lines[li]
+        let line_no = (li + 1u64).to_u32()
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            li += 1u64
+            continue
+        }
+        if in_import_block {
+            if trimmed.starts_with(")") {
+                in_import_block = false
+            } else {
+                let q = trimmed.find("\"") catch { NotFound => trimmed.len() }
+                if q < trimmed.len() {
+                    let q2 = trimmed.find_from("\"", q + 1u64) catch { NotFound => trimmed.len() }
+                    let spec_v: view str = trimmed[(q + 1u64)..q2]
+                    let spec = spec_v.to_owned()
+                    if !spec.is_empty() {
+                        imports.push(ParsedImport { specifier: move spec, symbols: [] })
+                    }
+                }
+            }
+            li += 1u64
+            continue
+        }
+        if trimmed.starts_with("import (") {
+            in_import_block = true
+            li += 1u64
+            continue
+        }
+        if trimmed.starts_with("import ") {
+            let rest = strip_after_prefix(trimmed, "import ") ?? ""
+            let spec = strip_quotes(rest)
+            if !spec.is_empty() {
+                imports.push(ParsedImport { specifier: move spec, symbols: [] })
+            }
+            li += 1u64
+            continue
+        }
+
+        let matched = false
+        let decl_name: str = ""
+
+        if trimmed.starts_with("func ") {
+            let rest = strip_after_prefix(trimmed, "func ") ?? ""
+            if rest.starts_with("(") {
+                let pclose = rest.find(")") catch { NotFound => rest.len() }
+                if pclose < rest.len() {
+                    let recv_v: view str = rest[1u64..pclose]
+                    let recv = extract_go_receiver(recv_v.to_owned())
+                    let after = skip_ws(rest, pclose + 1u64)
+                    let name = take_ident(rest, after)
+                    if !name.is_empty() {
+                        let fqn = if recv.is_empty() { "${prefix}::${name}" } else { "${recv}::${name}" }
+                        let idx = symbols.len()
+                        symbols.push(make_symbol(name.clone(), fqn, .Method, line_no, line_no, raw, raw, is_go_exported(name), false))
+                        active_caller = .Some(idx)
+                        caller_depth = depth
+                        decl_name = name
+                        matched = true
+                    }
+                }
+            } else {
+                let name = take_ident(rest, 0u64)
+                if !name.is_empty() {
+                    let is_test = name.starts_with("Test") || name.starts_with("Benchmark") || name.starts_with("Example")
+                    if is_test {
+                        is_test_file = true
+                    }
+                    let kind = if is_test { SymKind.Test } else { SymKind.Function }
+                    let fqn = "${prefix}::${name}"
+                    let idx = symbols.len()
+                    symbols.push(make_symbol(name.clone(), fqn, kind, line_no, line_no, raw, raw, is_go_exported(name), is_test))
+                    active_caller = .Some(idx)
+                    caller_depth = depth
+                    decl_name = name
+                    matched = true
+                }
+            }
+        } else if trimmed.starts_with("type ") {
+            let rest = strip_after_prefix(trimmed, "type ") ?? ""
+            let name = take_ident(rest, 0u64)
+            if !name.is_empty() {
+                let kind = if rest.contains(" struct") {
+                    SymKind.Struct
+                } else if rest.contains(" interface") {
+                    SymKind.Interface
+                } else {
+                    SymKind.TypeAlias
+                }
+                let fqn = "${prefix}::${name}"
+                symbols.push(make_symbol(name.clone(), fqn, kind, line_no, line_no, raw, raw, is_go_exported(name), false))
+                decl_name = name
+                matched = true
+            }
+        } else if trimmed.starts_with("const ") && !trimmed.starts_with("const (") {
+            let rest = strip_after_prefix(trimmed, "const ") ?? ""
+            let name = take_ident(rest, 0u64)
+            if !name.is_empty() {
+                let fqn = "${prefix}::${name}"
+                symbols.push(make_symbol(name.clone(), fqn, .Const, line_no, line_no, raw, raw, is_go_exported(name), false))
+                matched = true
+            }
+        }
+
+        if !matched {
+            extract_line_calls(raw, active_caller, decl_name, mut calls, mut seen_calls)
+        }
+
+        let d = brace_delta(raw)
+        depth += d
+        if depth < 0i64 {
+            depth = 0i64
+        }
+        if caller_depth >= 0i64 && depth <= caller_depth {
+            active_caller = .None
+            caller_depth = -1i64
+        }
+        li += 1u64
+    }
+
+    ParsedFile {
+        language: .Go
+        is_test_file: is_test_file
+        symbols: move symbols
+        imports: move imports
+        calls: move calls
+        type_rels: move type_rels
+    }
+}
+
+// ---------- Fallback ----------
+
+priv fn parse_fallback(rel_path: str, content: str) -> ParsedFile {
+    let is_test_file = is_test_path(rel_path)
+    let prefix = module_prefix_from_path(rel_path)
+    let ext = path_ext_lower(rel_path)
+    let symbols: Vec<ParsedSymbol> = []
+    let imports: Vec<ParsedImport> = []
+    let lines = content.lines()
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let raw = lines[li]
+        let line_no = (li + 1u64).to_u32()
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") {
+            li += 1u64
+            continue
+        }
+        if ext == "md" && trimmed.starts_with("#") {
+            let p: u64 = 0u64
+            while p < trimmed.len() && trimmed.byte(p) == 35u8 {
+                p += 1u64
+            }
+            let title_v: view str = trimmed[p..trimmed.len()]
+            let title = title_v.trim()
+            if !title.is_empty() {
+                let fqn = "${prefix}::${title}"
+                symbols.push(make_symbol(title, fqn, .Module, line_no, line_no, raw, raw, true, false))
+            }
+        } else if ext == "toml" && trimmed.starts_with("[") && trimmed.ends_with("]") {
+            let inner_v: view str = trimmed[1u64..(trimmed.len() - 1u64)]
+            let sec = inner_v.trim()
+            if !sec.is_empty() {
+                let fqn = "${prefix}::${sec}"
+                symbols.push(make_symbol(sec, fqn, .Module, line_no, line_no, raw, raw, true, false))
+            }
+        } else if ext == "sql" {
+            let upper = trimmed.clone()
+            let up = upper.find("TABLE ") catch { NotFound => upper.len() }
+            if up < upper.len() {
+                let after: view str = upper[(up + 6u64)..upper.len()]
+                let name = take_ident(after.trim(), 0u64)
+                if !name.is_empty() {
+                    let fqn = "${prefix}::${name}"
+                    symbols.push(make_symbol(name, fqn, .Struct, line_no, line_no, raw, raw, true, false))
+                }
+            }
+        } else if ext == "json" && leading_indent(raw) <= 2u64 && trimmed.starts_with("\"") {
+            let q2 = trimmed.find_from("\"", 1u64) catch { NotFound => trimmed.len() }
+            if q2 < trimmed.len() && trimmed.contains(":") {
+                let kv: view str = trimmed[1u64..q2]
+                let k = kv.to_owned()
+                if !k.is_empty() {
+                    let fqn = "${prefix}::${k}"
+                    symbols.push(make_symbol(k, fqn, .Const, line_no, line_no, raw, raw, true, false))
+                }
+            }
+        }
+        li += 1u64
+    }
+
+    ParsedFile {
+        language: .Fallback
+        is_test_file: is_test_file
+        symbols: move symbols
+        imports: move imports
+        calls: []
+        type_rels: []
+    }
+}

@@ -1,0 +1,555 @@
+namespace kite_ctx.runtime.checks
+
+pub const DOCTOR_ENGINE_VERSION: str = "0.1.0"
+
+@derive(Eq, Show, std.Json)
+pub struct DoctorCheck {
+    pub name: str
+    pub status: str
+    pub latency_ms: u64
+    pub detail: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DoctorReport {
+    pub ok: bool
+    pub engine_version: str
+    pub checks: Vec<DoctorCheck>
+}
+
+/// Optional pre-probed SQLite store metrics passed into `run_doctor` so
+/// `kite_ctx.runtime.checks` stays decoupled from direct `bsqlite` handles.
+@derive(Eq, Show, std.Json)
+pub struct StoreHealthSnapshot {
+    pub db_path: Option<str> = .None
+    pub schema_version: i64 = 10i64
+    pub probe_ok: bool = true
+    pub error_message: Option<str> = .None
+    pub missing_economy_tables: Vec<str> = []
+    pub folded_count: i64 = 0i64
+    pub host_count: i64 = 0i64
+    pub fallback_priced_count: i64 = 0i64
+    pub pending_prune_count: i64 = 0i64
+    pub applied_prune_count: i64 = 0i64
+    pub repo_envelopes_count: i64 = 0i64
+    pub overhead_tokens: i64 = 0i64
+    pub saved_tokens: i64 = 0i64
+    pub observation_count: i64 = 0i64
+    pub fts_observation_count: i64 = 0i64
+    pub prompt_count: i64 = 0i64
+    pub fts_prompt_count: i64 = 0i64
+    pub pending_judgment_count: i64 = 0i64
+}
+
+pub fn StoreHealthSnapshot.healthy() -> StoreHealthSnapshot {
+    StoreHealthSnapshot {
+        db_path: .None
+        schema_version: kite_ctx.store.CURRENT_SCHEMA_VERSION
+        probe_ok: true
+        error_message: .None
+        missing_economy_tables: []
+        folded_count: 0i64
+        host_count: 0i64
+        fallback_priced_count: 0i64
+        pending_prune_count: 0i64
+        applied_prune_count: 0i64
+        repo_envelopes_count: 0i64
+        overhead_tokens: 0i64
+        saved_tokens: 0i64
+        observation_count: 0i64
+        fts_observation_count: 0i64
+        prompt_count: 0i64
+        fts_prompt_count: 0i64
+        pending_judgment_count: 0i64
+    }
+}
+
+priv fn doc_join(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn doc_is_file(p: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(p) catch { std.sys.IoError => return false }
+    st.kind is .File
+}
+
+priv fn doc_is_dir(p: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(p) catch { std.sys.IoError => return false }
+    st.kind is .Dir
+}
+
+priv fn doc_exists(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch { std.sys.IoError => false }
+}
+
+priv fn doc_elapsed_ms(start_ns: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start_ns) / 1_000_000u64
+}
+
+/// Render a human-readable diagnostic summary for `kite ctx doctor`.
+pub fn format_doctor_text(report: DoctorReport) -> str {
+    let overall = if report.ok { "OK" } else { "FAILED" }
+    let lines: Vec<str> = ["kite-ctx doctor v${report.engine_version} [${overall}]"]
+    for check in report.checks {
+        let up = std.text.ascii_upper_str(check.status)
+        lines.push("[${up}] ${check.name} (${check.latency_ms} ms): ${check.detail}")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn check_sqlite_store(store: StoreHealthSnapshot) -> DoctorCheck needs { std.sys.Clock, std.sys.Fs } {
+    let start_ns = std.sys.Clock.now()
+    let label = match store.db_path {
+        .Some(p) => {
+            let kb: u64 = match (try { Option.Some(std.sys.Fs.stat(p)?) } catch { std.sys.IoError => .None }) {
+                .Some(st) => st.len / 1024u64
+                .None => 0u64
+            }
+            "${p} (${kb} KB)"
+        }
+        .None => ":memory:"
+    }
+
+    let latency_ms = doc_elapsed_ms(start_ns)
+    if store.error_message is .Some(err) {
+        return DoctorCheck {
+            name: "sqlite_store"
+            status: "fail"
+            latency_ms: latency_ms
+            detail: "sqlite check failed (${label}): ${err}"
+        }
+    }
+    if !store.probe_ok {
+        return DoctorCheck {
+            name: "sqlite_store"
+            status: "fail"
+            latency_ms: latency_ms
+            detail: "sqlite temp probe mismatch (${label})"
+        }
+    }
+
+    let expected = kite_ctx.store.CURRENT_SCHEMA_VERSION
+    if store.schema_version >= expected {
+        DoctorCheck {
+            name: "sqlite_store"
+            status: "ok"
+            latency_ms: latency_ms
+            detail: "schema v${store.schema_version} healthy (${label})"
+        }
+    } else {
+        DoctorCheck {
+            name: "sqlite_store"
+            status: "warn"
+            latency_ms: latency_ms
+            detail: "schema v${store.schema_version} < expected v${expected} (${label})"
+        }
+    }
+}
+
+priv fn check_session_start_snapshot(workspace: str) -> DoctorCheck needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let start_ns = std.sys.Clock.now()
+    let snap = build_workspace_snapshot(workspace, SnapshotOptions.default())
+    let latency_ms = doc_elapsed_ms(start_ns)
+
+    if snap.skipped_reason is .Some(reason) {
+        return DoctorCheck {
+            name: "session_start_snapshot"
+            status: "warn"
+            latency_ms: latency_ms
+            detail: "snapshot skipped (${reason})"
+        }
+    }
+
+    let warnings: Vec<str> = []
+    if snap.elapsed_ms >= 250u64 {
+        warnings.push("slow scan (${snap.elapsed_ms} ms >= 250 ms)")
+    }
+    if snap.text.len() > MAX_SNAPSHOT_BYTES {
+        warnings.push("oversized snapshot (${snap.text.len()} B > ${MAX_SNAPSHOT_BYTES} B)")
+    }
+    if !snap.oversized_rules.is_empty() {
+        let names: Vec<str> = []
+        for r in snap.oversized_rules {
+            names.push("${r.path} (${r.bytes} B)")
+        }
+        let joined = std.text.join(names, ", ")
+        warnings.push("rule file(s) >24 KB cap: ${joined}")
+    }
+
+    if warnings.is_empty() {
+        DoctorCheck {
+            name: "session_start_snapshot"
+            status: "ok"
+            latency_ms: latency_ms
+            detail: "${snap.text.len()} B generated in ${snap.elapsed_ms} ms"
+        }
+    } else {
+        DoctorCheck {
+            name: "session_start_snapshot"
+            status: "warn"
+            latency_ms: latency_ms
+            detail: std.text.join(warnings, "; ")
+        }
+    }
+}
+
+priv fn check_agent_hooks(home: str) -> DoctorCheck needs { std.sys.Clock, std.sys.Fs } {
+    let start_ns = std.sys.Clock.now()
+    let targets: Vec<(str, str)> = [
+        ("antigravity", doc_join(doc_join(home, ".gemini"), "antigravity")),
+        ("claude", doc_join(home, ".claude")),
+        ("codex", doc_join(home, ".codex")),
+        ("cursor", doc_join(home, ".cursor")),
+    ]
+    let detected: u64 = 0u64
+    let configured: u64 = 0u64
+    let pending: Vec<str> = []
+    for (name, dir) in targets {
+        if !doc_is_dir(dir) {
+            continue
+        }
+        detected += 1u64
+        let has_hook = doc_is_file(doc_join(dir, "hooks.json")) || doc_is_file(doc_join(dir, "settings.json"))
+        if has_hook {
+            configured += 1u64
+        } else {
+            pending.push(name.clone())
+        }
+    }
+    let latency_ms = doc_elapsed_ms(start_ns)
+    if !pending.is_empty() {
+        let pjoined = std.text.join(pending, ", ")
+        DoctorCheck {
+            name: "agent_hooks"
+            status: "warn"
+            latency_ms: latency_ms
+            detail: "${configured} installed, ${detected - configured} pending (${pjoined}) - run `kite ctx init`"
+        }
+    } else if detected == 0u64 {
+        DoctorCheck {
+            name: "agent_hooks"
+            status: "warn"
+            latency_ms: latency_ms
+            detail: "0 installed (no agent homes detected)"
+        }
+    } else {
+        DoctorCheck {
+            name: "agent_hooks"
+            status: "ok"
+            latency_ms: latency_ms
+            detail: "${configured} installed/up-to-date"
+        }
+    }
+}
+
+priv fn check_prompt_audit(workspace: str) -> DoctorCheck needs { std.sys.Clock, std.sys.Fs } {
+    let start_ns = std.sys.Clock.now()
+    let candidates: Vec<(str, str)> = [
+        ("AGENTS.md", doc_join(workspace, "AGENTS.md")),
+        ("CLAUDE.md", doc_join(workspace, "CLAUDE.md")),
+        ("GEMINI.md", doc_join(workspace, "GEMINI.md")),
+        (".cursorrules", doc_join(workspace, ".cursorrules")),
+        (".github/copilot-instructions.md", doc_join(doc_join(workspace, ".github"), "copilot-instructions.md")),
+    ]
+    let total_files: u64 = 0u64
+    let total_tokens: u64 = 0u64
+    let oversized_files: u64 = 0u64
+    for (_rel, full) in candidates {
+        let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(full)?) } catch { std.sys.IoError => .None }
+        if st_opt is .Some(st) {
+            if st.kind is .File {
+                total_files += 1u64
+                if st.len > RULE_FILE_CAP_BYTES {
+                    oversized_files += 1u64
+                }
+                let raw_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(full)?) } catch {
+                    std.sys.IoError => .None
+                    Malformed => .None
+                }
+                if raw_opt is .Some(raw) {
+                    total_tokens += kite_ctx.core.estimate_tokens(raw)
+                }
+            }
+        }
+    }
+    let latency_ms = doc_elapsed_ms(start_ns)
+    if oversized_files > 0u64 {
+        DoctorCheck {
+            name: "prompt_audit"
+            status: "warn"
+            latency_ms: latency_ms
+            detail: "${total_files} file(s), ${total_tokens} static tokens, ${oversized_files} oversized file(s) (>24 KB rule cap)"
+        }
+    } else {
+        DoctorCheck {
+            name: "prompt_audit"
+            status: "ok"
+            latency_ms: latency_ms
+            detail: "${total_files} file(s), ${total_tokens} static tokens, 0 wasted"
+        }
+    }
+}
+
+priv fn check_kite_binary(home: str) -> DoctorCheck needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let start_ns = std.sys.Clock.now()
+    let is_win = std.path.host_flavor() is .Windows
+    let bin_name = if is_win { "kite.exe" } else { "kite" }
+
+    let candidates: Vec<str> = [
+        doc_join(doc_join(doc_join(doc_join(home, "AppData"), "Roaming"), "Kite Code"), doc_join("bin", "kite.exe")),
+        doc_join(doc_join(home, ".kite"), doc_join("bin", bin_name)),
+    ]
+    if std.sys.Env.var_non_empty("APPDATA") is .Some(appdata) {
+        candidates.push(doc_join(doc_join(appdata, "Kite Code"), doc_join("bin", "kite.exe")))
+    }
+
+    for cand in candidates {
+        if doc_is_file(cand) {
+            return DoctorCheck {
+                name: "kite_binary"
+                status: "ok"
+                latency_ms: doc_elapsed_ms(start_ns)
+                detail: "found at ${cand}"
+            }
+        }
+    }
+
+    if std.sys.Env.var_non_empty("PATH") is .Some(path_var) {
+        let dirs = std.path.split_paths(path_var)
+        for d in dirs {
+            let p = doc_join(d, bin_name)
+            if doc_is_file(p) {
+                return DoctorCheck {
+                    name: "kite_binary"
+                    status: "ok"
+                    latency_ms: doc_elapsed_ms(start_ns)
+                    detail: "found on PATH at ${p}"
+                }
+            }
+        }
+    }
+
+    DoctorCheck {
+        name: "kite_binary"
+        status: "warn"
+        latency_ms: doc_elapsed_ms(start_ns)
+        detail: "${bin_name} not found under %APPDATA%\\Kite Code\\bin or PATH"
+    }
+}
+
+priv fn check_economy_schema(store: StoreHealthSnapshot) -> DoctorCheck needs { std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let latency_ms = doc_elapsed_ms(start_ns)
+    if !store.missing_economy_tables.is_empty() {
+        let mjoined = std.text.join(store.missing_economy_tables.clone(), ", ")
+        DoctorCheck {
+            name: "multi_host_traces_and_economy_schema"
+            status: "fail"
+            latency_ms: latency_ms
+            detail: "missing v7 economy table(s): ${mjoined}"
+        }
+    } else {
+        DoctorCheck {
+            name: "multi_host_traces_and_economy_schema"
+            status: "ok"
+            latency_ms: latency_ms
+            detail: "v7 economy schema (12 tables) healthy; ${store.folded_count} folded trace(s) across ${store.host_count} host(s)"
+        }
+    }
+}
+
+priv fn check_fallback_priced_sessions(store: StoreHealthSnapshot) -> DoctorCheck needs { std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let latency_ms = doc_elapsed_ms(start_ns)
+    if store.fallback_priced_count == 0i64 {
+        DoctorCheck {
+            name: "fallback_priced_sessions"
+            status: "ok"
+            latency_ms: latency_ms
+            detail: "0 fallback-priced folded sessions"
+        }
+    } else {
+        DoctorCheck {
+            name: "fallback_priced_sessions"
+            status: "warn"
+            latency_ms: latency_ms
+            detail: "${store.fallback_priced_count} folded session(s) used fallback pricing"
+        }
+    }
+}
+
+priv fn check_tool_prune_quiet_window(store: StoreHealthSnapshot) -> DoctorCheck needs { std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let latency_ms = doc_elapsed_ms(start_ns)
+    if store.pending_prune_count == 0i64 {
+        DoctorCheck {
+            name: "tool_prune_quiet_window"
+            status: "ok"
+            latency_ms: latency_ms
+            detail: "0 pending quiet-window proposals (${store.applied_prune_count} applied)"
+        }
+    } else {
+        DoctorCheck {
+            name: "tool_prune_quiet_window"
+            status: "warn"
+            latency_ms: latency_ms
+            detail: "${store.pending_prune_count} pending tool-prune proposal(s) (${store.applied_prune_count} applied)"
+        }
+    }
+}
+
+priv fn check_loop_guard_and_overhead(store: StoreHealthSnapshot) -> DoctorCheck needs { std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let overhead_frac = if store.saved_tokens <= 0i64 {
+        0.0
+    } else {
+        store.overhead_tokens.to_f64() / store.saved_tokens.to_f64()
+    }
+    let status = if overhead_frac > 0.25 { "warn" } else { "ok" }
+    let pct_tenths = (overhead_frac * 1000.0).to_i64()
+    let whole = pct_tenths / 10i64
+    let frac = pct_tenths - whole * 10i64
+    DoctorCheck {
+        name: "loop_guard_and_overhead"
+        status: status
+        latency_ms: doc_elapsed_ms(start_ns)
+        detail: "envelopes: ${store.repo_envelopes_count} total; mechanism overhead ${whole}.${frac}% (${store.overhead_tokens} tok)"
+    }
+}
+
+priv fn has_array_rustflags(raw: str) -> bool {
+    let at: u64 = 0u64
+    while at < raw.len() {
+        let s = at
+        let e = std.bytes.next_line(raw, mut at)
+        let t = raw[s..e].trim_view()
+        if !t.starts_with("#") && t.starts_with("rustflags") && t.contains("[") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_build_env_hygiene(workspace: str) -> DoctorCheck needs { std.sys.Clock, std.sys.Fs } {
+    let start_ns = std.sys.Clock.now()
+    let warnings: Vec<str> = []
+
+    let cargo_cfg = doc_join(doc_join(workspace, ".cargo"), "config.toml")
+    if doc_is_file(cargo_cfg) {
+        let raw_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(cargo_cfg)?) } catch {
+            std.sys.IoError => .None
+            Malformed => .None
+        }
+        if raw_opt is .Some(raw) {
+            if has_array_rustflags(raw) {
+                warnings.push(".cargo/config.toml defines array `rustflags = [...]` (invalidates shared CARGO_TARGET_DIR)")
+            }
+        }
+    }
+
+    let repo_has_nm = doc_is_dir(doc_join(workspace, "node_modules"))
+    let worktrees_dir = doc_join(doc_join(workspace, ".kite"), "worktrees")
+    let missing_nm: u64 = 0u64
+    let leaked_targets: u64 = 0u64
+    let entries = std.sys.Fs.list(worktrees_dir) catch { std.sys.IoError => [] }
+    let seen: u64 = 0u64
+    for entry in entries {
+        if seen >= 32u64 {
+            break
+        }
+        seen += 1u64
+        if !(entry.kind is .Dir) {
+            continue
+        }
+        let wt = doc_join(worktrees_dir, entry.name)
+        if repo_has_nm && doc_is_file(doc_join(wt, "package.json")) && !doc_exists(doc_join(wt, "node_modules")) {
+            missing_nm += 1u64
+        }
+        if doc_is_dir(doc_join(doc_join(wt, "src-tauri"), "target")) {
+            leaked_targets += 1u64
+        }
+    }
+    if missing_nm > 0u64 {
+        warnings.push("${missing_nm} worktree(s) missing node_modules junction")
+    }
+    if leaked_targets > 0u64 {
+        warnings.push("${leaked_targets} worktree(s) contain leaked src-tauri/target dir(s)")
+    }
+
+    let latency_ms = doc_elapsed_ms(start_ns)
+    if warnings.is_empty() {
+        DoctorCheck {
+            name: "build_env_hygiene"
+            status: "ok"
+            latency_ms: latency_ms
+            detail: "worktree junctions, cargo config tracking, and heavy-check locks healthy"
+        }
+    } else {
+        DoctorCheck {
+            name: "build_env_hygiene"
+            status: "warn"
+            latency_ms: latency_ms
+            detail: std.text.join(warnings, "; ")
+        }
+    }
+}
+
+priv fn check_memory_fts_and_judgments(store: StoreHealthSnapshot) -> Vec<DoctorCheck> needs { std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let latency_ms = doc_elapsed_ms(start_ns)
+    let fts_ok = store.observation_count == store.fts_observation_count &&
+        store.prompt_count == store.fts_prompt_count
+    let fts_check = DoctorCheck {
+        name: "memory_fts_parity"
+        status: if fts_ok { "ok" } else { "fail" }
+        latency_ms: latency_ms
+        detail: "observations=${store.observation_count}/${store.fts_observation_count} fts5, prompts=${store.prompt_count}/${store.fts_prompt_count} fts5"
+    }
+    let j_check = DoctorCheck {
+        name: "memory_judgments_and_reviews"
+        status: if store.pending_judgment_count > 0i64 { "warn" } else { "ok" }
+        latency_ms: latency_ms
+        detail: "${store.pending_judgment_count} pending judgment(s)"
+    }
+    [move fts_check, move j_check]
+}
+
+/// Run diagnostic checks against the store health snapshot, `SessionStart` snapshot
+/// generator, agent hooks, Turn-0 prompt audit, `kite` binary reachability, and build env.
+pub fn run_doctor(
+    store_opt: Option<StoreHealthSnapshot>,
+    home: str,
+    workspace: str,
+) -> DoctorReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let store = store_opt ?? StoreHealthSnapshot.healthy()
+    let checks: Vec<DoctorCheck> = [
+        check_sqlite_store(store),
+        check_session_start_snapshot(workspace),
+        check_agent_hooks(home),
+        check_prompt_audit(workspace),
+        check_kite_binary(home),
+        check_economy_schema(store),
+        check_fallback_priced_sessions(store),
+        check_tool_prune_quiet_window(store),
+        check_loop_guard_and_overhead(store),
+        check_build_env_hygiene(workspace),
+    ]
+    let mem_checks = check_memory_fts_and_judgments(store)
+    for mc in mem_checks {
+        checks.push(mc.clone())
+    }
+
+    let ok = true
+    for c in checks {
+        if c.status == "fail" {
+            ok = false
+            break
+        }
+    }
+
+    DoctorReport {
+        ok: ok
+        engine_version: DOCTOR_ENGINE_VERSION
+        checks: move checks
+    }
+}

@@ -1,0 +1,173 @@
+namespace kite_ctx.protocol.harness
+
+// Read-only declarative planner (`plan_harness`) with compact diffs and per-host rule budgets.
+
+/// Build a 100% read-only declarative plan comparing desired harness state against `HarnessFs`.
+/// Emits `Create | Update | Disable | Skip` actions with compact diff previews and
+/// computes projected `always_on` rule budgets for every target host.
+pub fn plan_harness(
+    home: str,
+    options: HarnessOptions,
+) -> HarnessPlan needs { HarnessFs } fails { kite_ctx.core.CtxError } {
+    let detected_hosts = detect_installed_hosts(home)
+    let target_hosts = resolve_target_hosts(detected_hosts, options.hosts)
+
+    let all_desired: Vec<DesiredFilePlan> = Vec.new<DesiredFilePlan>()
+    for host in target_hosts {
+        let host_plans = build_host_desired_files(host, home, options)?
+        for hp in host_plans {
+            all_desired.push(hp.clone())
+        }
+    }
+
+    let planned_overrides = index_planned_overrides(all_desired)
+
+    let actions: Vec<HarnessPlanAction> = Vec.new<HarnessPlanAction>()
+    let create_count: u64 = 0u64
+    let update_count: u64 = 0u64
+    let disable_count: u64 = 0u64
+    let skip_count: u64 = 0u64
+
+    for desired in all_desired {
+        let exists = HarnessFs.is_file(desired.path)
+        let current_content = if exists {
+            HarnessFs.read_file(desired.path) catch { _ => "" }
+        } else {
+            ""
+        }
+        let current_bytes = current_content.len()
+
+        let kind: PlanActionKind = .Skip
+        let desired_bytes: u64 = 0u64
+        let diff_preview: Option<str> = .None
+
+        match desired.desired_content {
+            .None => {
+                if exists {
+                    disable_count += 1u64
+                    let (_summary, preview) = kite_ctx.core.skills.compute_compact_diff(current_content, "")
+                    kind = .Disable
+                    desired_bytes = 0u64
+                    diff_preview = non_empty_diff(preview)
+                } else {
+                    skip_count += 1u64
+                    kind = .Skip
+                    desired_bytes = 0u64
+                    diff_preview = .None
+                }
+            }
+            .Some(next) => {
+                if !exists {
+                    create_count += 1u64
+                    let (_summary, preview) = kite_ctx.core.skills.compute_compact_diff("", next)
+                    kind = .Create
+                    desired_bytes = next.len()
+                    diff_preview = non_empty_diff(preview)
+                } else if normalize_newlines(current_content) == normalize_newlines(next) {
+                    skip_count += 1u64
+                    kind = .Skip
+                    desired_bytes = next.len()
+                    diff_preview = .None
+                } else {
+                    let (_summary, preview) = kite_ctx.core.skills.compute_compact_diff(current_content, next)
+                    if desired.force_disable_kind {
+                        disable_count += 1u64
+                        kind = .Disable
+                    } else {
+                        update_count += 1u64
+                        kind = .Update
+                    }
+                    desired_bytes = next.len()
+                    diff_preview = non_empty_diff(preview)
+                }
+            }
+        }
+
+        let action_content: Option<str> = if kind == PlanActionKind.Skip {
+            .None
+        } else {
+            desired.desired_content.clone()
+        }
+
+        actions.push(HarnessPlanAction {
+            host: desired.host
+            component: desired.component
+            kind: kind
+            path: desired.path.clone()
+            summary: desired.summary.clone()
+            diff_preview: diff_preview
+            current_bytes: current_bytes
+            desired_bytes: desired_bytes
+            desired_content: action_content
+        })
+    }
+
+    let rule_budgets: Vec<HostRuleBudget> = Vec.new<HostRuleBudget>()
+    let warnings: Vec<str> = Vec.new<str>()
+
+    if target_hosts.is_empty() {
+        warnings.push(
+            "no coding-agent host directories detected under home; specify explicit hosts to scaffold new configs",
+        )
+    }
+
+    for host in target_hosts {
+        let budget = compute_host_rule_budget(host, home, planned_overrides)
+        let dname = harness_host_display_name(host)
+        if budget.over_budget {
+            warnings.push(
+                "$dname always_on rule surface exceeds ${budget.over_budget_threshold_bytes} B budget (${budget.total_bytes} B across ${budget.files.len()} file(s))",
+            )
+        } else if budget.warning {
+            warnings.push(
+                "$dname always_on rule surface exceeds ${budget.warning_threshold_bytes} B warning cap (${budget.total_bytes} B across ${budget.files.len()} file(s))",
+            )
+        }
+        rule_budgets.push(move budget)
+    }
+
+    let has_changes = (create_count + update_count + disable_count) > 0u64
+
+    HarnessPlan {
+        detected_hosts: detected_hosts
+        target_hosts: target_hosts
+        profile: options.profile
+        replace_external_memory: options.replace_external_memory
+        actions: move actions
+        rule_budgets: move rule_budgets
+        create_count: create_count
+        update_count: update_count
+        disable_count: disable_count
+        skip_count: skip_count
+        has_changes: has_changes
+        warnings: move warnings
+    }
+}
+
+priv fn resolve_target_hosts(
+    detected: Vec<HarnessHost>,
+    requested: Vec<HarnessHost>,
+) -> Vec<HarnessHost> {
+    if requested.is_empty() {
+        return detected.clone()
+    }
+    let out: Vec<HarnessHost> = Vec.new<HarnessHost>()
+    for host in all_harness_hosts() {
+        if vec_contains_host(requested, host) {
+            out.push(host)
+        }
+    }
+    out
+}
+
+priv fn normalize_newlines(raw: str) -> str {
+    raw.replace("\r\n", "\n")
+}
+
+priv fn non_empty_diff(diff: str) -> Option<str> {
+    if diff.trim().is_empty() {
+        .None
+    } else {
+        .Some(diff.clone())
+    }
+}

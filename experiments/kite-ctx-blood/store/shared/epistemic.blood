@@ -1,0 +1,451 @@
+namespace kite_ctx.store.shared
+
+/// Maximum number of epistemic entries kept in the store before LRU eviction runs.
+pub const MAX_EPISTEMIC_CACHE_ENTRIES: u64 = 4096u64
+
+/// Hierarchical lookup scope for epistemic deduplication.
+@derive(Eq, Show, std.Json)
+pub struct EpistemicScope {
+    pub session_id: str
+    pub parent_session_id: Option<str>
+    pub swarm_id: Option<str>
+}
+
+pub fn EpistemicScope.session(move session_id: str) -> EpistemicScope {
+    EpistemicScope {
+        session_id: move session_id
+        parent_session_id: .None
+        swarm_id: .None
+    }
+}
+
+pub fn EpistemicScope.with_parent(s: EpistemicScope, parent_session_id: Option<str>) -> EpistemicScope {
+    let filtered: Option<str> = match parent_session_id {
+        .Some(p) => if p.trim_view().is_empty() { .None } else { .Some(p.clone()) }
+        .None => .None
+    }
+    EpistemicScope {
+        session_id: s.session_id.clone()
+        parent_session_id: move filtered
+        swarm_id: s.swarm_id.clone()
+    }
+}
+
+pub fn EpistemicScope.with_swarm(s: EpistemicScope, swarm_id: Option<str>) -> EpistemicScope {
+    let filtered: Option<str> = match swarm_id {
+        .Some(sw) => if sw.trim_view().is_empty() { .None } else { .Some(sw.clone()) }
+        .None => .None
+    }
+    EpistemicScope {
+        session_id: s.session_id.clone()
+        parent_session_id: s.parent_session_id.clone()
+        swarm_id: move filtered
+    }
+}
+
+priv fn lookup_chain(s: EpistemicScope) -> Vec<(str, str)> {
+    let chain: Vec<(str, str)> = Vec.with_capacity<(str, str)>(3u64)
+    let sid = s.session_id.trim()
+    if !sid.is_empty() {
+        chain.push(("session", sid.clone()))
+    }
+    if s.parent_session_id is .Some(pid) {
+        let p = pid.trim()
+        if !p.is_empty() && p != sid {
+            chain.push(("session", p))
+        }
+    }
+    if s.swarm_id is .Some(sw) {
+        let st = sw.trim()
+        if !st.is_empty() {
+            chain.push(("swarm", st))
+        }
+    }
+    chain
+}
+
+/// Persisted snapshot of a previously delivered symbol.
+@derive(Eq, Show, std.Json)
+pub struct EpistemicRecord {
+    pub rel_path: str
+    pub symbol_fqn: str
+    pub body_blake3: str
+    pub sig_blake3: str
+    pub body_snapshot: str
+    pub delivered_turn: u32
+    pub seen_at: i64
+    pub via_scope: str
+}
+
+/// Outcome returned by `epistemic_deliver_symbol`.
+@derive(Eq, Show, std.Json)
+pub enum EpistemicDelivery {
+    Full { content: str, turn: u32 }
+    UnchangedStub { stub: str, prior_turn: u32, via_scope: str }
+    SymbolDiff { diff: str, prior_turn: u32, new_turn: u32 }
+}
+
+priv fn epi_cell_str(rows: bsqlite.RowSet, r: u64, c: u64) -> str {
+    rows.rows[r].vals[c].as_str().unwrap_or("")
+}
+
+priv fn epi_cell_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    rows.rows[r].vals[c].as_i64().unwrap_or(0i64)
+}
+
+priv fn epi_cell_u32(rows: bsqlite.RowSet, r: u64, c: u64) -> u32 {
+    let v = epi_cell_i64(rows, r, c)
+    if v < 0i64 { 0u32 } else { v.to_u32() }
+}
+
+/// Compute the next monotonically increasing delivery turn for `session_id` from SQLite.
+pub fn epistemic_next_turn(
+    mut db: bsqlite.Database,
+    session_id: str,
+) -> u32 needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let sid = session_id.trim()
+    let sql = "SELECT COALESCE(MAX(delivered_turn), 0) FROM epistemic_seen WHERE scope_kind = 'session' AND scope_id = ?1"
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(sid)]
+    let rows = db.query_params(sql, params.view_of()) catch { e => fail kite_ctx.store.map_sql_err(e) }
+    if rows.is_empty() {
+        return 1u32
+    }
+    let cur = epi_cell_u32(rows, 0u64, 0u64)
+    cur + 1u32
+}
+
+/// Count total rows currently tracked in `epistemic_seen`.
+pub fn epistemic_count(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let rows = db.query("SELECT COUNT(*) FROM epistemic_seen") catch { e => fail kite_ctx.store.map_sql_err(e) }
+    if rows.is_empty() {
+        return 0u64
+    }
+    let v = epi_cell_i64(rows, 0u64, 0u64)
+    if v < 0i64 { 0u64 } else { v.to_u64() }
+}
+
+/// Enforce an LRU cap on `epistemic_seen` by deleting the oldest rows beyond `max_entries`.
+pub fn epistemic_enforce_lru_cap(
+    mut db: bsqlite.Database,
+    max_entries: u64,
+) -> i64 needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let total = epistemic_count(mut db)?
+    if total <= max_entries {
+        return 0i64
+    }
+    let excess = (total - max_entries).to_i64()
+    let sql = "DELETE FROM epistemic_seen WHERE rowid IN (SELECT rowid FROM epistemic_seen ORDER BY seen_at ASC, delivered_turn ASC LIMIT ?1)"
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(excess)]
+    db.exec_params(sql, params.view_of()) catch { e => fail kite_ctx.store.map_sql_err(e) }
+}
+
+/// Look up a previously delivered symbol across `session`, `parent_session_id`, and `swarm_id`.
+pub fn epistemic_lookup_hierarchy(
+    mut db: bsqlite.Database,
+    scope: EpistemicScope,
+    repo_key: str,
+    rel_path: str,
+    symbol_fqn: str,
+) -> Option<EpistemicRecord> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let chain = lookup_chain(scope)
+    let sql = "SELECT rel_path, symbol_fqn, body_blake3, sig_blake3, body_snapshot, delivered_turn, seen_at FROM epistemic_seen WHERE scope_kind = ?1 AND scope_id = ?2 AND repo_key = ?3 AND rel_path = ?4 AND symbol_fqn = ?5"
+    for entry in chain {
+        let kind = entry.0
+        let id = entry.1
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(kind.clone()),
+            bsqlite.OwnedVal.text(id.clone()),
+            bsqlite.OwnedVal.text(repo_key),
+            bsqlite.OwnedVal.text(rel_path),
+            bsqlite.OwnedVal.text(symbol_fqn),
+        ]
+        let rows = db.query_params(sql, params.view_of()) catch { e => fail kite_ctx.store.map_sql_err(e) }
+        if !rows.is_empty() {
+            return .Some(EpistemicRecord {
+                rel_path: epi_cell_str(rows, 0u64, 0u64)
+                symbol_fqn: epi_cell_str(rows, 0u64, 1u64)
+                body_blake3: epi_cell_str(rows, 0u64, 2u64)
+                sig_blake3: epi_cell_str(rows, 0u64, 3u64)
+                body_snapshot: epi_cell_str(rows, 0u64, 4u64)
+                delivered_turn: epi_cell_u32(rows, 0u64, 5u64)
+                seen_at: epi_cell_i64(rows, 0u64, 6u64)
+                via_scope: "${kind}:${id}"
+            })
+        }
+    }
+    .None
+}
+
+/// Persist an epistemic symbol record into `session` and `swarm` targets (if present) and apply LRU cap.
+pub fn epistemic_persist_for_scope(
+    mut db: bsqlite.Database,
+    scope: EpistemicScope,
+    repo_key: str,
+    rec: EpistemicRecord,
+) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let targets: Vec<(str, str)> = Vec.with_capacity<(str, str)>(2u64)
+    let sid = scope.session_id.trim()
+    if !sid.is_empty() {
+        targets.push(("session", sid))
+    }
+    if scope.swarm_id is .Some(sw) {
+        let st = sw.trim()
+        if !st.is_empty() {
+            targets.push(("swarm", st))
+        }
+    }
+    if targets.is_empty() {
+        return
+    }
+    let sql = "INSERT INTO epistemic_seen (scope_kind, scope_id, repo_key, rel_path, symbol_fqn, body_blake3, sig_blake3, body_snapshot, delivered_turn, seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(scope_kind, scope_id, repo_key, rel_path, symbol_fqn) DO UPDATE SET body_blake3 = excluded.body_blake3, sig_blake3 = excluded.sig_blake3, body_snapshot = excluded.body_snapshot, delivered_turn = excluded.delivered_turn, seen_at = excluded.seen_at"
+    for target in targets {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(target.0),
+            bsqlite.OwnedVal.text(target.1),
+            bsqlite.OwnedVal.text(repo_key),
+            bsqlite.OwnedVal.text(rec.rel_path.clone()),
+            bsqlite.OwnedVal.text(rec.symbol_fqn.clone()),
+            bsqlite.OwnedVal.text(rec.body_blake3.clone()),
+            bsqlite.OwnedVal.text(rec.sig_blake3.clone()),
+            bsqlite.OwnedVal.text(rec.body_snapshot.clone()),
+            bsqlite.OwnedVal.Int(rec.delivered_turn.to_i64()),
+            bsqlite.OwnedVal.Int(rec.seen_at),
+        ]
+        let _ = db.exec_params(sql, params.view_of()) catch { e => fail kite_ctx.store.map_sql_err(e) }
+    }
+    let _ = epistemic_enforce_lru_cap(mut db, MAX_EPISTEMIC_CACHE_ENTRIES)?
+}
+
+/// Resolve how a symbol should be delivered to `scope`:
+/// full body (unseen / `fresh`), 1-line stub (unchanged hash, zero DB write),
+/// or compact symbol unified diff (when smaller than the full body).
+pub fn epistemic_deliver_symbol(
+    mut db: bsqlite.Database,
+    scope: EpistemicScope,
+    repo_key: str,
+    rel_path: str,
+    symbol_fqn: str,
+    start_line: u32,
+    end_line: u32,
+    body_blake3: str,
+    sig_blake3: str,
+    current_body: str,
+    fresh: bool,
+) -> EpistemicDelivery needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let norm_rel = rel_path.replace("\\", "/")
+
+    if !fresh {
+        let prior_opt = epistemic_lookup_hierarchy(mut db, scope.clone(), repo_key, norm_rel, symbol_fqn)?
+        if prior_opt is .Some(prior) {
+            if prior.body_blake3 == body_blake3 {
+                let stub = "[Seen, unchanged: ${norm_rel}:${start_line}-${end_line} ${symbol_fqn} (t#${prior.delivered_turn}, pass fresh=true for full)]"
+                return .UnchangedStub {
+                    stub: stub
+                    prior_turn: prior.delivered_turn
+                    via_scope: prior.via_scope
+                }
+            }
+            let diff = compute_symbol_unified_diff(
+                norm_rel,
+                symbol_fqn,
+                start_line,
+                prior.body_snapshot,
+                current_body,
+                prior.delivered_turn,
+            )
+            let new_turn = epistemic_next_turn(mut db, scope.session_id)?
+            let rec = EpistemicRecord {
+                rel_path: norm_rel
+                symbol_fqn: symbol_fqn.clone()
+                body_blake3: body_blake3.clone()
+                sig_blake3: sig_blake3.clone()
+                body_snapshot: current_body.clone()
+                delivered_turn: new_turn
+                seen_at: shared_now_unix_secs()
+                via_scope: "session:${scope.session_id.trim_view()}"
+            }
+            epistemic_persist_for_scope(mut db, scope, repo_key, rec)?
+
+            if kite_ctx.core.estimate_tokens(diff) < kite_ctx.core.estimate_tokens(current_body) {
+                return .SymbolDiff {
+                    diff: diff
+                    prior_turn: prior.delivered_turn
+                    new_turn: new_turn
+                }
+            }
+            return .Full {
+                content: current_body.clone()
+                turn: new_turn
+            }
+        }
+    }
+
+    let new_turn = epistemic_next_turn(mut db, scope.session_id)?
+    let rec = EpistemicRecord {
+        rel_path: norm_rel
+        symbol_fqn: symbol_fqn.clone()
+        body_blake3: body_blake3.clone()
+        sig_blake3: sig_blake3.clone()
+        body_snapshot: current_body.clone()
+        delivered_turn: new_turn
+        seen_at: shared_now_unix_secs()
+        via_scope: "session:${scope.session_id.trim_view()}"
+    }
+    epistemic_persist_for_scope(mut db, scope, repo_key, rec)?
+
+    .Full {
+        content: current_body.clone()
+        turn: new_turn
+    }
+}
+
+/// Explicitly mark a symbol as already seen in `scope` (and `swarm_id` if set).
+pub fn epistemic_mark_seen(
+    mut db: bsqlite.Database,
+    scope: EpistemicScope,
+    repo_key: str,
+    rel_path: str,
+    symbol_fqn: str,
+    body_blake3: str,
+    sig_blake3: str,
+    body_snapshot: str,
+) -> u32 needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let turn = epistemic_next_turn(mut db, scope.session_id)?
+    let rec = EpistemicRecord {
+        rel_path: rel_path.replace("\\", "/")
+        symbol_fqn: symbol_fqn.clone()
+        body_blake3: body_blake3.clone()
+        sig_blake3: sig_blake3.clone()
+        body_snapshot: body_snapshot.clone()
+        delivered_turn: turn
+        seen_at: shared_now_unix_secs()
+        via_scope: "session:${scope.session_id.trim_view()}"
+    }
+    epistemic_persist_for_scope(mut db, scope, repo_key, rec)?
+    turn
+}
+
+/// Delete all recorded epistemic rows for `(scope_kind, scope_id)`.
+pub fn epistemic_clear_scope(
+    mut db: bsqlite.Database,
+    scope_kind: str,
+    scope_id: str,
+) -> i64 needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let sql = "DELETE FROM epistemic_seen WHERE scope_kind = ?1 AND scope_id = ?2"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(scope_kind),
+        bsqlite.OwnedVal.text(scope_id),
+    ]
+    db.exec_params(sql, params.view_of()) catch { e => fail kite_ctx.store.map_sql_err(e) }
+}
+
+priv fn trim_trailing_newlines(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == 10u8 || b == 13u8 || b == 32u8 || b == 9u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end].clone()
+}
+
+/// Compute a compact symbol-level unified diff with 1 line of surrounding context.
+pub fn compute_symbol_unified_diff(
+    rel_path: str,
+    symbol_fqn: str,
+    start_line: u32,
+    old_body: str,
+    new_body: str,
+    prior_turn: u32,
+) -> str {
+    let old_lines = old_body.lines()
+    let new_lines = new_body.lines()
+    let m = old_lines.len()
+    let n = new_lines.len()
+
+    let prefix: u64 = 0u64
+    while prefix < m && prefix < n && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1u64
+    }
+    let suffix: u64 = 0u64
+    while suffix < (m - prefix) && suffix < (n - prefix) && old_lines[m - 1u64 - suffix] == new_lines[n - 1u64 - suffix] {
+        suffix += 1u64
+    }
+
+    let om = (m - prefix) - suffix
+    let nm = (n - prefix) - suffix
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("[Diff: ${rel_path}:${start_line} ${symbol_fqn} (since t#${prior_turn})]\n")
+
+    if prefix > 0u64 {
+        out.push_str("  ${old_lines[prefix - 1u64]}\n")
+    }
+
+    if om * nm <= 20_000u64 {
+        let stride = nm + 1u64
+        let dp: Vec<u32> = Vec.filled<u32>((om + 1u64) * stride, 0u32)
+        let ri: u64 = om
+        while ri > 0u64 {
+            let i = ri - 1u64
+            let rj: u64 = nm
+            while rj > 0u64 {
+                let j = rj - 1u64
+                if old_lines[prefix + i] == new_lines[prefix + j] {
+                    dp[i * stride + j] = dp[(i + 1u64) * stride + (j + 1u64)] + 1u32
+                } else {
+                    let down = dp[(i + 1u64) * stride + j]
+                    let right = dp[i * stride + (j + 1u64)]
+                    dp[i * stride + j] = if down >= right { down } else { right }
+                }
+                rj -= 1u64
+            }
+            ri -= 1u64
+        }
+
+        let i: u64 = 0u64
+        let j: u64 = 0u64
+        while i < om && j < nm {
+            if old_lines[prefix + i] == new_lines[prefix + j] {
+                out.push_str("  ${old_lines[prefix + i]}\n")
+                i += 1u64
+                j += 1u64
+            } else if dp[(i + 1u64) * stride + j] >= dp[i * stride + (j + 1u64)] {
+                out.push_str("- ${old_lines[prefix + i]}\n")
+                i += 1u64
+            } else {
+                out.push_str("+ ${new_lines[prefix + j]}\n")
+                j += 1u64
+            }
+        }
+        while i < om {
+            out.push_str("- ${old_lines[prefix + i]}\n")
+            i += 1u64
+        }
+        while j < nm {
+            out.push_str("+ ${new_lines[prefix + j]}\n")
+            j += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < om {
+            out.push_str("- ${old_lines[prefix + i]}\n")
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < nm {
+            out.push_str("+ ${new_lines[prefix + j]}\n")
+            j += 1u64
+        }
+    }
+
+    if suffix > 0u64 {
+        out.push_str("  ${old_lines[m - suffix]}\n")
+    }
+
+    let raw = std.bytes.Bytes.into_str(move out) catch { _ => "" }
+    trim_trailing_newlines(raw)
+}

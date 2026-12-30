@@ -1,0 +1,1104 @@
+namespace kite_ctx.core.analysis
+
+// Pure closed-loop TTL-clock Free-Ride Cold-Boundary Compaction controller (`comp_repay == 0`).
+//
+// - `Hot`: cache is alive; never mutate the historical prefix (`comp_repay == 0`).
+// - `ColdBoundary`: TTL expired; apply reversible compaction (closed-round reasoning drop,
+//   CCR-backed observation masking with anchors, and ViewLatch reset) at `comp_repay == 0`.
+// - `EmergencyWindowGuard`: context hit the hard window ratio; apply bounded emergency fold.
+
+const MAX_ANCHOR_FRAGMENTS: u64 = 2u64
+const MAX_ANCHOR_TOTAL_CHARS: u64 = 160u64
+const MAX_SINGLE_ANCHOR_CHARS: u64 = 96u64
+
+/// Temperature classification of a session's provider KV prefix cache.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PrefixTemperature {
+    Hot
+    ColdBoundary
+    EmergencyWindowGuard
+}
+
+/// Role of a message inside the compaction engine.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FoldRole {
+    System
+    User
+    Assistant
+    Tool
+}
+
+/// Semantic content type of a message inside the compaction engine.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FoldContentType {
+    Text
+    Reasoning
+    ToolCall
+    ToolResult
+}
+
+/// Minimal message representation for pure Free-Ride compaction.
+@derive(Eq, Show, std.Json)
+pub struct FoldMessage {
+    pub id: str
+    pub role: FoldRole
+    pub content_type: FoldContentType
+    pub text: str
+    pub tool_name: Option<str> = .None
+    pub tool_call_id: Option<str> = .None
+}
+
+/// Latched per-reference output state used to keep quiet-turn KV prefixes byte-identical.
+@derive(Eq, Show, std.Json)
+pub struct ViewLatchEntry {
+    pub text: Option<str> = .None
+    pub hidden: bool = false
+}
+
+/// Fold-gated view latch table reset at cold-boundary compaction events.
+@derive(Show)
+pub struct ViewLatchState {
+    pub config_digest: str
+    pub entries: Map<str, ViewLatchEntry>
+}
+
+pub fn ViewLatchState.default() -> ViewLatchState {
+    ViewLatchState {
+        config_digest: ""
+        entries: Map.new()
+    }
+}
+
+/// Clear all latched entries at an explicit compaction boundary.
+pub fn reset_view_latches(mut state: ViewLatchState) {
+    state.entries.clear()
+}
+
+/// Provider-specific prompt caching economics.
+@derive(Show)
+pub struct CacheEconomics {
+    pub provider: str
+    pub write_factor: f64
+    pub read_factor: f64
+    pub ttl_secs: f64
+}
+
+pub fn CacheEconomics.for_provider(provider: str) -> CacheEconomics {
+    let trimmed = provider.trim()
+    let p = std.text.ascii_lower_str(trimmed)
+    if p == "anthropic" || p == "claude" || p == "bedrock" {
+        return CacheEconomics {
+            provider: "anthropic"
+            write_factor: 1.25
+            read_factor: 0.10
+            ttl_secs: 300.0
+        }
+    }
+    if p == "openai" || p == "codex" {
+        return CacheEconomics {
+            provider: "openai"
+            write_factor: 1.0
+            read_factor: 0.50
+            ttl_secs: 600.0
+        }
+    }
+    if p == "gemini" || p == "google" || p == "antigravity" {
+        return CacheEconomics {
+            provider: "gemini"
+            write_factor: 1.0
+            read_factor: 0.10
+            ttl_secs: 3600.0
+        }
+    }
+    CacheEconomics {
+        provider: "generic"
+        write_factor: 1.0
+        read_factor: 0.50
+        ttl_secs: 300.0
+    }
+}
+
+/// Configuration for the closed-loop Free-Ride Cold-Boundary Compaction controller.
+@derive(Show)
+pub struct FreeRideConfig {
+    pub provider: str
+    pub ttl_secs_override: Option<u64>
+    pub window_tokens: u64
+    pub emergency_ratio: f64
+    pub min_tokens_to_compact: u64
+    pub preserve_recent_messages: u64
+    pub reasoning_drop_threshold_chars: u64
+    pub min_tool_result_chars_to_mask: u64
+}
+
+pub fn FreeRideConfig.default() -> FreeRideConfig {
+    FreeRideConfig {
+        provider: "anthropic"
+        ttl_secs_override: .None
+        window_tokens: 200000u64
+        emergency_ratio: 0.90
+        min_tokens_to_compact: 16000u64
+        preserve_recent_messages: 6u64
+        reasoning_drop_threshold_chars: 2048u64
+        min_tool_result_chars_to_mask: 400u64
+    }
+}
+
+/// Returns the effective cache TTL in seconds for `provider`.
+pub fn FreeRideConfig.effective_ttl_secs(cfg: FreeRideConfig, provider: str) -> u64 {
+    match cfg.ttl_secs_override {
+        .Some(v) => v
+        .None => {
+            let p: view str = if provider.trim_view().is_empty() { cfg.provider } else { provider }
+            let econ = CacheEconomics.for_provider(p)
+            if econ.ttl_secs > 0.0 { econ.ttl_secs.to_u64() } else { 0u64 }
+        }
+    }
+}
+
+/// Per-session TTL clock tracking state.
+@derive(Eq, Show, std.Json)
+pub struct SessionTtlState {
+    pub session_id: str
+    pub provider: str
+    pub last_request_epoch_ms: i64
+    pub ttl_secs: u64
+    pub turn_count: u64
+    pub compactions_applied: u64
+    pub total_tokens_saved: u64
+    pub last_compaction_turn: u64
+}
+
+/// Aggregate telemetry for `SessionTtlClock`.
+@derive(Eq, Show, std.Json)
+pub struct FreeRideStats {
+    pub sessions_tracked: u64
+    pub hot_turns_preserved: u64
+    pub cold_boundary_compactions: u64
+    pub emergency_compactions: u64
+    pub total_tokens_saved: u64
+    pub total_comp_repay_tokens: u64
+}
+
+/// Pure closed-loop TTL clock governing Free-Ride cold-boundary compaction.
+@derive(Show)
+pub struct SessionTtlClock {
+    pub sessions: Map<str, SessionTtlState>
+    pub hot_turns_preserved: u64
+    pub cold_boundary_compactions: u64
+    pub emergency_compactions: u64
+    pub total_tokens_saved: u64
+    pub total_comp_repay_tokens: u64
+}
+
+pub fn SessionTtlClock.new() -> SessionTtlClock {
+    SessionTtlClock {
+        sessions: Map.new()
+        hot_turns_preserved: 0u64
+        cold_boundary_compactions: 0u64
+        emergency_compactions: 0u64
+        total_tokens_saved: 0u64
+        total_comp_repay_tokens: 0u64
+    }
+}
+
+/// Evaluates cache temperature and idle seconds; unknown sessions are always `Hot`.
+pub fn SessionTtlClock.evaluate_temperature(
+    clock: SessionTtlClock,
+    session_id: str,
+    provider: str,
+    now_epoch_ms: i64,
+    context_tokens: u64,
+    cfg: FreeRideConfig,
+) -> (PrefixTemperature, u64) {
+    let .Some(state) = clock.sessions.get_view_str(session_id) else {
+        return (PrefixTemperature.Hot, 0u64)
+    }
+    let eff_provider: view str = if provider.trim_view().is_empty() { state.provider } else { provider }
+    let ttl_secs = FreeRideConfig.effective_ttl_secs(cfg, eff_provider)
+    let raw_diff = now_epoch_ms - state.last_request_epoch_ms
+    let idle_ms: u64 = if raw_diff > 0i64 { raw_diff.to_u64() } else { 0u64 }
+    let idle_secs = idle_ms / 1000u64
+
+    if idle_secs >= ttl_secs && context_tokens >= cfg.min_tokens_to_compact {
+        return (PrefixTemperature.ColdBoundary, idle_secs)
+    }
+    let emergency_threshold = (cfg.window_tokens.to_f64() * cfg.emergency_ratio).to_u64()
+    if context_tokens >= emergency_threshold {
+        return (PrefixTemperature.EmergencyWindowGuard, idle_secs)
+    }
+    (PrefixTemperature.Hot, idle_secs)
+}
+
+/// Records a completed turn for `session_id` and updates aggregate savings counters.
+pub fn SessionTtlClock.record_turn(
+    mut clock: SessionTtlClock,
+    session_id: str,
+    provider: str,
+    now_epoch_ms: i64,
+    ttl_secs: u64,
+    compacted_tokens_saved: u64,
+) {
+    let temp = if compacted_tokens_saved > 0u64 {
+        PrefixTemperature.ColdBoundary
+    } else {
+        PrefixTemperature.Hot
+    }
+    record_turn_internal(
+        mut clock,
+        session_id,
+        provider,
+        now_epoch_ms,
+        ttl_secs,
+        compacted_tokens_saved,
+        temp,
+        compacted_tokens_saved > 0u64,
+        0u64,
+    )
+}
+
+fn record_turn_internal(
+    mut clock: SessionTtlClock,
+    session_id: str,
+    provider: str,
+    now_epoch_ms: i64,
+    ttl_secs: u64,
+    compacted_tokens_saved: u64,
+    temperature: PrefixTemperature,
+    compacted: bool,
+    comp_repay_tokens: u64,
+) {
+    let prev = clock.sessions.get_cloned(session_id)
+    let entry = match prev {
+        .Some(s) => s
+        .None => SessionTtlState {
+            session_id: session_id.clone()
+            provider: provider.clone()
+            last_request_epoch_ms: now_epoch_ms
+            ttl_secs: ttl_secs
+            turn_count: 0u64
+            compactions_applied: 0u64
+            total_tokens_saved: 0u64
+            last_compaction_turn: 0u64
+        }
+    }
+    entry.provider = provider.clone()
+    entry.last_request_epoch_ms = now_epoch_ms
+    entry.ttl_secs = ttl_secs
+    entry.turn_count += 1u64
+    if compacted {
+        entry.compactions_applied += 1u64
+        entry.total_tokens_saved += compacted_tokens_saved
+        entry.last_compaction_turn = entry.turn_count
+        match temperature {
+            PrefixTemperature.ColdBoundary => { clock.cold_boundary_compactions += 1u64 }
+            PrefixTemperature.EmergencyWindowGuard => { clock.emergency_compactions += 1u64 }
+            PrefixTemperature.Hot => {}
+        }
+        clock.total_tokens_saved += compacted_tokens_saved
+        clock.total_comp_repay_tokens += comp_repay_tokens
+    } else {
+        clock.hot_turns_preserved += 1u64
+    }
+    clock.sessions.insert(session_id.clone(), move entry)
+}
+
+pub fn SessionTtlClock.get_session(clock: SessionTtlClock, session_id: str) -> Option<SessionTtlState> {
+    clock.sessions.get_cloned(session_id)
+}
+
+pub fn SessionTtlClock.stats(clock: SessionTtlClock) -> FreeRideStats {
+    FreeRideStats {
+        sessions_tracked: clock.sessions.len()
+        hot_turns_preserved: clock.hot_turns_preserved
+        cold_boundary_compactions: clock.cold_boundary_compactions
+        emergency_compactions: clock.emergency_compactions
+        total_tokens_saved: clock.total_tokens_saved
+        total_comp_repay_tokens: clock.total_comp_repay_tokens
+    }
+}
+
+/// Full result returned by `evaluate_and_apply_free_ride`.
+@derive(Show)
+pub struct FreeRideOutcome {
+    pub temperature: PrefixTemperature
+    pub idle_secs: u64
+    pub compacted: bool
+    pub messages: Vec<FoldMessage>
+    pub tokens_before: u64
+    pub tokens_after: u64
+    pub tokens_saved: u64
+    pub reduction_pct: f64
+    pub reasoning_dropped: u64
+    pub tool_results_masked: u64
+    pub ccr_handles: Vec<str>
+    pub comp_repay_tokens: u64
+}
+
+/// Compact summary returned by `compact_json_messages_if_cold` for wire-proxy telemetry.
+@derive(Show)
+pub struct FreeRideJsonSummary {
+    pub temperature: PrefixTemperature
+    pub idle_secs: u64
+    pub tokens_before: u64
+    pub tokens_after: u64
+    pub tokens_saved: u64
+    pub reduction_pct: f64
+    pub reasoning_dropped: u64
+    pub tool_results_masked: u64
+    pub ccr_handles: Vec<str>
+    pub comp_repay_tokens: u64
+}
+
+/// Plan reasoning/thinking message IDs eligible for omission from closed rounds.
+pub fn plan_closed_round_reasoning_drops(
+    messages: Vec<FoldMessage>,
+    threshold_chars: u64,
+) -> Set<str> {
+    let drops: Set<str> = Set.new()
+    if messages.is_empty() {
+        return drops
+    }
+    let first_result_idx: Map<str, u64> = Map.new()
+    let idx: u64 = 0u64
+    while idx < messages.len() {
+        if messages.get_view(idx) is .Some(msg) {
+            if msg.content_type == FoldContentType.ToolResult {
+                if msg.tool_call_id is .Some(cid) {
+                    if !first_result_idx.contains(cid) {
+                        first_result_idx.insert(cid.clone(), idx)
+                    }
+                }
+            }
+        }
+        idx += 1u64
+    }
+
+    let last_idx = messages.len() - 1u64
+    let i: u64 = 0u64
+    while i < messages.len() {
+        if messages.get_view(i) is .Some(msg) {
+            if msg.content_type == FoldContentType.ToolCall {
+                if msg.tool_call_id is .Some(cid) {
+                    if first_result_idx.get_view_str(cid) is .Some(ri) {
+                        if ri > i && ri < last_idx {
+                            collect_preceding_reasoning_run(messages, i, threshold_chars, mut drops)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    drops
+}
+
+fn collect_preceding_reasoning_run(
+    messages: Vec<FoldMessage>,
+    anchor_idx: u64,
+    threshold_chars: u64,
+    mut drops: Set<str>,
+) {
+    if anchor_idx == 0u64 {
+        return
+    }
+    let idx = anchor_idx
+    // Phase 1: skip non-reasoning assistant text messages directly before anchor.
+    while idx > 0u64 {
+        if messages.get_view(idx - 1u64) is .Some(prev) {
+            if prev.role == FoldRole.Assistant && prev.content_type == FoldContentType.Text {
+                idx -= 1u64
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    // Phase 2: collect contiguous reasoning run.
+    let run_ids: Vec<str> = []
+    let total_chars: u64 = 0u64
+    while idx > 0u64 {
+        if messages.get_view(idx - 1u64) is .Some(prev) {
+            if prev.content_type == FoldContentType.Reasoning {
+                run_ids.push(prev.id.clone())
+                total_chars += prev.text.len()
+                idx -= 1u64
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    if !run_ids.is_empty() && total_chars > threshold_chars {
+        let j: u64 = 0u64
+        while j < run_ids.len() {
+            if run_ids.get_view(j) is .Some(id) {
+                drops.insert(id.to_owned())
+            }
+            j += 1u64
+        }
+    }
+}
+
+/// Evaluates cache temperature and applies reversible Free-Ride compaction strictly at a
+/// `ColdBoundary` (or `EmergencyWindowGuard`). Hot prefixes are returned byte-identical.
+pub fn evaluate_and_apply_free_ride(
+    mut clock: SessionTtlClock,
+    session_id: str,
+    messages: Vec<FoldMessage>,
+    mut view_latch: ViewLatchState,
+    now_epoch_ms: i64,
+    cfg: FreeRideConfig,
+) -> FreeRideOutcome {
+    evaluate_and_apply_free_ride_impl(mut clock, session_id, messages, mut view_latch, now_epoch_ms, cfg, false)
+}
+
+/// Evaluates cache temperature and applies Free-Ride compaction with CCR spilling via `CcrSink`.
+pub fn evaluate_and_apply_free_ride_ccr(
+    mut clock: SessionTtlClock,
+    session_id: str,
+    messages: Vec<FoldMessage>,
+    mut view_latch: ViewLatchState,
+    now_epoch_ms: i64,
+    cfg: FreeRideConfig,
+) -> FreeRideOutcome needs { kite_ctx.core.CcrSink } {
+    evaluate_and_apply_free_ride_ccr_impl(mut clock, session_id, messages, mut view_latch, now_epoch_ms, cfg)
+}
+
+fn total_message_tokens(messages: Vec<FoldMessage>) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < messages.len() {
+        if messages.get_view(i) is .Some(m) {
+            total += kite_ctx.core.estimate_tokens(m.text)
+        }
+        i += 1u64
+    }
+    total
+}
+
+fn evaluate_and_apply_free_ride_impl(
+    mut clock: SessionTtlClock,
+    session_id: str,
+    messages: Vec<FoldMessage>,
+    mut view_latch: ViewLatchState,
+    now_epoch_ms: i64,
+    cfg: FreeRideConfig,
+    _unused: bool,
+) -> FreeRideOutcome {
+    let tokens_before = total_message_tokens(messages)
+    let ttl_secs = FreeRideConfig.effective_ttl_secs(cfg, cfg.provider)
+    let (temperature, idle_secs) = SessionTtlClock.evaluate_temperature(
+        clock, session_id, cfg.provider, now_epoch_ms, tokens_before, cfg,
+    )
+
+    if temperature == PrefixTemperature.Hot {
+        record_turn_internal(
+            mut clock, session_id, cfg.provider, now_epoch_ms, ttl_secs, 0u64,
+            PrefixTemperature.Hot, false, 0u64,
+        )
+        return FreeRideOutcome {
+            temperature: temperature
+            idle_secs: idle_secs
+            compacted: false
+            messages: messages.clone()
+            tokens_before: tokens_before
+            tokens_after: tokens_before
+            tokens_saved: 0u64
+            reduction_pct: 0.0
+            reasoning_dropped: 0u64
+            tool_results_masked: 0u64
+            ccr_handles: []
+            comp_repay_tokens: 0u64
+        }
+    }
+
+    let drop_ids = plan_closed_round_reasoning_drops(messages, cfg.reasoning_drop_threshold_chars)
+    let tail_start = if messages.len() > cfg.preserve_recent_messages {
+        messages.len() - cfg.preserve_recent_messages
+    } else {
+        0u64
+    }
+    let out_messages: Vec<FoldMessage> = []
+    let reasoning_dropped: u64 = 0u64
+    let tool_results_masked: u64 = 0u64
+    let ccr_handles: Vec<str> = []
+
+    let idx: u64 = 0u64
+    while idx < messages.len() {
+        if messages.get_view(idx) is .Some(msg) {
+            if drop_ids.contains(msg.id) {
+                reasoning_dropped += 1u64
+            } else if idx < tail_start
+                && msg.content_type == FoldContentType.ToolResult
+                && msg.text.len() >= cfg.min_tool_result_chars_to_mask
+            {
+                let tool_name: view str = match msg.tool_name {
+                    .Some(tn) => tn
+                    .None => "tool"
+                }
+                let stub = mask_tool_text_pure(msg.text, tool_name, .None)
+                let masked = msg.to_owned()
+                masked.text = move stub
+                out_messages.push(move masked)
+                tool_results_masked += 1u64
+            } else {
+                out_messages.push(msg.to_owned())
+            }
+        }
+        idx += 1u64
+    }
+
+    let compacted = reasoning_dropped > 0u64 || tool_results_masked > 0u64
+    if compacted {
+        reset_view_latches(mut view_latch)
+    }
+    let tokens_after = total_message_tokens(out_messages)
+    let tokens_saved = if tokens_before > tokens_after { tokens_before - tokens_after } else { 0u64 }
+    let reduction_pct = if tokens_before == 0u64 {
+        0.0
+    } else {
+        (tokens_saved.to_f64() / tokens_before.to_f64()) * 100.0
+    }
+    let comp_repay_tokens: u64 = match temperature {
+        PrefixTemperature.Hot => 0u64
+        PrefixTemperature.ColdBoundary => 0u64
+        PrefixTemperature.EmergencyWindowGuard => tokens_after
+    }
+
+    record_turn_internal(
+        mut clock, session_id, cfg.provider, now_epoch_ms, ttl_secs,
+        tokens_saved, temperature, compacted, comp_repay_tokens,
+    )
+
+    FreeRideOutcome {
+        temperature: temperature
+        idle_secs: idle_secs
+        compacted: compacted
+        messages: move out_messages
+        tokens_before: tokens_before
+        tokens_after: tokens_after
+        tokens_saved: tokens_saved
+        reduction_pct: reduction_pct
+        reasoning_dropped: reasoning_dropped
+        tool_results_masked: tool_results_masked
+        ccr_handles: move ccr_handles
+        comp_repay_tokens: comp_repay_tokens
+    }
+}
+
+fn evaluate_and_apply_free_ride_ccr_impl(
+    mut clock: SessionTtlClock,
+    session_id: str,
+    messages: Vec<FoldMessage>,
+    mut view_latch: ViewLatchState,
+    now_epoch_ms: i64,
+    cfg: FreeRideConfig,
+) -> FreeRideOutcome needs { kite_ctx.core.CcrSink } {
+    let tokens_before = total_message_tokens(messages)
+    let ttl_secs = FreeRideConfig.effective_ttl_secs(cfg, cfg.provider)
+    let (temperature, idle_secs) = SessionTtlClock.evaluate_temperature(
+        clock, session_id, cfg.provider, now_epoch_ms, tokens_before, cfg,
+    )
+
+    if temperature == PrefixTemperature.Hot {
+        record_turn_internal(
+            mut clock, session_id, cfg.provider, now_epoch_ms, ttl_secs, 0u64,
+            PrefixTemperature.Hot, false, 0u64,
+        )
+        return FreeRideOutcome {
+            temperature: temperature
+            idle_secs: idle_secs
+            compacted: false
+            messages: messages.clone()
+            tokens_before: tokens_before
+            tokens_after: tokens_before
+            tokens_saved: 0u64
+            reduction_pct: 0.0
+            reasoning_dropped: 0u64
+            tool_results_masked: 0u64
+            ccr_handles: []
+            comp_repay_tokens: 0u64
+        }
+    }
+
+    let drop_ids = plan_closed_round_reasoning_drops(messages, cfg.reasoning_drop_threshold_chars)
+    let tail_start = if messages.len() > cfg.preserve_recent_messages {
+        messages.len() - cfg.preserve_recent_messages
+    } else {
+        0u64
+    }
+    let out_messages: Vec<FoldMessage> = []
+    let reasoning_dropped: u64 = 0u64
+    let tool_results_masked: u64 = 0u64
+    let ccr_handles: Vec<str> = []
+
+    let idx: u64 = 0u64
+    while idx < messages.len() {
+        if messages.get_view(idx) is .Some(msg) {
+            if drop_ids.contains(msg.id) {
+                reasoning_dropped += 1u64
+            } else if idx < tail_start
+                && msg.content_type == FoldContentType.ToolResult
+                && msg.text.len() >= cfg.min_tool_result_chars_to_mask
+            {
+                let tool_name: str = match msg.tool_name {
+                    .Some(tn) => tn.clone()
+                    .None => "tool"
+                }
+                let (stub, handle) = mask_tool_text_ccr(msg.text, tool_name)
+                if handle is .Some(h) {
+                    ccr_handles.push(move h)
+                }
+                let masked = msg.to_owned()
+                masked.text = move stub
+                out_messages.push(move masked)
+                tool_results_masked += 1u64
+            } else {
+                out_messages.push(msg.to_owned())
+            }
+        }
+        idx += 1u64
+    }
+
+    let compacted = reasoning_dropped > 0u64 || tool_results_masked > 0u64
+    if compacted {
+        reset_view_latches(mut view_latch)
+    }
+    let tokens_after = total_message_tokens(out_messages)
+    let tokens_saved = if tokens_before > tokens_after { tokens_before - tokens_after } else { 0u64 }
+    let reduction_pct = if tokens_before == 0u64 {
+        0.0
+    } else {
+        (tokens_saved.to_f64() / tokens_before.to_f64()) * 100.0
+    }
+    let comp_repay_tokens: u64 = match temperature {
+        PrefixTemperature.Hot => 0u64
+        PrefixTemperature.ColdBoundary => 0u64
+        PrefixTemperature.EmergencyWindowGuard => tokens_after
+    }
+
+    record_turn_internal(
+        mut clock, session_id, cfg.provider, now_epoch_ms, ttl_secs,
+        tokens_saved, temperature, compacted, comp_repay_tokens,
+    )
+
+    FreeRideOutcome {
+        temperature: temperature
+        idle_secs: idle_secs
+        compacted: compacted
+        messages: move out_messages
+        tokens_before: tokens_before
+        tokens_after: tokens_after
+        tokens_saved: tokens_saved
+        reduction_pct: reduction_pct
+        reasoning_dropped: reasoning_dropped
+        tool_results_masked: tool_results_masked
+        ccr_handles: move ccr_handles
+        comp_repay_tokens: comp_repay_tokens
+    }
+}
+
+fn estimate_json_messages_tokens(messages: Vec<std.json.Value>) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < messages.len() {
+        if messages.get_view(i) is .Some(m) {
+            total += kite_ctx.core.estimate_tokens(m.encode())
+        }
+        i += 1u64
+    }
+    total
+}
+
+/// Applies the Free-Ride controller directly to Anthropic/OpenAI JSON message arrays (pure).
+/// Returns `.None` while the prefix is `Hot`.
+pub fn compact_json_messages_if_cold(
+    mut clock: SessionTtlClock,
+    session_id: str,
+    provider: str,
+    mut messages_json: Vec<std.json.Value>,
+    now_epoch_ms: i64,
+    cfg: FreeRideConfig,
+) -> Option<FreeRideJsonSummary> {
+    let tokens_before = estimate_json_messages_tokens(messages_json)
+    let ttl_secs = FreeRideConfig.effective_ttl_secs(cfg, provider)
+    let (temperature, idle_secs) = SessionTtlClock.evaluate_temperature(
+        clock, session_id, provider, now_epoch_ms, tokens_before, cfg,
+    )
+    if temperature == PrefixTemperature.Hot {
+        record_turn_internal(
+            mut clock, session_id, provider, now_epoch_ms, ttl_secs, 0u64,
+            PrefixTemperature.Hot, false, 0u64,
+        )
+        return .None
+    }
+
+    let tail_start = if messages_json.len() > cfg.preserve_recent_messages {
+        messages_json.len() - cfg.preserve_recent_messages
+    } else {
+        0u64
+    }
+    let reasoning_dropped: u64 = 0u64
+    let tool_results_masked: u64 = 0u64
+    let ccr_handles: Vec<str> = []
+
+    let idx: u64 = 0u64
+    while idx < tail_start {
+        let is_closed_asst = if idx + 1u64 < messages_json.len() {
+            match messages_json.get_view(idx + 1u64) {
+                .Some(next_m) => {
+                    match next_m.get_view("role") {
+                        .Some(rv) => {
+                            match rv.as_str_view() {
+                                .Some(rs) => !std.text.eq_ignore_ascii_case(rs, "assistant")
+                                .None => false
+                            }
+                        }
+                        .None => false
+                    }
+                }
+                .None => false
+            }
+        } else {
+            false
+        }
+
+        if messages_json.get_cloned(idx) is .Some(msg) {
+            let updated = compact_single_json_msg_pure(
+                msg,
+                is_closed_asst,
+                cfg.reasoning_drop_threshold_chars,
+                cfg.min_tool_result_chars_to_mask,
+                mut reasoning_dropped,
+                mut tool_results_masked,
+            )
+            messages_json[idx] = move updated
+        }
+        idx += 1u64
+    }
+
+    let tokens_after = estimate_json_messages_tokens(messages_json)
+    let tokens_saved = if tokens_before > tokens_after { tokens_before - tokens_after } else { 0u64 }
+    let reduction_pct = if tokens_before == 0u64 {
+        0.0
+    } else {
+        (tokens_saved.to_f64() / tokens_before.to_f64()) * 100.0
+    }
+    let comp_repay_tokens: u64 = match temperature {
+        PrefixTemperature.Hot => 0u64
+        PrefixTemperature.ColdBoundary => 0u64
+        PrefixTemperature.EmergencyWindowGuard => tokens_after
+    }
+    let compacted = reasoning_dropped > 0u64 || tool_results_masked > 0u64
+    record_turn_internal(
+        mut clock, session_id, provider, now_epoch_ms, ttl_secs,
+        tokens_saved, temperature, compacted, comp_repay_tokens,
+    )
+
+    .Some(FreeRideJsonSummary {
+        temperature: temperature
+        idle_secs: idle_secs
+        tokens_before: tokens_before
+        tokens_after: tokens_after
+        tokens_saved: tokens_saved
+        reduction_pct: reduction_pct
+        reasoning_dropped: reasoning_dropped
+        tool_results_masked: tool_results_masked
+        ccr_handles: move ccr_handles
+        comp_repay_tokens: comp_repay_tokens
+    })
+}
+
+fn compact_single_json_msg_pure(
+    msg: std.json.Value,
+    is_closed_asst: bool,
+    reasoning_threshold: u64,
+    min_tool_chars: u64,
+    mut reasoning_dropped: u64,
+    mut tool_results_masked: u64,
+) -> std.json.Value {
+    let std.json.Value.Object { keys, values } = msg else { return msg.clone() }
+    let role = ""
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k = keys[ki]
+        if k == "role" {
+            if values[ki].as_str_view() is .Some(rs) {
+                role = std.text.ascii_lower_str(rs.to_owned())
+            }
+        }
+        ki += 1u64
+    }
+
+    let tool_name = "tool"
+    ki = 0u64
+    while ki < keys.len() {
+        let k = keys[ki]
+        if k == "name" {
+            if values[ki].as_str_view() is .Some(ns) {
+                tool_name = ns.to_owned()
+            }
+        }
+        ki += 1u64
+    }
+
+    let out_keys: buf<str> = std.buf.new<str>()
+    let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    ki = 0u64
+    while ki < keys.len() {
+        let k = keys[ki]
+        std.buf.push(mut out_keys, k.clone())
+        let v = values[ki].clone()
+        if k == "content" && role == "tool" {
+            if v.as_str_view() is .Some(content) {
+                if content.len() >= min_tool_chars {
+                    let stub = mask_tool_text_pure(content, tool_name, .None)
+                    tool_results_masked += 1u64
+                    std.buf.push(mut out_values, std.json.Value.Str { value: move stub })
+                    ki += 1u64
+                    continue
+                }
+            }
+            std.buf.push(mut out_values, move v)
+        } else if k == "content" && v.is_array() {
+            let std.json.Value.List { items } = v else {
+                std.buf.push(mut out_values, move v)
+                ki += 1u64
+                continue
+            }
+            let kept: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let bi: u64 = 0u64
+            while bi < items.len() {
+                let block = items[bi].clone()
+                let btype: str = match block.get_view("type") {
+                    .Some(tv) => match tv.as_str_view() {
+                        .Some(ts) => ts.to_owned()
+                        .None => ""
+                    }
+                    .None => ""
+                }
+                if role == "assistant" && is_closed_asst && (btype == "thinking" || btype == "redacted_thinking") {
+                    let tlen: u64 = match block.get_view("thinking") {
+                        .Some(tv) => match tv.as_str_view() {
+                            .Some(ts) => ts.len()
+                            .None => 0u64
+                        }
+                        .None => 0u64
+                    }
+                    if tlen > reasoning_threshold {
+                        reasoning_dropped += 1u64
+                        bi += 1u64
+                        continue
+                    }
+                } else if btype == "tool_result" {
+                    let tr_name: str = match block.get_view("tool_use_id") {
+                        .Some(uv) => match uv.as_str_view() {
+                            .Some(us) => us.to_owned()
+                            .None => "tool_result"
+                        }
+                        .None => "tool_result"
+                    }
+                    let raw_text: Option<str> = extract_tool_result_text(block)
+                    if raw_text is .Some(rt) {
+                        if rt.len() >= min_tool_chars {
+                            let stub = mask_tool_text_pure(rt, tr_name, .None)
+                            tool_results_masked += 1u64
+                            std.buf.push(mut kept, replace_json_object_field(block, "content", std.json.Value.Str { value: move stub }))
+                            bi += 1u64
+                            continue
+                        }
+                    }
+                }
+                std.buf.push(mut kept, move block)
+                bi += 1u64
+            }
+            std.buf.push(mut out_values, std.json.Value.List { items: move kept })
+        } else {
+            std.buf.push(mut out_values, move v)
+        }
+        ki += 1u64
+    }
+
+    std.json.Value.Object { keys: move out_keys, values: move out_values }
+}
+
+fn extract_tool_result_text(block: view std.json.Value) -> Option<str> {
+    let .Some(cv) = block.get_view("content") else { return .None }
+    if cv.as_str_view() is .Some(s) {
+        return .Some(s.to_owned())
+    }
+    if cv.is_array() {
+        let parts: Vec<str> = []
+        let i: u64 = 0u64
+        while i < cv.len() {
+            if cv.at_view(i) is .Some(p) {
+                if p.get_view("text") is .Some(tv) {
+                    if tv.as_str_view() is .Some(ts) {
+                        parts.push(ts.to_owned())
+                    }
+                }
+            }
+            i += 1u64
+        }
+        return .Some(std.text.join(parts, "\n"))
+    }
+    .None
+}
+
+fn replace_json_object_field(obj: std.json.Value, field: str, move new_val: std.json.Value) -> std.json.Value {
+    let std.json.Value.Object { keys, values } = obj else { return obj.clone() }
+    let out_keys: buf<str> = std.buf.new<str>()
+    let out_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let found = false
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        std.buf.push(mut out_keys, k.clone())
+        if k == field {
+            std.buf.push(mut out_vals, new_val.clone())
+            found = true
+        } else {
+            std.buf.push(mut out_vals, values[i].clone())
+        }
+        i += 1u64
+    }
+    if !found {
+        std.buf.push(mut out_keys, field.clone())
+        std.buf.push(mut out_vals, move new_val)
+    }
+    std.json.Value.Object { keys: move out_keys, values: move out_vals }
+}
+
+fn truncate_chars(text: str, max_chars: u64) -> str {
+    let trimmed: view str = text.trim_view()
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = trimmed.len()
+    while at < n {
+        let dec = std.text.decode_char(trimmed, at)
+        count += 1u64
+        at += dec.len
+    }
+    if count <= max_chars {
+        return trimmed.to_owned()
+    }
+    let keep = if max_chars > 3u64 { max_chars - 3u64 } else { 0u64 }
+    let taken: u64 = 0u64
+    let end: u64 = 0u64
+    while end < n && taken < keep {
+        let dec = std.text.decode_char(trimmed, end)
+        end += dec.len
+        taken += 1u64
+    }
+    let prefix: view str = trimmed[0u64..end]
+    "${prefix}..."
+}
+
+fn is_marker_line(line: str) -> bool {
+    line.contains("CONSTRAINT:")
+        || line.contains("DECISION:")
+        || line.contains("ERROR:")
+        || line.contains("ANCHOR:")
+        || line.contains("Open objectives:")
+        || line.contains("CCR_HANDLE:")
+}
+
+fn has_file_line_ref(line: str) -> bool {
+    if !line.contains(":") || !line.contains(".") {
+        return false
+    }
+    let pattern = "\\b[A-Za-z0-9_./\\\\-]+\\.(?:rs|ts|tsx|js|jsx|py|go|md|toml|json|sql|yaml|yml):\\d+(?::\\d+)?\\b"
+    try {
+        let m = regex.Matcher.compile(pattern, .{})?
+        regex.is_match(m, line)
+    } catch {
+        regex.Refused { .. } => false
+    }
+}
+
+fn vec_contains_str(items: Vec<str>, target: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items.get_view(i) is .Some(item) {
+            if item == target {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Extract up to two high-signal anchor lines (markers, file:line refs, or error fallback).
+pub fn extract_anchors(text: str) -> str {
+    let fragments: Vec<str> = []
+    let error_fallback: Option<str> = .None
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let raw_line: view str = text[start..end]
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        if is_marker_line(line) || has_file_line_ref(line) {
+            let candidate = truncate_chars(line, MAX_SINGLE_ANCHOR_CHARS)
+            if !vec_contains_str(fragments, candidate) {
+                fragments.push(move candidate)
+            }
+            if fragments.len() >= MAX_ANCHOR_FRAGMENTS {
+                break
+            }
+        } else if error_fallback is .None {
+            let lower = std.text.ascii_lower_str(line)
+            if lower.contains("error[") || lower.contains("failed") || lower.contains("panic") || lower.starts_with("error") {
+                error_fallback = .Some(truncate_chars(line, MAX_SINGLE_ANCHOR_CHARS))
+            }
+        }
+    }
+    if fragments.is_empty() {
+        if error_fallback is .Some(err) {
+            fragments.push(move err)
+        }
+    }
+    truncate_chars(std.text.join(fragments, "; "), MAX_ANCHOR_TOTAL_CHARS)
+}
+
+fn mask_tool_text_pure(raw_text: str, tool_name: str, ccr_hash: Option<str>) -> str {
+    let raw_tokens = kite_ctx.core.estimate_tokens(raw_text)
+    let anchors = extract_anchors(raw_text)
+    let parts: Vec<str> = ["${tool_name} (${raw_tokens} tok)"]
+    if !anchors.is_empty() {
+        parts.push(move anchors)
+    }
+    if ccr_hash is .Some(h) {
+        parts.push("<<ccr:${h}>>")
+    }
+    let body = std.text.join(parts, " | ")
+    "[Masked ${body}]"
+}
+
+fn mask_tool_text_ccr(raw_text: str, tool_name: str) -> (str, Option<str>) needs { kite_ctx.core.CcrSink } {
+    let raw_tokens = kite_ctx.core.estimate_tokens(raw_text)
+    let anchors = extract_anchors(raw_text)
+    let preview = if anchors.is_empty() {
+        "[Masked ${tool_name} (${raw_tokens} tok)]"
+    } else {
+        "[Masked ${tool_name} (${raw_tokens} tok) | ${anchors}]"
+    }
+    let ccr_hash: Option<str> = .None
+    if !kite_ctx.core.is_bare_ccr_marker(raw_text) {
+        ccr_hash = try {
+            Option.Some(kite_ctx.core.CcrSink.put(raw_text, preview, "free_ride_mask", tool_name)?)
+        } catch {
+            _ => Option.None
+        }
+    }
+    let stub = mask_tool_text_pure(raw_text, tool_name, ccr_hash)
+    (stub, ccr_hash)
+}

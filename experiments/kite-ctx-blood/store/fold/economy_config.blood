@@ -1,0 +1,710 @@
+namespace kite_ctx.store.fold
+
+/// Global scope key in `ctx_economy_config`.
+pub const GLOBAL_SCOPE_KEY: str = "__global__"
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LoopGuardMode {
+    Off
+    On
+}
+
+pub fn LoopGuardMode.as_str(m: LoopGuardMode) -> str {
+    match m {
+        .Off => "off"
+        .On => "on"
+    }
+}
+
+pub fn parse_loop_guard_mode(s: str) -> LoopGuardMode fails { kite_ctx.core.CtxError } {
+    let low = std.text.ascii_lower_str(s.trim())
+    match low {
+        "off" => .Off
+        "false" => .Off
+        "0" => .Off
+        "on" => .On
+        "true" => .On
+        "1" => .On
+        _ => fail kite_ctx.core.CtxError.InvalidInput { message: "invalid loop_guard mode '${low}' (expected off|on)" }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LoopGuardLevel {
+    Conservative
+    Default
+    Aggressive
+}
+
+pub fn LoopGuardLevel.as_str(l: LoopGuardLevel) -> str {
+    match l {
+        .Conservative => "conservative"
+        .Default => "default"
+        .Aggressive => "aggressive"
+    }
+}
+
+pub fn parse_loop_guard_level(s: str) -> LoopGuardLevel fails { kite_ctx.core.CtxError } {
+    let low = std.text.ascii_lower_str(s.trim())
+    match low {
+        "conservative" => .Conservative
+        "default" => .Default
+        "aggressive" => .Aggressive
+        _ => fail kite_ctx.core.CtxError.InvalidInput { message: "invalid loop_guard_level '${low}' (expected conservative|default|aggressive)" }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum EnvFactsMode {
+    Off
+    EnvFacts
+    On
+}
+
+pub fn EnvFactsMode.as_str(m: EnvFactsMode) -> str {
+    match m {
+        .Off => "off"
+        .EnvFacts => "envfacts"
+        .On => "on"
+    }
+}
+
+pub fn parse_env_facts_mode(s: str) -> EnvFactsMode fails { kite_ctx.core.CtxError } {
+    let low = std.text.ascii_lower_str(s.trim())
+    match low {
+        "off" => .Off
+        "envfacts" => .EnvFacts
+        "env_facts" => .EnvFacts
+        "on" => .On
+        _ => fail kite_ctx.core.CtxError.InvalidInput { message: "invalid env_facts mode '${low}' (expected off|envfacts|on)" }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ToolPruneMode {
+    Off
+    Propose
+    Auto
+}
+
+pub fn ToolPruneMode.as_str(m: ToolPruneMode) -> str {
+    match m {
+        .Off => "off"
+        .Propose => "propose"
+        .Auto => "auto"
+    }
+}
+
+pub fn parse_tool_prune_mode(s: str) -> ToolPruneMode fails { kite_ctx.core.CtxError } {
+    let low = std.text.ascii_lower_str(s.trim())
+    match low {
+        "off" => .Off
+        "propose" => .Propose
+        "auto" => .Auto
+        _ => fail kite_ctx.core.CtxError.InvalidInput { message: "invalid tool_prune mode '${low}' (expected off|propose|auto)" }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FoldMode {
+    Off
+    Auto
+}
+
+pub fn FoldMode.as_str(m: FoldMode) -> str {
+    match m {
+        .Off => "off"
+        .Auto => "auto"
+    }
+}
+
+pub fn parse_fold_mode(s: str) -> FoldMode fails { kite_ctx.core.CtxError } {
+    let low = std.text.ascii_lower_str(s.trim())
+    match low {
+        "off" => .Off
+        "false" => .Off
+        "0" => .Off
+        "auto" => .Auto
+        "on" => .Auto
+        "true" => .Auto
+        "1" => .Auto
+        _ => fail kite_ctx.core.CtxError.InvalidInput { message: "invalid fold_mode '${low}' (expected off|auto)" }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ToggleMode {
+    Off
+    On
+}
+
+pub fn ToggleMode.as_str(m: ToggleMode) -> str {
+    match m {
+        .Off => "off"
+        .On => "on"
+    }
+}
+
+pub fn ToggleMode.as_bool(m: ToggleMode) -> bool {
+    match m {
+        .Off => false
+        .On => true
+    }
+}
+
+pub fn ToggleMode.from_bool(v: bool) -> ToggleMode {
+    if v { .On } else { .Off }
+}
+
+@derive(Eq, Show)
+pub enum ConfigScope {
+    Global
+    Repo { key: str }
+}
+
+pub fn ConfigScope.scope_key(s: ConfigScope) -> str {
+    match s {
+        .Global => GLOBAL_SCOPE_KEY
+        .Repo { key } => key.clone()
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EconomyConfig {
+    pub enabled: bool = true
+    pub shadow: bool = false
+    pub loop_guard: LoopGuardMode = .On
+    pub loop_guard_level: LoopGuardLevel = .Default
+    pub loop_guard_nudges: u64 = 1u64
+    pub env_facts: EnvFactsMode = .EnvFacts
+    pub env_facts_propose_every: u64 = 3u64
+    pub env_facts_max_facts: u64 = 4u64
+    pub env_facts_max_tokens: u64 = 150u64
+    pub tool_prune: ToolPruneMode = .Auto
+    pub tool_prune_evidence: u64 = 10u64
+    pub tool_prune_min_sessions: u64 = 2u64
+    pub tool_prune_sessions: u64 = 5u64
+    pub tool_prune_quiet_minutes: u64 = 60u64
+    pub history_import: bool = false
+    pub fold_mode: FoldMode = .Auto
+    pub output_steering: bool = true
+    pub verbosity_level: u8 = 2u8
+    pub effort_routing: bool = true
+    pub reasoning_drop: bool = true
+    pub image_rescale: bool = true
+    pub image_rescale_max_dim: u32 = 1280u32
+}
+
+pub fn EconomyConfig.default() -> EconomyConfig {
+    EconomyConfig {
+        enabled: true
+        shadow: false
+        loop_guard: .On
+        loop_guard_level: .Default
+        loop_guard_nudges: 1u64
+        env_facts: .EnvFacts
+        env_facts_propose_every: 3u64
+        env_facts_max_facts: 4u64
+        env_facts_max_tokens: 150u64
+        tool_prune: .Auto
+        tool_prune_evidence: 10u64
+        tool_prune_min_sessions: 2u64
+        tool_prune_sessions: 5u64
+        tool_prune_quiet_minutes: 60u64
+        history_import: false
+        fold_mode: .Auto
+        output_steering: true
+        verbosity_level: 2u8
+        effort_routing: true
+        reasoning_drop: true
+        image_rescale: true
+        image_rescale_max_dim: 1280u32
+    }
+}
+
+pub fn known_config_keys() -> Vec<str> {
+    [
+        "enabled",
+        "shadow",
+        "loop_guard",
+        "loop_guard_level",
+        "loop_guard_nudges",
+        "env_facts",
+        "env_facts_propose_every",
+        "env_facts_max_facts",
+        "env_facts_max_tokens",
+        "tool_prune",
+        "tool_prune_evidence",
+        "tool_prune_min_sessions",
+        "tool_prune_sessions",
+        "tool_prune_quiet_minutes",
+        "history_import",
+        "fold_mode",
+        "output_steering",
+        "verbosity_level",
+        "effort_routing",
+        "reasoning_drop",
+        "image_rescale",
+        "image_rescale_max_dim",
+    ]
+}
+
+priv fn normalize_key(key: str) -> str fails { kite_ctx.core.CtxError } {
+    let trimmed = key.trim()
+    for known in known_config_keys() {
+        if known == trimmed {
+            return known.clone()
+        }
+    }
+    fail kite_ctx.core.CtxError.InvalidInput { message: "unknown economy config key '${trimmed}'" }
+}
+
+priv fn parse_bool_str(raw: str) -> bool fails { kite_ctx.core.CtxError } {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "1" => true
+        "true" => true
+        "yes" => true
+        "on" => true
+        "0" => false
+        "false" => false
+        "no" => false
+        "off" => false
+        _ => fail kite_ctx.core.CtxError.InvalidInput { message: "invalid boolean value '${low}'" }
+    }
+}
+
+priv fn strip_json_string_if_any(raw: str) -> str {
+    let trimmed = raw.trim()
+    let parsed = std.json.Value.parse(trimmed) catch {
+        _ => .Null
+    }
+    match parsed.as_str_view() {
+        .Some(s) => s.to_owned()
+        .None => trimmed
+    }
+}
+
+priv fn parse_u64_strict(key: str, raw: str) -> u64 fails { kite_ctx.core.CtxError } {
+    let t = raw.trim()
+    std.text.parse_u64(t) catch {
+        std.Malformed => fail kite_ctx.core.CtxError.InvalidInput { message: "invalid integer for '${key}': '${t}'" }
+        std.Overflow => fail kite_ctx.core.CtxError.InvalidInput { message: "integer overflow for '${key}': '${t}'" }
+    }
+}
+
+priv fn num_val_u64(n: u64) -> std.json.Value {
+    let s = ""
+    std.text.push_u64(mut s, n)
+    std.json.Value.Number { value: std.json.Number { text: move s } }
+}
+
+priv fn parse_typed_config_value(key: str, raw: str) -> std.json.Value fails { kite_ctx.core.CtxError } {
+    let unquoted = strip_json_string_if_any(raw)
+    match key {
+        "enabled" => std.json.Value.Bool { value: parse_bool_str(unquoted)? }
+        "shadow" => std.json.Value.Bool { value: parse_bool_str(unquoted)? }
+        "history_import" => std.json.Value.Bool { value: parse_bool_str(unquoted)? }
+        "output_steering" => std.json.Value.Bool { value: parse_bool_str(unquoted)? }
+        "effort_routing" => std.json.Value.Bool { value: parse_bool_str(unquoted)? }
+        "reasoning_drop" => std.json.Value.Bool { value: parse_bool_str(unquoted)? }
+        "image_rescale" => std.json.Value.Bool { value: parse_bool_str(unquoted)? }
+        "fold_mode" => {
+            let mode = parse_fold_mode(unquoted)?
+            std.json.Value.Str { value: mode.as_str() }
+        }
+        "verbosity_level" => {
+            let level = parse_u64_strict(key, unquoted)?
+            if level > 4u64 {
+                fail kite_ctx.core.CtxError.InvalidInput { message: "invalid verbosity_level (expected 0..=4)" }
+            }
+            num_val_u64(level)
+        }
+        "image_rescale_max_dim" => {
+            let dim = parse_u64_strict(key, unquoted)?
+            if dim < 128u64 {
+                fail kite_ctx.core.CtxError.InvalidInput { message: "invalid image_rescale_max_dim (expected >= 128)" }
+            }
+            num_val_u64(dim)
+        }
+        "loop_guard" => {
+            let mode = parse_loop_guard_mode(unquoted)?
+            std.json.Value.Str { value: mode.as_str() }
+        }
+        "loop_guard_level" => {
+            let level = parse_loop_guard_level(unquoted)?
+            std.json.Value.Str { value: level.as_str() }
+        }
+        "env_facts" => {
+            let mode = parse_env_facts_mode(unquoted)?
+            std.json.Value.Str { value: mode.as_str() }
+        }
+        "tool_prune" => {
+            let mode = parse_tool_prune_mode(unquoted)?
+            std.json.Value.Str { value: mode.as_str() }
+        }
+        "loop_guard_nudges" => num_val_u64(parse_u64_strict(key, unquoted)?)
+        "env_facts_propose_every" => num_val_u64(parse_u64_strict(key, unquoted)?)
+        "env_facts_max_facts" => num_val_u64(parse_u64_strict(key, unquoted)?)
+        "env_facts_max_tokens" => num_val_u64(parse_u64_strict(key, unquoted)?)
+        "tool_prune_evidence" => num_val_u64(parse_u64_strict(key, unquoted)?)
+        "tool_prune_min_sessions" => num_val_u64(parse_u64_strict(key, unquoted)?)
+        "tool_prune_sessions" => num_val_u64(parse_u64_strict(key, unquoted)?)
+        "tool_prune_quiet_minutes" => num_val_u64(parse_u64_strict(key, unquoted)?)
+        _ => fail kite_ctx.core.CtxError.InvalidInput { message: "unknown economy config key '${key}'" }
+    }
+}
+
+priv fn val_to_str(key: str, val: std.json.Value) -> str fails { kite_ctx.core.CtxError } {
+    match val {
+        .Str { value } => value.clone()
+        .Bool { value } => if value { "true" } else { "false" }
+        .Number { value } => value.text.clone()
+        _ => fail kite_ctx.core.CtxError.InvalidInput { message: "invalid value for '${key}'" }
+    }
+}
+
+priv fn val_to_bool(key: str, val: std.json.Value) -> bool fails { kite_ctx.core.CtxError } {
+    match val {
+        .Bool { value } => value
+        _ => parse_bool_str(val_to_str(key, val)?)?
+    }
+}
+
+priv fn val_to_u64(key: str, val: std.json.Value) -> u64 fails { kite_ctx.core.CtxError } {
+    match val {
+        .Number { value } => parse_u64_strict(key, value.text)?
+        .Str { value } => parse_u64_strict(key, value)?
+        _ => fail kite_ctx.core.CtxError.InvalidInput { message: "invalid integer for '${key}'" }
+    }
+}
+
+priv fn apply_json_kv(mut cfg: EconomyConfig, key: str, val: std.json.Value) fails { kite_ctx.core.CtxError } {
+    match key {
+        "enabled" => cfg.enabled = val_to_bool(key, val)?
+        "shadow" => cfg.shadow = val_to_bool(key, val)?
+        "history_import" => cfg.history_import = val_to_bool(key, val)?
+        "fold_mode" => cfg.fold_mode = parse_fold_mode(val_to_str(key, val)?)?
+        "output_steering" => cfg.output_steering = val_to_bool(key, val)?
+        "verbosity_level" => {
+            let v = val_to_u64(key, val)?
+            if v > 4u64 {
+                fail kite_ctx.core.CtxError.InvalidInput { message: "invalid verbosity_level (expected 0..=4)" }
+            }
+            cfg.verbosity_level = v.to_u8()
+        }
+        "effort_routing" => cfg.effort_routing = val_to_bool(key, val)?
+        "reasoning_drop" => cfg.reasoning_drop = val_to_bool(key, val)?
+        "image_rescale" => cfg.image_rescale = val_to_bool(key, val)?
+        "image_rescale_max_dim" => {
+            let dim = val_to_u64(key, val)?
+            if dim < 128u64 || dim > std.u32.MAX.to_u64() {
+                fail kite_ctx.core.CtxError.InvalidInput { message: "invalid image_rescale_max_dim (expected >= 128)" }
+            }
+            cfg.image_rescale_max_dim = dim.to_u32()
+        }
+        "loop_guard" => cfg.loop_guard = parse_loop_guard_mode(val_to_str(key, val)?)?
+        "loop_guard_level" => cfg.loop_guard_level = parse_loop_guard_level(val_to_str(key, val)?)?
+        "loop_guard_nudges" => cfg.loop_guard_nudges = val_to_u64(key, val)?
+        "env_facts" => cfg.env_facts = parse_env_facts_mode(val_to_str(key, val)?)?
+        "env_facts_propose_every" => cfg.env_facts_propose_every = val_to_u64(key, val)?
+        "env_facts_max_facts" => cfg.env_facts_max_facts = val_to_u64(key, val)?
+        "env_facts_max_tokens" => cfg.env_facts_max_tokens = val_to_u64(key, val)?
+        "tool_prune" => cfg.tool_prune = parse_tool_prune_mode(val_to_str(key, val)?)?
+        "tool_prune_evidence" => cfg.tool_prune_evidence = val_to_u64(key, val)?
+        "tool_prune_min_sessions" => cfg.tool_prune_min_sessions = val_to_u64(key, val)?
+        "tool_prune_sessions" => cfg.tool_prune_sessions = val_to_u64(key, val)?
+        "tool_prune_quiet_minutes" => cfg.tool_prune_quiet_minutes = val_to_u64(key, val)?
+        _ => {}
+    }
+}
+
+priv fn read_env_opt(env_override: Option<Map<str, str>>, name: str) -> Option<str> {
+    match env_override {
+        .Some(m) => match m.get_view_str(name) {
+            .Some(v) => {
+                let t = v.trim()
+                if t.is_empty() { .None } else { .Some(move t) }
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn apply_env_overrides(mut cfg: EconomyConfig, env_override: Option<Map<str, str>>) fails { kite_ctx.core.CtxError } {
+    if read_env_opt(env_override, "KITE_CTX_ECONOMY_DISABLE") is .Some(v) {
+        if parse_bool_str(v)? {
+            cfg.enabled = false
+        }
+    }
+    if read_env_opt(env_override, "KITE_CTX_SHADOW") is .Some(v) {
+        cfg.shadow = parse_bool_str(v)?
+    }
+    if read_env_opt(env_override, "KITE_CTX_LOOPGUARD") is .Some(v) {
+        cfg.loop_guard = parse_loop_guard_mode(v)?
+    }
+    if read_env_opt(env_override, "KITE_CTX_ENVFACTS") is .Some(v) {
+        cfg.env_facts = parse_env_facts_mode(v)?
+    }
+    if read_env_opt(env_override, "KITE_CTX_TOOLPRUNE") is .Some(v) {
+        cfg.tool_prune = parse_tool_prune_mode(v)?
+    }
+    if read_env_opt(env_override, "KITE_CTX_LOOPGUARD_LEVEL") is .Some(v) {
+        cfg.loop_guard_level = parse_loop_guard_level(v)?
+    }
+    if read_env_opt(env_override, "KITE_CTX_LOOPGUARD_NUDGES") is .Some(v) {
+        cfg.loop_guard_nudges = parse_u64_strict("KITE_CTX_LOOPGUARD_NUDGES", v)?
+    }
+    if read_env_opt(env_override, "KITE_CTX_TOOLPRUNE_QUIET_MINUTES") is .Some(v) {
+        cfg.tool_prune_quiet_minutes = parse_u64_strict("KITE_CTX_TOOLPRUNE_QUIET_MINUTES", v)?
+    }
+    if read_env_opt(env_override, "KITE_CTX_HISTORY_IMPORT") is .Some(v) {
+        cfg.history_import = parse_bool_str(v)?
+    }
+    if read_env_opt(env_override, "KITE_CTX_FOLD") is .Some(v) {
+        cfg.fold_mode = parse_fold_mode(v)?
+    }
+    if read_env_opt(env_override, "KITE_CTX_OUTPUT_STEERING") is .Some(v) {
+        cfg.output_steering = parse_bool_str(v)?
+    }
+    if read_env_opt(env_override, "KITE_CTX_VERBOSITY") is .Some(v) {
+        let level = parse_u64_strict("KITE_CTX_VERBOSITY", v)?
+        if level > 4u64 {
+            fail kite_ctx.core.CtxError.InvalidInput { message: "invalid KITE_CTX_VERBOSITY (expected 0..=4)" }
+        }
+        cfg.verbosity_level = level.to_u8()
+    }
+    if read_env_opt(env_override, "KITE_CTX_EFFORT_ROUTING") is .Some(v) {
+        cfg.effort_routing = parse_bool_str(v)?
+    }
+    if read_env_opt(env_override, "KITE_CTX_REASONING_DROP") is .Some(v) {
+        cfg.reasoning_drop = parse_bool_str(v)?
+    }
+    if read_env_opt(env_override, "KITE_CTX_IMAGE_RESCALE") is .Some(v) {
+        cfg.image_rescale = parse_bool_str(v)?
+    }
+    if read_env_opt(env_override, "KITE_CTX_IMAGE_MAX_DIM") is .Some(v) {
+        let dim = parse_u64_strict("KITE_CTX_IMAGE_MAX_DIM", v)?
+        if dim < 128u64 {
+            fail kite_ctx.core.CtxError.InvalidInput { message: "invalid KITE_CTX_IMAGE_MAX_DIM (expected >= 128)" }
+        }
+        cfg.image_rescale_max_dim = dim.to_u32()
+    }
+}
+
+/// Read a single raw JSON value from `ctx_economy_config` for the given scope and key.
+pub fn config_get_raw(mut db: bsqlite.Database, scope: ConfigScope, key: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let norm_key = normalize_key(key)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(scope.scope_key())
+        bsqlite.OwnedVal.text(norm_key)
+    ]
+    let rows = db.query_params("SELECT value_json FROM ctx_economy_config WHERE scope_key = ?1 AND key = ?2", params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    let .Some(raw) = rows.rows[0u64].vals[0u64].as_str() else {
+        return .None
+    }
+    let val = std.json.Value.parse(raw) catch {
+        _ => fail kite_ctx.core.CtxError.Json { message: "invalid JSON in ctx_economy_config" }
+    }
+    .Some(move val)
+}
+
+/// Validate, normalize, and persist a configuration key-value pair for the given scope.
+pub fn config_set_key(mut db: bsqlite.Database, scope: ConfigScope, key: str, value: str) -> std.json.Value needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let norm_key = normalize_key(key)?
+    let typed_val = parse_typed_config_value(norm_key, value)?
+    let value_json = typed_val.encode()
+    let now = kite_ctx.store.now_unix_secs()
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(scope.scope_key())
+        bsqlite.OwnedVal.text(norm_key)
+        bsqlite.OwnedVal.text(value_json)
+        bsqlite.OwnedVal.Int(now)
+    ]
+    let sql = "INSERT INTO ctx_economy_config (scope_key, key, value_json, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(scope_key, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at"
+    let _ = db.exec_params(sql, params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    typed_val
+}
+
+/// Remove a configuration override from the given scope. Returns `true` if a row was deleted.
+pub fn config_unset_key(mut db: bsqlite.Database, scope: ConfigScope, key: str) -> bool needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let norm_key = normalize_key(key)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(scope.scope_key())
+        bsqlite.OwnedVal.text(norm_key)
+    ]
+    let changed = db.exec_params("DELETE FROM ctx_economy_config WHERE scope_key = ?1 AND key = ?2", params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    changed > 0i64
+}
+
+/// List all stored key-value overrides for the given scope.
+pub fn config_list_keys(mut db: bsqlite.Database, scope: ConfigScope) -> Map<str, std.json.Value> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(scope.scope_key())]
+    let rows = db.query_params("SELECT key, value_json FROM ctx_economy_config WHERE scope_key = ?1 ORDER BY key ASC", params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    let out = Map.new<str, std.json.Value>()
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let .Some(k) = rows.rows[i].vals[0u64].as_str() else {
+            i += 1u64
+            continue
+        }
+        let .Some(raw) = rows.rows[i].vals[1u64].as_str() else {
+            i += 1u64
+            continue
+        }
+        let val = std.json.Value.parse(raw) catch {
+            _ => fail kite_ctx.core.CtxError.Json { message: "invalid JSON in ctx_economy_config" }
+        }
+        out.insert(k.clone(), move val)
+        i += 1u64
+    }
+    out
+}
+
+/// Resolve effective configuration with precedence:
+/// env overrides -> per-repo DB -> `__global__` DB -> defaults.
+pub fn config_resolve(mut db: bsqlite.Database, repo_key: Option<str>, env_override: Option<Map<str, str>>) -> EconomyConfig needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let cfg = EconomyConfig.default()
+
+    let global_rows = config_list_keys(mut db, .Global)?
+    for k in global_rows.keys_view() {
+        if global_rows.get_view_str(k) is .Some(v) {
+            apply_json_kv(mut cfg, k, v.clone())?
+        }
+    }
+
+    if repo_key is .Some(rk) {
+        let trimmed = rk.trim()
+        if !trimmed.is_empty() {
+            let repo_rows = config_list_keys(mut db, .Repo { key: move trimmed })?
+            for k in repo_rows.keys_view() {
+                if repo_rows.get_view_str(k) is .Some(v) {
+                    apply_json_kv(mut cfg, k, v.clone())?
+                }
+            }
+        }
+    }
+
+    apply_env_overrides(mut cfg, env_override)?
+    cfg
+}
+
+/// Canonicalize a git remote URL into `(slug, canonical_remote)`.
+pub fn canonicalize_git_remote(raw: str) -> Option<(str, str)> {
+    let trimmed = raw.trim()
+    while trimmed.ends_with("/") {
+        trimmed = trimmed[0u64..(trimmed.len() - 1u64)].clone()
+    }
+    if trimmed.is_empty() {
+        return .None
+    }
+    let without_git = if trimmed.ends_with(".git") {
+        trimmed[0u64..(trimmed.len() - 4u64)].clone()
+    } else {
+        trimmed
+    }
+
+    let normalized = if without_git.starts_with("https://") {
+        strip_url_user(without_git[8u64..without_git.len()].clone())
+    } else if without_git.starts_with("http://") {
+        strip_url_user(without_git[7u64..without_git.len()].clone())
+    } else if without_git.starts_with("ssh://") {
+        strip_url_user(without_git[6u64..without_git.len()].clone())
+    } else if without_git.starts_with("git://") {
+        strip_url_user(without_git[6u64..without_git.len()].clone())
+    } else {
+        let colon_pos = without_git.find(":") catch { _ => std.u64.MAX }
+        if colon_pos < without_git.len() {
+            let left = without_git[0u64..colon_pos].clone()
+            let right = without_git[(colon_pos + 1u64)..without_git.len()].clone()
+            while right.starts_with("/") {
+                right = right[1u64..right.len()].clone()
+            }
+            let host = after_last_at(left)
+            std.text.ascii_lower_str("${host}/${right}")
+        } else {
+            std.text.ascii_lower_str(without_git.replace("\\", "/"))
+        }
+    }
+
+    let parts = normalized.split("/")
+    let repo_name = if parts.is_empty() {
+        "repo"
+    } else {
+        let last = parts[parts.len() - 1u64]
+        if last.is_empty() { "repo" } else { last.clone() }
+    }
+    .Some((slugify_name(repo_name), move normalized))
+}
+
+priv fn after_last_at(s: str) -> str {
+    let parts = s.split("@")
+    if parts.is_empty() { s.clone() } else { parts[parts.len() - 1u64].clone() }
+}
+
+priv fn strip_url_user(rest: str) -> str {
+    std.text.ascii_lower_str(after_last_at(rest))
+}
+
+pub fn slugify_name(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_dash = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = std.text.ascii_lower(raw.byte(i))
+        let is_alnum = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        if is_alnum {
+            out.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash && !out.is_empty() {
+            out.push_byte(45u8)
+            prev_dash = true
+        }
+        i += 1u64
+    }
+    let s = std.bytes.Bytes.into_str(move out) catch { _ => "repo" }
+    while s.ends_with("-") {
+        s = s[0u64..(s.len() - 1u64)].clone()
+    }
+    if s.is_empty() { "repo" } else { s }
+}
+
+/// Record the latest activity timestamp for `(repo_key, scope_target)` monotonically.
+pub fn record_repo_activity(mut db: bsqlite.Database, repo_key: str, scope_target: str, now_secs: i64) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(repo_key)
+        bsqlite.OwnedVal.text(scope_target)
+        bsqlite.OwnedVal.Int(now_secs)
+    ]
+    let sql = "INSERT INTO repo_activity (repo_key, scope_target, last_activity_at) VALUES (?1, ?2, ?3) ON CONFLICT(repo_key, scope_target) DO UPDATE SET last_activity_at = MAX(repo_activity.last_activity_at, excluded.last_activity_at)"
+    let _ = db.exec_params(sql, params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+}
+
+/// Fetch the latest recorded activity timestamp for `(repo_key, scope_target)`.
+pub fn last_repo_activity(mut db: bsqlite.Database, repo_key: str, scope_target: str) -> Option<i64> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(repo_key)
+        bsqlite.OwnedVal.text(scope_target)
+    ]
+    let rows = db.query_params("SELECT last_activity_at FROM repo_activity WHERE repo_key = ?1 AND scope_target = ?2", params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    rows.rows[0u64].vals[0u64].as_i64()
+}

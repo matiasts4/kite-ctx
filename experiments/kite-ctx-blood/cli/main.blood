@@ -1,0 +1,164 @@
+namespace kite_ctx.cli
+
+priv fn parse_content_kind(s: str) -> kite_ctx.core.ContentKind {
+    match s {
+        "json" => .Json
+        "diff" => .Diff
+        "grep" => .Grep
+        "paths" => .Paths
+        "log" => .Log
+        "ax" | "ax_tree" => .AxTree
+        "dom" => .Dom
+        "net" | "network" => .NetworkWaterfall
+        "text" => .Text
+        _ => .Auto
+    }
+}
+
+priv fn compress_payload(input: str, kind_override: kite_ctx.core.ContentKind) -> str {
+    let kind = match kind_override {
+        .Auto => kite_ctx.core.detect_content_kind(input)
+        explicit => explicit
+    }
+    match kind {
+        .Json => {
+            let crusher = kite_ctx.core.SmartCrusher.default()
+            let res = crusher.crush_pure(input) catch { _ => return input.clone() }
+            res.output
+        }
+        other => kite_ctx.core.compact_lossless(input, other)
+    }
+}
+
+priv fn run_compress_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let kind = kite_ctx.core.ContentKind.Auto
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args[i] == "--kind" && i + 1u64 < args.len() {
+            kind = parse_content_kind(args[i + 1u64])
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    try {
+        let raw_bytes = std.sys.Stdio.read_all_bytes(64u64 * 1024u64 * 1024u64)?
+        let input = std.bytes.Bytes.into_str(move raw_bytes)?
+        let out = compress_payload(input, kind)
+        std.sys.Stdio.write_out(out)?
+        std.sys.Stdio.write_out("\n")?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("kite-ctx-blood: io error reading stdin")
+            1u8
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("kite-ctx-blood: invalid UTF-8 input")
+            1u8
+        }
+    }
+}
+
+priv fn run_bench_core_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 4u64 {
+        std.sys.Stdio.eprintln("usage: kite-ctx-blood bench-core <kind> <file> <iters>")
+        return 2u8
+    }
+    let kind = parse_content_kind(args[1u64])
+    let path = args[2u64].clone()
+    let iters = std.num.parse_u64(args[3u64]) catch { _ => 1u64 }
+    try {
+        let input = std.sys.Fs.read_text(path)?
+        let t0 = std.perf.now_ns()
+        let total_out_bytes: u64 = 0u64
+        let last_hash: str = ""
+        let k: u64 = 0u64
+        while k < iters {
+            let out = compress_payload(input, kind)
+            total_out_bytes += out.len()
+            if k + 1u64 == iters {
+                last_hash = kite_ctx.core.short_hash(out)
+            }
+            k += 1u64
+        }
+        let elapsed_ns = std.perf.now_ns() - t0
+        let elapsed_ms = elapsed_ns.to_f64() / 1_000_000.0
+        let msg = "{\"iters\":$iters,\"input_bytes\":${input.len()},\"total_out_bytes\":$total_out_bytes,\"last_hash\":\"$last_hash\",\"elapsed_ns\":$elapsed_ns,\"elapsed_ms\":$elapsed_ms}\n"
+        std.sys.Stdio.write_out(msg)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("kite-ctx-blood: failed to read bench file")
+            1u8
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("kite-ctx-blood: non-UTF8 bench file")
+            1u8
+        }
+    }
+}
+
+priv fn run_bench_sqlite_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let rows_n = if args.len() >= 2u64 {
+        std.num.parse_u64(args[1u64]) catch { _ => 200u64 }
+    } else {
+        200u64
+    }
+    try {
+        let t0 = std.perf.now_ns()
+        let db = kite_ctx.store.open_memory_ctx_db()?
+        defer bsqlite.Database.close(move db)
+        let i: u64 = 0u64
+        while i < rows_n {
+            let sql = "INSERT INTO pm_observations (sync_id, project_key, obs_type, title, content, created_at, updated_at) VALUES (?1, 'kite', 'decision', ?2, ?3, 100, 100)"
+            let p: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text("sync_$i"),
+                bsqlite.OwnedVal.text("Note $i"),
+                bsqlite.OwnedVal.text("deterministic compression engine benchmark row number $i with searchable keyword alpha_$i"),
+            ]
+            let _ = db.exec_params(sql, p.view_of())?
+            i += 1u64
+        }
+        let hits = db.query("SELECT o.sync_id FROM pm_observations_fts f JOIN pm_observations o ON o.id = f.rowid WHERE pm_observations_fts MATCH 'compression' ORDER BY bm25(pm_observations_fts) LIMIT 20")?
+        let elapsed_ns = std.perf.now_ns() - t0
+        let elapsed_ms = elapsed_ns.to_f64() / 1_000_000.0
+        let msg = "{\"rows_inserted\":$rows_n,\"fts_hits\":${hits.rows.len()},\"elapsed_ns\":$elapsed_ns,\"elapsed_ms\":$elapsed_ms}\n"
+        std.sys.Stdio.write_out(msg)?
+        0u8
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("kite-ctx-blood: sqlite bench failed")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 0u64 {
+        let _ = try { std.sys.Stdio.write_out("kite-ctx-blood 0.1.0 (Blood v0.0.28)\nUsage: kite-ctx-blood <version|compress|hash|bench-core|bench-sqlite>\n")? } catch { _ => () }
+        return 0u8
+    }
+    match args[0u64] {
+        "version" | "--version" | "-V" => {
+            let _ = try { std.sys.Stdio.write_out("kite-ctx-blood 0.1.0 (Blood v0.0.28)\n")? } catch { _ => () }
+            0u8
+        }
+        "compress" => run_compress_cmd(args)
+        "bench-core" => run_bench_core_cmd(args)
+        "bench-sqlite" => run_bench_sqlite_cmd(args)
+        "hash" => {
+            let text = if args.len() >= 2u64 { args[1u64].clone() } else { "" }
+            let sha = kite_ctx.core.sha256_hex(text)
+            let b3 = kite_ctx.core.blake3_hex(text)
+            let tok = kite_ctx.core.estimate_tokens(text)
+            let _ = try { std.sys.Stdio.write_out("tokens=$tok sha256=$sha blake3=$b3\n")? } catch { _ => () }
+            0u8
+        }
+        _ => {
+            std.sys.Stdio.eprintln("kite-ctx-blood: unknown subcommand '${args[0u64]}'")
+            2u8
+        }
+    }
+}

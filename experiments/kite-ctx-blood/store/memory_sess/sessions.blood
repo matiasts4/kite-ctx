@@ -1,0 +1,400 @@
+namespace kite_ctx.store.memory_sess
+
+// --- Shared SQLite cell & parameter helpers for `kite_ctx.store.memory_sess` ---
+
+priv fn opt_str_param(v: Option<str>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(s) => bsqlite.OwnedVal.text(s)
+        .None => bsqlite.OwnedVal.Null
+    }
+}
+
+priv fn opt_i64_param(v: Option<i64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(n) => bsqlite.OwnedVal.Int(n)
+        .None => bsqlite.OwnedVal.Null
+    }
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, r: u64, c: u64) -> str {
+    rows.rows[r].vals[c].as_str().unwrap_or("")
+}
+
+priv fn cell_opt_str(rows: bsqlite.RowSet, r: u64, c: u64) -> Option<str> {
+    rows.rows[r].vals[c].as_str()
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    rows.rows[r].vals[c].as_i64().unwrap_or(0i64)
+}
+
+priv fn cell_opt_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> Option<i64> {
+    rows.rows[r].vals[c].as_i64()
+}
+
+priv fn cell_f64(rows: bsqlite.RowSet, r: u64, c: u64) -> f64 {
+    rows.rows[r].vals[c].as_f64().unwrap_or(0.0)
+}
+
+priv fn cell_u64(rows: bsqlite.RowSet, r: u64, c: u64) -> u64 {
+    let v = cell_i64(rows, r, c)
+    if v < 0i64 { 0u64 } else { v.to_u64() }
+}
+
+priv fn last_insert_rowid(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let rows = db.query("SELECT last_insert_rowid()") catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rows.is_empty() {
+        return 0i64
+    }
+    cell_i64(rows, 0u64, 0u64)
+}
+
+priv fn trim_opt_non_empty(v: Option<str>) -> Option<str> {
+    let .Some(raw) = v else {
+        return .None
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(move trimmed)
+    }
+}
+
+// --- `pm_meta` helpers ---
+
+/// Read a metadata value from `pm_meta` by key.
+pub fn get_meta(mut db: bsqlite.Database, key: str) -> Option<str> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let rows = db.query_params("SELECT value FROM pm_meta WHERE key = ?1", params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    cell_opt_str(rows, 0u64, 0u64)
+}
+
+/// Upsert a metadata key/value entry into `pm_meta`.
+pub fn set_meta(mut db: bsqlite.Database, key: str, value: str) needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = kite_ctx.store.now_unix_secs()
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(key),
+        bsqlite.OwnedVal.text(value),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO pm_meta (key, value, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+}
+
+/// Return the local node ID stored in `pm_meta` (`'local'` if unset or blank).
+pub fn get_node_id(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let rows = db.query("SELECT value FROM pm_meta WHERE key = 'node_id'") catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if !rows.is_empty() {
+        let id = cell_str(rows, 0u64, 0u64)
+        if !id.trim_view().is_empty() {
+            return move id
+        }
+    }
+    "local"
+}
+
+/// Return the current monotonic `change_seq` stored in `pm_meta` (0 if unset).
+pub fn current_change_seq(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let rows = db.query("SELECT CAST(value AS INTEGER) FROM pm_meta WHERE key = 'change_seq'") catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rows.is_empty() {
+        return 0i64
+    }
+    cell_i64(rows, 0u64, 0u64)
+}
+
+/// Atomically increment and persist `pm_meta.change_seq`, returning the new sequence value.
+pub fn next_change_seq(mut db: bsqlite.Database) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = kite_ctx.store.now_unix_secs()
+    let current = current_change_seq(mut db)?
+    let next = current + 1i64
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text("${next}"),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO pm_meta (key, value, updated_at) VALUES ('change_seq', ?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    next
+}
+
+// --- `pm_sessions` lifecycle APIs ---
+
+priv fn map_session_record(rows: bsqlite.RowSet, r: u64) -> kite_ctx.core.memory.SessionRecord {
+    kite_ctx.core.memory.SessionRecord {
+        session_id: cell_str(rows, r, 0u64)
+        project_key: cell_str(rows, r, 1u64)
+        agent_id: cell_opt_str(rows, r, 2u64)
+        title: cell_str(rows, r, 3u64)
+        summary: cell_str(rows, r, 4u64)
+        status: cell_str(rows, r, 5u64)
+        origin_node: cell_str(rows, r, 6u64)
+        started_at: cell_i64(rows, r, 7u64)
+        ended_at: cell_i64(rows, r, 8u64)
+    }
+}
+
+priv fn map_session_summary(rows: bsqlite.RowSet, r: u64) -> kite_ctx.core.memory.ProjectSessionSummary {
+    kite_ctx.core.memory.ProjectSessionSummary {
+        session_id: cell_str(rows, r, 0u64)
+        project_key: cell_str(rows, r, 1u64)
+        agent_id: cell_opt_str(rows, r, 2u64)
+        title: cell_str(rows, r, 3u64)
+        summary: cell_str(rows, r, 4u64)
+        started_at: cell_i64(rows, r, 5u64)
+        ended_at: cell_i64(rows, r, 6u64)
+    }
+}
+
+/// Fetch a single `SessionRecord` by `session_id`.
+pub fn get_session(mut db: bsqlite.Database, session_id: str) -> Option<kite_ctx.core.memory.SessionRecord> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id)]
+    let rows = db.query_params(
+        "SELECT session_id, project_key, agent_id, title, summary, status, origin_node, started_at, ended_at FROM pm_sessions WHERE session_id = ?1",
+        params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(map_session_record(rows, 0u64))
+}
+
+/// Start or reactivate a session in `pm_sessions`.
+pub fn session_start(
+    mut db: bsqlite.Database,
+    session_id: str,
+    project_key: str,
+    agent_id: Option<str>,
+    title: Option<str>,
+) -> kite_ctx.core.memory.SessionRecord needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let sid = session_id.trim()
+    let pk = project_key.trim()
+    if sid.is_empty() || pk.is_empty() {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "session_id and project_key are required" }
+    }
+    let raw_title = match title {
+        .Some(t) => t.trim()
+        .None => "Session"
+    }
+    let clean_title = kite_ctx.core.memory.redact_sensitive_memory_text(raw_title)
+    let clean_agent = trim_opt_non_empty(agent_id)
+    let now = kite_ctx.store.now_unix_secs()
+
+    let origin_node = get_node_id(mut db)?
+    let seq = next_change_seq(mut db)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(sid),
+        bsqlite.OwnedVal.text(pk),
+        opt_str_param(clean_agent),
+        bsqlite.OwnedVal.text(clean_title),
+        bsqlite.OwnedVal.text(origin_node),
+        bsqlite.OwnedVal.Int(seq),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO pm_sessions (session_id, project_key, agent_id, title, summary, status, origin_node, updated_seq, started_at, ended_at) VALUES (?1, ?2, ?3, ?4, '', 'active', ?5, ?6, ?7, ?7) ON CONFLICT(session_id) DO UPDATE SET project_key = excluded.project_key, agent_id = COALESCE(excluded.agent_id, pm_sessions.agent_id), title = CASE WHEN excluded.title != '' THEN excluded.title ELSE pm_sessions.title END, status = 'active', origin_node = excluded.origin_node, updated_seq = excluded.updated_seq",
+        params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+
+    let .Some(rec) = get_session(mut db, sid)? else {
+        fail kite_ctx.core.CtxError.NotFound { message: "session '${sid}' missing after start" }
+    }
+    move rec
+}
+
+/// Mark an existing session as `'ended'`, optionally updating its summary.
+pub fn session_end(
+    mut db: bsqlite.Database,
+    session_id: str,
+    summary: Option<str>,
+) -> Option<kite_ctx.core.memory.SessionRecord> needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let sid = session_id.trim()
+    if sid.is_empty() {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "session_id cannot be empty" }
+    }
+    let clean_summary: Option<str> = match trim_opt_non_empty(summary) {
+        .Some(s) => .Some(kite_ctx.core.memory.redact_sensitive_memory_text(s))
+        .None => .None
+    }
+    let check_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(sid)]
+    let exists_rows = db.query_params(
+        "SELECT EXISTS(SELECT 1 FROM pm_sessions WHERE session_id = ?1)",
+        check_params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if exists_rows.is_empty() || cell_i64(exists_rows, 0u64, 0u64) == 0i64 {
+        return .None
+    }
+
+    let now = kite_ctx.store.now_unix_secs()
+    let seq = next_change_seq(mut db)?
+    let origin_node = get_node_id(mut db)?
+    let upd_params: Vec<bsqlite.OwnedVal> = [
+        opt_str_param(clean_summary),
+        bsqlite.OwnedVal.text(origin_node),
+        bsqlite.OwnedVal.Int(seq),
+        bsqlite.OwnedVal.Int(now),
+        bsqlite.OwnedVal.text(sid),
+    ]
+    let _ = db.exec_params(
+        "UPDATE pm_sessions SET status = 'ended', summary = COALESCE(?1, summary), origin_node = ?2, updated_seq = ?3, ended_at = ?4 WHERE session_id = ?5",
+        upd_params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    get_session(mut db, sid)?
+}
+
+/// Finalize an existing session with status `'finalized'`, optional title override, and summary.
+pub fn session_finalize(
+    mut db: bsqlite.Database,
+    session_id: str,
+    title: Option<str>,
+    summary: str,
+) -> Option<kite_ctx.core.memory.SessionRecord> needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let sid = session_id.trim()
+    if sid.is_empty() {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "session_id cannot be empty" }
+    }
+    let clean_title: Option<str> = match trim_opt_non_empty(title) {
+        .Some(t) => .Some(kite_ctx.core.memory.redact_sensitive_memory_text(t))
+        .None => .None
+    }
+    let clean_summary = kite_ctx.core.memory.redact_sensitive_memory_text(summary.trim())
+
+    let check_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(sid)]
+    let exists_rows = db.query_params(
+        "SELECT EXISTS(SELECT 1 FROM pm_sessions WHERE session_id = ?1)",
+        check_params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if exists_rows.is_empty() || cell_i64(exists_rows, 0u64, 0u64) == 0i64 {
+        return .None
+    }
+
+    let now = kite_ctx.store.now_unix_secs()
+    let seq = next_change_seq(mut db)?
+    let origin_node = get_node_id(mut db)?
+    let upd_params: Vec<bsqlite.OwnedVal> = [
+        opt_str_param(clean_title),
+        bsqlite.OwnedVal.text(clean_summary),
+        bsqlite.OwnedVal.text(origin_node),
+        bsqlite.OwnedVal.Int(seq),
+        bsqlite.OwnedVal.Int(now),
+        bsqlite.OwnedVal.text(sid),
+    ]
+    let _ = db.exec_params(
+        "UPDATE pm_sessions SET status = 'finalized', title = COALESCE(?1, title), summary = ?2, origin_node = ?3, updated_seq = ?4, ended_at = ?5 WHERE session_id = ?6",
+        upd_params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    get_session(mut db, sid)?
+}
+
+/// Upsert a session summary in `pm_sessions` (preserves `'finalized'` status if already finalized).
+pub fn save_session_summary(
+    mut db: bsqlite.Database,
+    session_id: str,
+    project_key: str,
+    agent_id: Option<str>,
+    title: str,
+    summary: str,
+) -> kite_ctx.core.memory.ProjectSessionSummary needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let sid = session_id.trim()
+    let pk = project_key.trim()
+    if sid.is_empty() || pk.is_empty() {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "session_id and project_key are required" }
+    }
+    let clean_title = kite_ctx.core.memory.redact_sensitive_memory_text(title.trim())
+    let clean_summary = kite_ctx.core.memory.redact_sensitive_memory_text(summary.trim())
+    let clean_agent = trim_opt_non_empty(agent_id)
+    let now = kite_ctx.store.now_unix_secs()
+
+    let origin_node = get_node_id(mut db)?
+    let seq = next_change_seq(mut db)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(sid),
+        bsqlite.OwnedVal.text(pk),
+        opt_str_param(clean_agent),
+        bsqlite.OwnedVal.text(clean_title),
+        bsqlite.OwnedVal.text(clean_summary),
+        bsqlite.OwnedVal.text(origin_node),
+        bsqlite.OwnedVal.Int(seq),
+        bsqlite.OwnedVal.Int(now),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO pm_sessions (session_id, project_key, agent_id, title, summary, status, origin_node, updated_seq, started_at, ended_at) VALUES (?1, ?2, ?3, ?4, ?5, 'summarized', ?6, ?7, ?8, ?9) ON CONFLICT(session_id) DO UPDATE SET project_key = excluded.project_key, agent_id = COALESCE(excluded.agent_id, pm_sessions.agent_id), title = excluded.title, summary = excluded.summary, status = CASE WHEN pm_sessions.status = 'finalized' THEN 'finalized' ELSE 'summarized' END, origin_node = excluded.origin_node, updated_seq = excluded.updated_seq, ended_at = excluded.ended_at",
+        params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+
+    let sel_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(sid)]
+    let rows = db.query_params(
+        "SELECT session_id, project_key, agent_id, title, summary, started_at, ended_at FROM pm_sessions WHERE session_id = ?1",
+        sel_params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rows.is_empty() {
+        fail kite_ctx.core.CtxError.NotFound { message: "session '${sid}' missing after save_session_summary" }
+    }
+    map_session_summary(rows, 0u64)
+}
+
+/// List recent sessions for `project_key`, ordered by `ended_at DESC, started_at DESC`.
+pub fn recent_sessions(
+    mut db: bsqlite.Database,
+    project_key: str,
+    limit: u64,
+) -> Vec<kite_ctx.core.memory.ProjectSessionSummary> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    if limit == 0u64 {
+        return []
+    }
+    let max_lim = kite_ctx.core.memory.MAX_SEARCH_LIMIT
+    let capped = if limit > max_lim { max_lim } else { limit }
+    let pk = project_key.trim()
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(pk),
+        bsqlite.OwnedVal.Int(capped.to_i64()),
+    ]
+    let rows = db.query_params(
+        "SELECT session_id, project_key, agent_id, title, summary, started_at, ended_at FROM pm_sessions WHERE project_key = ?1 ORDER BY ended_at DESC, started_at DESC LIMIT ?2",
+        params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    let out: Vec<kite_ctx.core.memory.ProjectSessionSummary> = []
+    let r: u64 = 0u64
+    while r < rows.len() {
+        out.push(map_session_summary(rows, r))
+        r += 1u64
+    }
+    move out
+}

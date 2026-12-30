@@ -1,0 +1,487 @@
+namespace kite_ctx.protocol.trace
+
+// OpenAI Codex rollout JSONL trace reader and capability usage extractor (pure).
+
+/// Extract Codex capability package usage (collaboration, goals, image_media) from trace.
+pub fn extract_codex_capability_usage(trace: SessionTrace) -> CodexCapabilityUsage {
+    let collab: u64 = 0u64
+    let goals: u64 = 0u64
+    let image_media: u64 = 0u64
+    let i: u64 = 0u64
+    while i < trace.tool_calls.len() {
+        let lower = std.text.ascii_lower_str(trace.tool_calls[i].name.trim())
+        if lower == "spawn_agent"
+            || lower == "send_input"
+            || lower == "wait"
+            || lower == "close_agent"
+            || lower == "resume_agent"
+            || lower.starts_with("collab")
+        {
+            collab += 1u64
+        } else if lower == "update_plan"
+            || lower == "create_goal"
+            || lower == "update_goal"
+            || lower == "complete_goal"
+            || lower.starts_with("goal_")
+            || lower.starts_with("todo_")
+        {
+            goals += 1u64
+        } else if lower == "view_image"
+            || lower == "generate_image"
+            || lower == "edit_image"
+            || lower == "screenshot"
+            || lower.starts_with("image_")
+        {
+            image_media += 1u64
+        }
+        i += 1u64
+    }
+    CodexCapabilityUsage {
+        collaboration: collab
+        goals
+        image_media
+    }
+}
+
+/// Parse a Codex rollout `.jsonl` text into a SessionTrace.
+pub fn parse_codex_session_text(session_id: str, text: str) -> SessionTrace {
+    let trace = SessionTrace.empty(.Codex, session_id)
+    let pending_by_call_id: Map<str, u64> = Map.new()
+    let cumulative_usage: Option<TokenUsageBreakdown> = .None
+    let summed_usage = TokenUsageBreakdown.empty()
+    let has_summed_usage = false
+    let current_cwd: Option<str> = .None
+
+    let at: u64 = 0u64
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line: view str = text[start..end]
+        let .Some(val) = parse_json_object_line(line) else {
+            continue
+        }
+
+        let event_type = match get_str_view(val, "type") {
+            .Some(s) => std.text.ascii_lower_str(s.to_owned())
+            .None => ""
+        }
+
+        match event_type {
+            "session_meta" => {
+                if val.get_view("payload") is .Some(payload) {
+                    if get_non_empty_str(payload, "id") is .Some(id) {
+                        trace.session_id = id
+                    }
+                    if get_str_view(payload, "cwd") is .Some(cwd) {
+                        record_cwd(mut trace, mut current_cwd, cwd)
+                    }
+                    if get_non_empty_str(payload, "model") is .Some(model) {
+                        trace.model = .Some(model)
+                    }
+                }
+            }
+            "turn_context" => {
+                if val.get_view("payload") is .Some(payload) {
+                    if get_str_view(payload, "cwd") is .Some(cwd) {
+                        record_cwd(mut trace, mut current_cwd, cwd)
+                    }
+                    if get_non_empty_str(payload, "model") is .Some(model) {
+                        trace.model = .Some(model)
+                    }
+                }
+            }
+            "event_msg" => {
+                if val.get_view("payload") is .Some(payload) {
+                    let ptype = match get_str_view(payload, "type") {
+                        .Some(s) => std.text.ascii_lower_str(s.to_owned())
+                        .None => ""
+                    }
+                    if ptype == "user_message" {
+                        trace.prompts = sat_add_u64(trace.prompts, 1u64)
+                    } else if ptype == "token_count" {
+                        let applied_total = false
+                        if payload.get_view("info") is .Some(info) {
+                            if info.get_view("total_token_usage") is .Some(tot_obj) {
+                                if parse_codex_usage_obj(tot_obj) is .Some(next) {
+                                    let reqs = match cumulative_usage {
+                                        .Some(prev) => sat_add_u64(prev.requests, 1u64)
+                                        .None => 1u64
+                                    }
+                                    next.requests = reqs
+                                    cumulative_usage = .Some(move next)
+                                    applied_total = true
+                                }
+                            }
+                            if !applied_total {
+                                if info.get_view("last_token_usage") is .Some(last_obj) {
+                                    if parse_codex_usage_obj(last_obj) is .Some(last) {
+                                        summed_usage.merge(last)
+                                        has_summed_usage = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "response_item" => {
+                if val.get_view("payload") is .Some(payload) {
+                    handle_response_item(payload, current_cwd, mut pending_by_call_id, mut trace)
+                }
+            }
+            "item.completed" => {
+                if val.get_view("item") is .Some(item) {
+                    handle_completed_item(item, current_cwd, mut trace)
+                }
+            }
+            "turn.completed" => {
+                if val.get_view("usage") is .Some(uv) {
+                    if parse_codex_usage_obj(uv) is .Some(u) {
+                        summed_usage.merge(u)
+                        has_summed_usage = true
+                    }
+                }
+            }
+            _ => {
+                if get_non_empty_str(val, "model") is .Some(model) {
+                    trace.model = .Some(model)
+                }
+                if val.get_view("usage") is .Some(uv) {
+                    if parse_codex_usage_obj(uv) is .Some(u) {
+                        summed_usage.merge(u)
+                        has_summed_usage = true
+                    }
+                }
+            }
+        }
+    }
+
+    let final_usage: Option<TokenUsageBreakdown> = match cumulative_usage {
+        .Some(u) => .Some(u)
+        .None => if has_summed_usage { .Some(summed_usage) } else { .None }
+    }
+    if final_usage is .Some(u) {
+        if u.model is .None {
+            u.model = trace.model.clone()
+        }
+        trace.usage = .Some(move u)
+    }
+    trace
+}
+
+fn handle_response_item(
+    payload: std.json.Value,
+    current_cwd: Option<str>,
+    mut pending_by_call_id: Map<str, u64>,
+    mut trace: SessionTrace,
+) {
+    let ptype = match get_str_view(payload, "type") {
+        .Some(s) => std.text.ascii_lower_str(s.to_owned())
+        .None => ""
+    }
+
+    if ptype == "function_call" || ptype == "custom_tool_call" || ptype == "local_shell_call" {
+        let name = match get_non_empty_str(payload, "name") {
+            .Some(s) => s
+            .None => if ptype == "local_shell_call" { "local_shell" } else { "" }
+        }
+        if name.is_empty() {
+            return
+        }
+        let raw_args = if payload.get_view("arguments") is .Some(a) {
+            a.to_owned()
+        } else if payload.get_view("input") is .Some(a) {
+            a.to_owned()
+        } else {
+            get_value_or_null(payload, "action")
+        }
+        let parsed_args = parse_arguments_value(raw_args)
+        let file_paths = extract_file_paths_from_args(parsed_args)
+        if std.text.eq_ignore_ascii_case(name, "apply_patch") {
+            let patch_opt: Option<str> = match raw_args.as_str_view() {
+                .Some(s) => .Some(s.to_owned())
+                .None => match get_str_view(parsed_args, "patch") {
+                    .Some(s) => .Some(s.to_owned())
+                    .None => match get_str_view(parsed_args, "input") {
+                        .Some(s) => .Some(s.to_owned())
+                        .None => .None
+                    }
+                }
+            }
+            if patch_opt is .Some(patch_str) {
+                let patch_paths = extract_apply_patch_paths(patch_str)
+                let pi: u64 = 0u64
+                while pi < patch_paths.len() {
+                    push_unique(mut file_paths, patch_paths[pi])
+                    pi += 1u64
+                }
+            }
+        }
+
+        let command: Option<str> = match extract_command_from_args(parsed_args) {
+            .Some(c) => .Some(c)
+            .None => extract_command_array(parsed_args)
+        }
+        let cwd: Option<str> = match get_non_empty_str(parsed_args, "workdir") {
+            .Some(c) => .Some(c)
+            .None => match get_non_empty_str(parsed_args, "cwd") {
+                .Some(c) => .Some(c)
+                .None => current_cwd.clone()
+            }
+        }
+
+        let call = NormalizedToolCall {
+            name: name.clone()
+            canonical_kind: canonicalize_tool_name(name)
+            args_summary: summarize_args(parsed_args, 240u64)
+            command
+            file_paths
+            output_text: .None
+            exit_code: .None
+            is_error: false
+            cwd
+        }
+        let idx = trace.tool_calls.len()
+        trace.tool_calls.push(move call)
+        if get_str_view(payload, "call_id") is .Some(cid) {
+            pending_by_call_id.insert(cid.to_owned(), idx)
+        }
+        return
+    }
+
+    if ptype == "function_call_output" || ptype == "custom_tool_call_output" {
+        let .Some(cid) = get_str_view(payload, "call_id") else {
+            return
+        }
+        let .Some(idx_view) = pending_by_call_id.get_view_str(cid) else {
+            return
+        }
+        let idx = idx_view
+        if idx >= trace.tool_calls.len() {
+            return
+        }
+        let output_text: Option<str> = match payload.get_view("output") {
+            .Some(v) => value_to_output_str(v)
+            .None => .None
+        }
+        let parsed_exit: Option<i64> = match output_text {
+            .Some(t) => extract_exit_code_from_text(t)
+            .None => .None
+        }
+        let nonzero = match parsed_exit {
+            .Some(c) => c != 0i64
+            .None => false
+        }
+        trace.tool_calls[idx].output_text = output_text
+        trace.tool_calls[idx].exit_code = parsed_exit
+        trace.tool_calls[idx].is_error = nonzero
+        return
+    }
+
+    if ptype == "message" {
+        if get_str_view(payload, "role") is .Some(role) {
+            if role == "user" {
+                trace.prompts = sat_add_u64(trace.prompts, 1u64)
+            }
+        }
+    }
+}
+
+fn handle_completed_item(
+    item: std.json.Value,
+    current_cwd: Option<str>,
+    mut trace: SessionTrace,
+) {
+    let itype = match get_str_view(item, "type") {
+        .Some(s) => std.text.ascii_lower_str(s.to_owned())
+        .None => ""
+    }
+
+    if itype == "command_execution" {
+        let command: Option<str> = match get_str_view(item, "command") {
+            .Some(s) => .Some(s.to_owned())
+            .None => .None
+        }
+        let output: Option<str> = if get_str_view(item, "aggregated_output") is .Some(s) {
+            .Some(s.to_owned())
+        } else if get_str_view(item, "output") is .Some(s) {
+            .Some(s.to_owned())
+        } else {
+            .None
+        }
+        let exit_code: Option<i64> = match item.get_view("exit_code") {
+            .Some(v) => v.as_i64()
+            .None => .None
+        }
+        let status_err = match get_str_view(item, "status") {
+            .Some(s) => std.text.eq_ignore_ascii_case(s, "failed")
+            .None => false
+        }
+        let nonzero = match exit_code {
+            .Some(c) => c != 0i64
+            .None => false
+        }
+        let summary = match command {
+            .Some(c) => c.clone()
+            .None => ""
+        }
+        trace.tool_calls.push(NormalizedToolCall {
+            name: "command_execution"
+            canonical_kind: .Shell
+            args_summary: summary
+            command
+            file_paths: Vec.new()
+            output_text: output
+            exit_code
+            is_error: status_err || nonzero
+            cwd: current_cwd.clone()
+        })
+        return
+    }
+
+    if itype == "file_change" {
+        let file_paths: Vec<str> = Vec.new()
+        let has_add = false
+        if item.get_view("changes") is .Some(changes) {
+            if changes.is_array() {
+                let ci: u64 = 0u64
+                while ci < changes.len() {
+                    if changes.at_view(ci) is .Some(ch) {
+                        if get_str_view(ch, "path") is .Some(p) {
+                            push_unique(mut file_paths, p)
+                        }
+                        if get_str_view(ch, "kind") is .Some(k) {
+                            if k == "add" {
+                                has_add = true
+                            }
+                        }
+                    }
+                    ci += 1u64
+                }
+            }
+        }
+        let kind: CanonicalToolKind = if has_add && file_paths.len() == 1u64 {
+            .Write
+        } else {
+            .Edit
+        }
+        let status_err = match get_str_view(item, "status") {
+            .Some(s) => std.text.eq_ignore_ascii_case(s, "failed")
+            .None => false
+        }
+        let summary = std.text.join(file_paths.clone(), ", ")
+        trace.tool_calls.push(NormalizedToolCall {
+            name: "file_change"
+            canonical_kind: kind
+            args_summary: summary
+            command: .None
+            file_paths
+            output_text: .None
+            exit_code: .None
+            is_error: status_err
+            cwd: current_cwd.clone()
+        })
+        return
+    }
+
+    if itype == "mcp_tool_call" {
+        let server = get_non_empty_str(item, "server") ?? "mcp"
+        let tool = get_non_empty_str(item, "tool") ?? "call"
+        let args = get_value_or_null(item, "arguments")
+        let has_error = match item.get_view("error") {
+            .Some(e) => !e.is_null()
+            .None => false
+        }
+        let output_text: Option<str> = if has_error {
+            match item.get_view("error") {
+                .Some(e) => .Some(e.encode())
+                .None => .None
+            }
+        } else {
+            match item.get_view("result") {
+                .Some(r) => if r.is_null() { .None } else { .Some(r.encode()) }
+                .None => .None
+            }
+        }
+        trace.tool_calls.push(NormalizedToolCall {
+            name: "mcp__${server}__${tool}"
+            canonical_kind: .Mcp(server)
+            args_summary: summarize_args(args, 240u64)
+            command: .None
+            file_paths: extract_file_paths_from_args(args)
+            output_text
+            exit_code: .None
+            is_error: has_error
+            cwd: current_cwd.clone()
+        })
+    }
+}
+
+fn extract_command_array(args: std.json.Value) -> Option<str> {
+    let .Some(arr) = args.get_view("command") else {
+        return .None
+    }
+    if !arr.is_array() {
+        return .None
+    }
+    let parts: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < arr.len() {
+        if arr.at_view(i) is .Some(item) {
+            if item.as_str_view() is .Some(s) {
+                parts.push(s.to_owned())
+            }
+        }
+        i += 1u64
+    }
+    if parts.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(parts, " "))
+    }
+}
+
+fn parse_arguments_value(raw: std.json.Value) -> std.json.Value {
+    if raw.as_str_view() is .Some(s) {
+        let parsed = std.json.Value.parse(s) catch {
+            std.json.Bad => return raw.clone()
+        }
+        return parsed
+    }
+    raw.clone()
+}
+
+fn parse_codex_usage_obj(obj: std.json.Value) -> Option<TokenUsageBreakdown> {
+    if !obj.is_object() {
+        return .None
+    }
+    let input_tokens = match obj.get_view("input_tokens") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => 0u64
+    }
+    let cache_read_input_tokens = match obj.get_view("cached_input_tokens") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => match obj.get_view("cache_read_input_tokens") {
+            .Some(v) => v.as_u64() ?? 0u64
+            .None => 0u64
+        }
+    }
+    let output_tokens = match obj.get_view("output_tokens") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => 0u64
+    }
+
+    if input_tokens == 0u64 && cache_read_input_tokens == 0u64 && output_tokens == 0u64 {
+        return .None
+    }
+
+    .Some(TokenUsageBreakdown {
+        input_tokens
+        cache_read_input_tokens
+        cache_creation_5m_input_tokens: 0u64
+        cache_creation_1h_input_tokens: 0u64
+        output_tokens
+        requests: 1u64
+        model: .None
+    })
+}

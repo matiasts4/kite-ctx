@@ -1,0 +1,524 @@
+namespace kite_ctx.core.compaction
+
+/// Default inline byte budget shared by native agent and plugin MCP tools.
+pub const DEFAULT_TOOL_OUTPUT_CAP_BYTES: u64 = 16384u64
+
+/// Minimum allowed cap so head+tail framing and `<<ccr:HASH>>` markers remain valid.
+priv const MIN_TOOL_OUTPUT_CAP_BYTES: u64 = 128u64
+
+/// Default head share for general output head+tail folding.
+pub const GENERAL_HEAD_RATIO: f64 = 0.38
+
+/// Default head share for failure-focused output head+tail folding.
+pub const FAILURE_HEAD_RATIO: f64 = 0.28
+
+/// Configuration for `cap_tool_output`.
+/// Mirrors Rust `kite_ctx::tool_output_cap::ToolOutputCapConfig`.
+@derive(Show, std.Json)
+pub struct ToolOutputCapConfig {
+    pub max_bytes: u64
+    pub head_ratio: f64
+    pub tool_name: str
+    pub redact_secrets: bool
+}
+
+pub fn ToolOutputCapConfig.default() -> ToolOutputCapConfig {
+    ToolOutputCapConfig {
+        max_bytes: DEFAULT_TOOL_OUTPUT_CAP_BYTES
+        head_ratio: GENERAL_HEAD_RATIO
+        tool_name: "tool"
+        redact_secrets: false
+    }
+}
+
+pub fn ToolOutputCapConfig.for_tool(tool_name: str) -> ToolOutputCapConfig {
+    ToolOutputCapConfig {
+        max_bytes: DEFAULT_TOOL_OUTPUT_CAP_BYTES
+        head_ratio: GENERAL_HEAD_RATIO
+        tool_name: tool_name.clone()
+        redact_secrets: false
+    }
+}
+
+/// Outcome returned by `cap_tool_output`.
+/// Mirrors Rust `kite_ctx::tool_output_cap::ToolOutputCapResult`.
+@derive(Eq, Show, std.Json)
+pub struct ToolOutputCapResult {
+    pub text: str
+    pub raw_bytes: u64
+    pub capped_bytes: u64
+    pub truncated: bool
+    pub ccr_hash: Option<str> = .None
+    pub tokens_saved: u64
+    pub summary: str
+}
+
+/// Return the longest valid UTF-8 prefix of `s` whose byte length is `<= max_bytes`.
+pub fn slice_utf8_prefix(s: str, max_bytes: u64) -> view str {
+    if max_bytes >= s.len() {
+        return s[0u64..s.len()]
+    }
+    let end = s.floor_char_boundary(max_bytes)
+    s[0u64..end]
+}
+
+/// Return the longest valid UTF-8 suffix of `s` whose byte length is `<= max_bytes`.
+pub fn slice_utf8_suffix(s: str, max_bytes: u64) -> view str {
+    if max_bytes >= s.len() {
+        return s[0u64..s.len()]
+    }
+    let start = s.len() - max_bytes
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1u64
+    }
+    s[start..s.len()]
+}
+
+priv fn extract_trailing_ccr_marker(text: str) -> (view str, Option<str>) {
+    let trimmed: view str = trim_end_newlines_spaces(text)
+    if trimmed.ends_with(">>") {
+        let marker_len = trimmed.len()
+        if marker_len >= 9u64 {
+            let search_from: u64 = if marker_len > 64u64 { marker_len - 64u64 } else { 0u64 }
+            let found = try {
+                let pos = trimmed.find_from("<<ccr:", search_from)?
+                Option.Some(pos)
+            } catch {
+                NotFound => .None
+            }
+            if found is .Some(pos) {
+                let candidate: view str = trimmed[pos..marker_len]
+                if !candidate.contains("\n") && candidate.len() <= 40u64 {
+                    let body: view str = trim_end_newlines_spaces(trimmed[0u64..pos])
+                    return (body, .Some(candidate.to_owned()))
+                }
+            }
+        }
+    }
+    (text[0u64..text.len()], .None)
+}
+
+priv fn trim_end_newlines_spaces(s: str) -> view str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end]
+}
+
+/// UTF-8 safe head+tail truncation with optional mid-notice or trailing `<<ccr:HASH>>` marker.
+/// Mirrors Rust `kite_ctx::output_budget::truncate_utf8_head_tail`.
+pub fn truncate_utf8_head_tail(
+    text: str,
+    max_bytes: u64,
+    head_ratio: f64,
+    notice_template: Option<str>,
+) -> str {
+    if max_bytes == 0u64 {
+        return ""
+    }
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+
+    let (body_view, extracted_ccr) = extract_trailing_ccr_marker(text)
+    let body: str = body_view.to_owned()
+    let mid_notice: Option<str> = .None
+    let trailing_ccr: Option<str> = extracted_ccr
+
+    if notice_template is .Some(tmpl_raw) {
+        let tmpl: view str = tmpl_raw.trim_view()
+        if !tmpl.is_empty() {
+            if tmpl.starts_with("<<ccr:") && tmpl.ends_with(">>") {
+                trailing_ccr = .Some(tmpl.to_owned())
+            } else {
+                mid_notice = .Some(tmpl.to_owned())
+            }
+        }
+    }
+
+    let trailing: str = if trailing_ccr is .Some(marker) {
+        "\n${marker}"
+    } else {
+        ""
+    }
+
+    if trailing.len() >= max_bytes {
+        if trailing_ccr is .Some(bare) {
+            if bare.len() <= max_bytes {
+                let prefix_space = max_bytes - bare.len()
+                if prefix_space > 1u64 {
+                    let head: view str = slice_utf8_prefix(body, prefix_space - 1u64)
+                    return "${head}\n${bare}"
+                }
+                return bare.clone()
+            }
+        }
+        return slice_utf8_prefix(text, max_bytes).to_owned()
+    }
+
+    let avail = max_bytes - trailing.len()
+    let omitted_est: u64 = if body.len() > avail { body.len() - avail } else { 0u64 }
+
+    let raw_mid: str = if mid_notice is .Some(tmpl) {
+        let omitted_s = "${omitted_est}"
+        let formatted = tmpl.replace("{omitted}", omitted_s).replace("{bytes}", omitted_s)
+        let prefix = if formatted.starts_with("\n") { "" } else { "\n" }
+        let suffix = if formatted.ends_with("\n") { "" } else { "\n" }
+        "${prefix}${formatted}${suffix}"
+    } else {
+        "\n... [truncated ${omitted_est} bytes] ...\n"
+    }
+
+    let sep: str = if raw_mid.len() < avail {
+        raw_mid
+    } else if avail > 5u64 {
+        "\n...\n"
+    } else {
+        ""
+    }
+
+    let content_budget = if avail > sep.len() { avail - sep.len() } else { 0u64 }
+    let ratio: f64 = if head_ratio < 0.05 {
+        0.05
+    } else if head_ratio > 0.95 {
+        0.95
+    } else {
+        head_ratio
+    }
+
+    let head_budget = (content_budget.to_f64() * ratio).to_u64()
+    let tail_budget = if content_budget > head_budget { content_budget - head_budget } else { 0u64 }
+
+    let head_part: view str = slice_utf8_prefix(body, head_budget)
+    let tail_part: view str = slice_utf8_suffix(body, tail_budget)
+
+    let out = std.bytes.Bytes.with_capacity(max_bytes)
+    out.push_str(head_part)
+    out.push_str(sep)
+    out.push_str(tail_part)
+    out.push_str(trailing)
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed { .. } => slice_utf8_prefix(text, max_bytes).to_owned()
+    }
+}
+
+priv fn compile_re(pattern: str) -> Option<regex.Matcher> {
+    try {
+        let m = regex.Matcher.compile(pattern, .{})?
+        .Some(move m)
+    } catch {
+        regex.Refused { .. } => .None
+    }
+}
+
+priv fn replace_all_literal(input: str, pattern: str, replacement: str) -> str {
+    let opt = compile_re(pattern)
+    if opt is .Some(m) {
+        let spans = regex.find_all(m, input)
+        if spans.len() == 0u64 {
+            return input.clone()
+        }
+        let out = std.bytes.Bytes.with_capacity(input.len())
+        let cursor: u64 = 0u64
+        let i: u64 = 0u64
+        while i < spans.len() {
+            let sp = spans[i]
+            if sp.lo > cursor {
+                out.push_str(input[cursor..sp.lo])
+            }
+            out.push_str(replacement)
+            cursor = sp.hi
+            i += 1u64
+        }
+        if cursor < input.len() {
+            out.push_str(input[cursor..input.len()])
+        }
+        try {
+            return std.bytes.Bytes.into_str(move out)?
+        } catch {
+            Malformed { .. } => return input.clone()
+        }
+    }
+    input.clone()
+}
+
+priv fn replace_all_quoted_kv(input: str, pattern: str, prefix_groups: u64) -> str {
+    let opt = compile_re(pattern)
+    if opt is .Some(m) {
+        let caps_list = m.captures_all(input)
+        if caps_list.is_empty() {
+            return input.clone()
+        }
+        let out = std.bytes.Bytes.with_capacity(input.len())
+        let cursor: u64 = 0u64
+        let i: u64 = 0u64
+        while i < caps_list.len() {
+            let c = caps_list[i]
+            if c.get(0u64) is .Some(whole_sp) {
+                if whole_sp.lo > cursor {
+                    out.push_str(input[cursor..whole_sp.lo])
+                }
+                let prefix_len: u64 = 0u64
+                let g: u64 = 1u64
+                while g <= prefix_groups {
+                    if c.get(g) is .Some(gp) {
+                        out.push_str(input[gp.lo..gp.hi])
+                        prefix_len += gp.hi - gp.lo
+                    }
+                    g += 1u64
+                }
+                let val_start = whole_sp.lo + prefix_len
+                if val_start < whole_sp.hi {
+                    let first_b = input.byte(val_start)
+                    if first_b == '"' {
+                        out.push_str("\"[REDACTED]\"")
+                    } else if first_b == '\'' {
+                        out.push_str("'[REDACTED]'")
+                    } else {
+                        out.push_str("[REDACTED]")
+                    }
+                } else {
+                    out.push_str("[REDACTED]")
+                }
+                cursor = whole_sp.hi
+            }
+            i += 1u64
+        }
+        if cursor < input.len() {
+            out.push_str(input[cursor..input.len()])
+        }
+        try {
+            return std.bytes.Bytes.into_str(move out)?
+        } catch {
+            Malformed { .. } => return input.clone()
+        }
+    }
+    input.clone()
+}
+
+/// Scrub passwords, credit card inputs/PANs, Authorization/Cookie headers, JWTs, and API keys.
+/// Mirrors Rust `kite_ctx::browser_cache::redact_sensitive_browser_text`.
+pub fn redact_sensitive_browser_text(input: str) -> str {
+    if input.is_empty() {
+        return ""
+    }
+    let s0 = replace_all_quoted_kv(
+        input,
+        "(?im)^([^\\n]*(?:password|passwd|passcode|pin|cc-number|cc-csc|cc-exp|credit[- ]card|card[- ]number|cvv|cvc|secret|api[- ]key|token)[^\\n]*\\b(?:value|val)=)(\"[^\"]*\"|'[^']*'|\\S+)",
+        1u64,
+    )
+    let s1 = replace_all_literal(
+        s0,
+        "\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b",
+        "[REDACTED]",
+    )
+    let s2 = replace_all_bearer(s1)
+    let s3 = replace_all_quoted_kv(
+        s2,
+        "(?i)\\b(authorization|x-api-key|api[-_]?key|set-cookie|cookie)\\b(\\s*[:=]\\s*)(?:\"[^\"]*\"|'[^']*'|[^\\s,;}\\]]+(?:\\s+[^\\s,;}\\]]+)?)",
+        2u64,
+    )
+    let s4 = replace_all_quoted_kv(
+        s3,
+        "(?i)\\b(password|passwd|pwd|secret|token|cc-number|cc-csc|cc-exp|cvv|cvc|credit[_-]?card)\\b(\\s*[:=]\\s*)(?:\"[^\"]*\"|'[^']*'|[^\\s,;}\\]]+)",
+        2u64,
+    )
+    let s5 = replace_all_literal(
+        s4,
+        "\\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,})\\b",
+        "[REDACTED]",
+    )
+    replace_all_literal(
+        s5,
+        "\\b(?:\\d{4}[- ]?){3}\\d{4}\\b",
+        "[REDACTED]",
+    )
+}
+
+priv fn replace_all_bearer(input: str) -> str {
+    let opt = compile_re("(?i)\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/-]+=*")
+    if opt is .Some(m) {
+        let caps_list = m.captures_all(input)
+        if caps_list.is_empty() {
+            return input.clone()
+        }
+        let out = std.bytes.Bytes.with_capacity(input.len())
+        let cursor: u64 = 0u64
+        let i: u64 = 0u64
+        while i < caps_list.len() {
+            let c = caps_list[i]
+            if c.get(0u64) is .Some(whole_sp) {
+                if whole_sp.lo > cursor {
+                    out.push_str(input[cursor..whole_sp.lo])
+                }
+                if c.get(1u64) is .Some(scheme_sp) {
+                    out.push_str(input[scheme_sp.lo..scheme_sp.hi])
+                    out.push_str(" [REDACTED]")
+                } else {
+                    out.push_str("[REDACTED]")
+                }
+                cursor = whole_sp.hi
+            }
+            i += 1u64
+        }
+        if cursor < input.len() {
+            out.push_str(input[cursor..input.len()])
+        }
+        try {
+            return std.bytes.Bytes.into_str(move out)?
+        } catch {
+            Malformed { .. } => return input.clone()
+        }
+    }
+    input.clone()
+}
+
+priv fn finish_cap_result(
+    raw: str,
+    cfg: ToolOutputCapConfig,
+    spilled_hash: Option<str>,
+    cleaned: str,
+    preview: str,
+    truncated: bool,
+) -> ToolOutputCapResult {
+    let raw_bytes = raw.len()
+    let raw_tokens = kite_ctx.core.estimate_tokens(raw)
+    let max_bytes: u64 = if cfg.max_bytes < MIN_TOOL_OUTPUT_CAP_BYTES {
+        MIN_TOOL_OUTPUT_CAP_BYTES
+    } else {
+        cfg.max_bytes
+    }
+    let tool_label: view str = if cfg.tool_name.trim_view().is_empty() {
+        "tool"
+    } else {
+        cfg.tool_name.trim_view()
+    }
+
+    if !truncated {
+        let note = if cfg.redact_secrets {
+            "tool_output_cap(${tool_label}) inline redacted (${cleaned.len()}/${raw_bytes} bytes)"
+        } else {
+            "tool_output_cap(${tool_label}) passthrough (${cleaned.len()}/${raw_bytes} bytes)"
+        }
+        let capped_bytes = cleaned.len()
+        let out_tokens = kite_ctx.core.estimate_tokens(cleaned)
+        let tokens_saved: u64 = if raw_tokens > out_tokens { raw_tokens - out_tokens } else { 0u64 }
+        return ToolOutputCapResult {
+            text: cleaned.clone()
+            raw_bytes: raw_bytes
+            capped_bytes: capped_bytes
+            truncated: false
+            ccr_hash: .None
+            tokens_saved: tokens_saved
+            summary: move note
+        }
+    }
+
+    let capped: str = if spilled_hash is .Some(hash) {
+        let marker = "<<ccr:${hash}>>"
+        truncate_utf8_head_tail(cleaned, max_bytes, cfg.head_ratio, .Some(marker))
+    } else {
+        preview.clone()
+    }
+
+    let note: str = if spilled_hash is .Some(hash) {
+        "tool_output_cap(${tool_label}) capped ${capped.len()}/${raw_bytes} bytes (spilled <<ccr:${hash}>> — run `kite ctx retrieve ${hash}`)"
+    } else {
+        "tool_output_cap(${tool_label}) capped ${capped.len()}/${raw_bytes} bytes (no CCR store)"
+    }
+
+    let capped_bytes = capped.len()
+    let out_tokens = kite_ctx.core.estimate_tokens(capped)
+    let tokens_saved: u64 = if raw_tokens > out_tokens { raw_tokens - out_tokens } else { 0u64 }
+    ToolOutputCapResult {
+        text: move capped
+        raw_bytes: raw_bytes
+        capped_bytes: capped_bytes
+        truncated: true
+        ccr_hash: spilled_hash.clone()
+        tokens_saved: tokens_saved
+        summary: move note
+    }
+}
+
+/// Enforce the universal per-tool output byte cap, optionally redacting secrets
+/// prior to both inline output and CCR spill (pure deterministic short-hash mode).
+/// Mirrors Rust `kite_ctx::tool_output_cap::cap_tool_output`.
+pub fn cap_tool_output(
+    raw: str,
+    cfg: ToolOutputCapConfig,
+    spill_to_ccr: bool,
+) -> ToolOutputCapResult {
+    let max_bytes: u64 = if cfg.max_bytes < MIN_TOOL_OUTPUT_CAP_BYTES {
+        MIN_TOOL_OUTPUT_CAP_BYTES
+    } else {
+        cfg.max_bytes
+    }
+    let cleaned: str = if cfg.redact_secrets {
+        redact_sensitive_browser_text(raw)
+    } else {
+        raw.clone()
+    }
+    if cleaned.len() <= max_bytes {
+        return finish_cap_result(raw, cfg, .None, cleaned, cleaned, false)
+    }
+    let preview = truncate_utf8_head_tail(cleaned, max_bytes, cfg.head_ratio, .None)
+    let spilled_hash: Option<str> = if spill_to_ccr {
+        .Some(kite_ctx.core.short_hash(cleaned))
+    } else {
+        .None
+    }
+    finish_cap_result(raw, cfg, spilled_hash, cleaned, preview, true)
+}
+
+/// Enforce the universal per-tool output byte cap using the injected `kite_ctx.core.CcrSink`
+/// service for spilling overflow payloads.
+pub fn cap_tool_output_with_sink(
+    raw: str,
+    cfg: ToolOutputCapConfig,
+) -> ToolOutputCapResult needs { kite_ctx.core.CcrSink } {
+    let max_bytes: u64 = if cfg.max_bytes < MIN_TOOL_OUTPUT_CAP_BYTES {
+        MIN_TOOL_OUTPUT_CAP_BYTES
+    } else {
+        cfg.max_bytes
+    }
+    let tool_label: view str = if cfg.tool_name.trim_view().is_empty() {
+        "tool"
+    } else {
+        cfg.tool_name.trim_view()
+    }
+    let cleaned: str = if cfg.redact_secrets {
+        redact_sensitive_browser_text(raw)
+    } else {
+        raw.clone()
+    }
+    if cleaned.len() <= max_bytes {
+        return finish_cap_result(raw, cfg, .None, cleaned, cleaned, false)
+    }
+    let preview = truncate_utf8_head_tail(cleaned, max_bytes, cfg.head_ratio, .None)
+    let spilled_hash: Option<str> = try {
+        let h = kite_ctx.core.CcrSink.put(cleaned, preview, "tool_output_cap", tool_label.to_owned())?
+        .Some(move h)
+    } catch {
+        _ => .None
+    }
+    finish_cap_result(raw, cfg, spilled_hash, cleaned, preview, true)
+}
+
+/// Cap tool output using the default 16 KB ceiling and head/tail ratio.
+/// Mirrors Rust `kite_ctx::tool_output_cap::cap_tool_output_default`.
+pub fn cap_tool_output_default(
+    raw: str,
+    tool_name: str,
+    spill_to_ccr: bool,
+) -> ToolOutputCapResult {
+    cap_tool_output(raw, ToolOutputCapConfig.for_tool(tool_name), spill_to_ccr)
+}

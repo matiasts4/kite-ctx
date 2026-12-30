@@ -1,0 +1,937 @@
+namespace kite_ctx.runtime.checks
+
+pub const MAX_SNAPSHOT_BYTES: u64 = 1500u64
+pub const MAX_MEMORY_DIGEST_SNAPSHOT_CHARS: u64 = 450u64
+pub const DEFAULT_SCAN_TIMEOUT_MS: u64 = 250u64
+pub const DEFAULT_GIT_TIMEOUT_MS: u64 = 800u64
+pub const RULE_FILE_CAP_BYTES: u64 = 24000u64
+
+@derive(Eq, Show)
+pub struct SnapshotOptions {
+    pub max_bytes: u64
+    pub scan_timeout_ms: u64
+    pub git_timeout_ms: u64
+}
+
+pub fn SnapshotOptions.default() -> SnapshotOptions {
+    SnapshotOptions {
+        max_bytes: MAX_SNAPSHOT_BYTES
+        scan_timeout_ms: DEFAULT_SCAN_TIMEOUT_MS
+        git_timeout_ms: DEFAULT_GIT_TIMEOUT_MS
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OversizedRuleFile {
+    pub path: str
+    pub bytes: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WorkspaceSnapshot {
+    pub text: str
+    pub oversized_rules: Vec<OversizedRuleFile>
+    pub elapsed_ms: u64
+    pub skipped_reason: Option<str> = .None
+}
+
+priv fn join_path(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn normalize_slash_lower(p: str) -> str {
+    let s = p.replace("\\", "/")
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let slice: str = s[0u64..end].clone()
+    std.text.ascii_lower_str(slice)
+}
+
+priv fn resolve_home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("USERPROFILE") is .Some(p) {
+        return p
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(p) {
+        return p
+    }
+    ""
+}
+
+priv fn is_dir_path(p: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(p) catch { std.sys.IoError => return false }
+    st.kind is .Dir
+}
+
+priv fn is_file_path(p: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(p) catch { std.sys.IoError => return false }
+    st.kind is .File
+}
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch { std.sys.IoError => false }
+}
+
+priv fn is_unsafe_norm_path(norm: str) -> bool {
+    match norm {
+        "" | "/etc" | "/usr" | "/bin" | "/sbin" | "/var" | "/tmp" |
+        "/proc" | "/sys" | "/dev" | "/system" | "/library" | "/applications" |
+        "/users" | "/home" |
+        "c:/windows" | "c:/windows/system32" | "c:/program files" |
+        "c:/program files (x86)" | "c:/users" => true
+        _ => false
+    }
+}
+
+/// Detect whether `dir` is a filesystem root, OS system directory, or bare user home
+/// directory (without a direct `.git` repo) that should never be scanned at `SessionStart`.
+pub fn is_unsafe_snapshot_dir(dir: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !is_dir_path(dir) {
+        return true
+    }
+    if std.path.parent_view_in(std.path.host_flavor(), dir) is .None {
+        return true
+    }
+    let norm = normalize_slash_lower(dir)
+    if is_unsafe_norm_path(norm) {
+        return true
+    }
+    let home = resolve_home_dir()
+    if !home.is_empty() {
+        let home_norm = normalize_slash_lower(home)
+        if !home_norm.is_empty() && norm == home_norm && !path_exists(join_path(dir, ".git")) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_md_file(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.ends_with(".md")
+}
+
+/// Pure-`stat` check for workspace instruction/rule files that exceed `RULE_FILE_CAP_BYTES`.
+pub fn detect_oversized_workspace_rule_files(workspace_dir: str) -> Vec<OversizedRuleFile> needs { std.sys.Fs } {
+    let candidates: Vec<(str, str)> = [
+        ("AGENTS.md", join_path(workspace_dir, "AGENTS.md")),
+        ("CLAUDE.md", join_path(workspace_dir, "CLAUDE.md")),
+        ("GEMINI.md", join_path(workspace_dir, "GEMINI.md")),
+        (".cursorrules", join_path(workspace_dir, ".cursorrules")),
+        (".github/copilot-instructions.md", join_path(join_path(workspace_dir, ".github"), "copilot-instructions.md")),
+    ]
+
+    let rule_dirs: Vec<str> = [
+        ".agents/rules",
+        ".gemini/rules",
+        ".claude/rules",
+    ]
+    for rel_dir in rule_dirs {
+        let full_dir = join_path(workspace_dir, rel_dir)
+        let entries = std.sys.Fs.list(full_dir) catch { std.sys.IoError => [] }
+        let taken: u64 = 0u64
+        for entry in entries {
+            if taken >= 32u64 {
+                break
+            }
+            taken += 1u64
+            if entry.kind is .File && is_md_file(entry.name) {
+                let rel = "${rel_dir}/${entry.name}"
+                let full = join_path(full_dir, entry.name)
+                candidates.push((move rel, move full))
+            }
+        }
+    }
+
+    let found: Vec<OversizedRuleFile> = []
+    for (rel, full) in candidates {
+        let st_res: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(full)?) } catch {
+            std.sys.IoError => .None
+        }
+        if st_res is .Some(st) {
+            if st.kind is .File && st.len > RULE_FILE_CAP_BYTES {
+                found.push(OversizedRuleFile { path: rel.clone(), bytes: st.len })
+            }
+        }
+    }
+
+    found.sort_by { a, b =>
+        if a.bytes > b.bytes {
+            .Less
+        } else if a.bytes < b.bytes {
+            .Greater
+        } else {
+            a.path.cmp(b.path)
+        }
+    }
+    found
+}
+
+/// Format a concise single-line warning when any workspace rule file exceeds the 24 KB cap.
+pub fn format_rule_limit_notice(files: [OversizedRuleFile]) -> Option<str> {
+    if files.is_empty() {
+        return .None
+    }
+    let items: Vec<str> = []
+    let limit = if files.len() > 3u64 { 3u64 } else { files.len() }
+    let i: u64 = 0u64
+    while i < limit {
+        let f = files[i]
+        items.push("${f.path} (${f.bytes} B)")
+        i += 1u64
+    }
+    let joined = std.text.join(items, ", ")
+    .Some("Warning: rule file(s) exceed 24,000 B cap and may be truncated: ${joined}")
+}
+
+/// Resolve workspace root from a `SessionStart` hook JSON payload.
+pub fn resolve_workspace_from_payload(payload: std.json.Value) -> Option<str> needs { std.sys.Fs } {
+    if payload.get_view("cwd") is .Some(cwd_v) {
+        if cwd_v.as_str_view() is .Some(s) {
+            let t = s.trim()
+            if !t.is_empty() && is_dir_path(t) {
+                return .Some(move t)
+            }
+        }
+    }
+    let keys: Vec<str> = ["workspacePaths", "workspace_paths", "workspaceRoots", "workspace_roots"]
+    for key in keys {
+        if payload.get_view(key) is .Some(arr) {
+            if arr.is_array() {
+                let n = arr.len()
+                let i: u64 = 0u64
+                while i < n {
+                    if arr.at_view(i) is .Some(item) {
+                        if item.as_str_view() is .Some(s) {
+                            let t = s.trim()
+                            if !t.is_empty() && is_dir_path(t) {
+                                return .Some(move t)
+                            }
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn clip_chars_snapshot(s: str, max_chars: u64) -> str {
+    if max_chars == 0u64 {
+        return ""
+    }
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n {
+        let dec = std.text.decode_char(s, at)
+        count += 1u64
+        at += dec.len
+    }
+    if count <= max_chars {
+        return s.clone()
+    }
+    let keep = if max_chars <= 3u64 { max_chars } else { max_chars - 3u64 }
+    let end: u64 = 0u64
+    let taken: u64 = 0u64
+    while end < n && taken < keep {
+        let dec = std.text.decode_char(s, end)
+        end += dec.len
+        taken += 1u64
+    }
+    if max_chars <= 3u64 {
+        s[0u64..end].clone()
+    } else {
+        "${s[0u64..end]}..."
+    }
+}
+
+priv fn truncate_utf8_clean(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let suffix = "..."
+    if max_bytes <= suffix.len() {
+        let end = s.floor_char_boundary(max_bytes)
+        return s[0u64..end].clone()
+    }
+    let cap = max_bytes - suffix.len()
+    let end = s.floor_char_boundary(cap)
+    let prefix: view str = s[0u64..end]
+    let last_nl: u64 = 0u64
+    let found_nl = false
+    let i: u64 = 0u64
+    while i < end {
+        if prefix.byte(i) == 10u8 {
+            last_nl = i
+            found_nl = true
+        }
+        i += 1u64
+    }
+    if found_nl && last_nl * 2u64 >= end {
+        "${prefix[0u64..last_nl]}\n${suffix}"
+    } else {
+        "${prefix}${suffix}"
+    }
+}
+
+priv fn is_skipped_dir_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    match lower {
+        ".git" | ".hg" | ".svn" | "node_modules" | "target" | "dist" | "build" | "out" |
+        ".next" | ".nuxt" | ".turbo" | ".cache" | "__pycache__" | ".pytest_cache" |
+        ".mypy_cache" | ".venv" | "venv" | ".idea" | ".vscode" | ".codegraph" |
+        "releases" | "test-results" | "coverage" | "vendor" => true
+        _ => false
+    }
+}
+
+priv fn run_git_fast(workspace_dir: str, args: [str], timeout_ms: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, workspace_dir)
+    let clamped_ms = if timeout_ms < 50u64 { 50u64 } else { timeout_ms }
+    std.sys.timeout(mut cmd, clamped_ms * 1_000_000u64)
+    let out_res: Result<std.sys.Output, std.sys.IoError> = try {
+        Result.Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        e => .Err(e)
+    }
+    let .Ok(out) = out_res else {
+        return .None
+    }
+    if out.timed_out {
+        return .None
+    }
+    match out.status {
+        .Code { code } => {
+            if code == 0u8 {
+                .Some(move out.stdout)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn collect_git_snapshot(workspace_dir: str, timeout_ms: u64) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process } {
+    if !path_exists(join_path(workspace_dir, ".git")) {
+        let probe_args: Vec<str> = ["rev-parse", "--is-inside-work-tree"]
+        let .Some(inside) = run_git_fast(workspace_dir, probe_args.view_of(), 200u64) else {
+            return .None
+        }
+        if inside.trim_view() != "true" {
+            return .None
+        }
+    }
+
+    let status_args: Vec<str> = ["status", "--porcelain=v1", "-b", "--untracked-files=normal"]
+    let log_args: Vec<str> = ["log", "-n", "3", "--format=%h %s"]
+    let status_raw = run_git_fast(workspace_dir, status_args.view_of(), timeout_ms) ?? ""
+    let log_raw_opt = run_git_fast(workspace_dir, log_args.view_of(), timeout_ms)
+
+    let branch = ""
+    let total_dirty: u64 = 0u64
+    let dirty_dirs: Map<str, u64> = Map.new()
+
+    let at: u64 = 0u64
+    while at < status_raw.len() {
+        let start = at
+        let end = std.bytes.next_line(status_raw, mut at)
+        let line: view str = status_raw[start..end]
+        if line.starts_with("## ") {
+            let rest = line[3u64..line.len()].trim_view()
+            let head_end = rest.find("...") catch { NotFound => rest.len() }
+            let head_part = rest[0u64..head_end].trim_view()
+            let clean = if head_part.starts_with("No commits yet on ") {
+                head_part[18u64..head_part.len()].trim_view()
+            } else if head_part.starts_with("Initial commit on ") {
+                head_part[18u64..head_part.len()].trim_view()
+            } else {
+                head_part
+            }
+            if clean.starts_with("HEAD (") || clean.is_empty() {
+                branch = "detached"
+            } else {
+                branch = clean.to_owned()
+            }
+            continue
+        }
+        if line.len() < 4u64 {
+            continue
+        }
+        total_dirty += 1u64
+        let raw_path = line[3u64..line.len()].trim_view()
+        let unquoted: str = raw_path.to_owned()
+        if unquoted.len() >= 2u64 && unquoted.byte(0u64) == 34u8 && unquoted.byte(unquoted.len() - 1u64) == 34u8 {
+            unquoted = unquoted[1u64..(unquoted.len() - 1u64)].clone()
+        }
+        let arrow = unquoted.find(" -> ") catch { NotFound => 0u64 }
+        let target_path = if unquoted.contains(" -> ") {
+            let after_arrow: str = unquoted[(arrow + 4u64)..unquoted.len()].clone()
+            after_arrow.replace("\\", "/")
+        } else {
+            unquoted.replace("\\", "/")
+        }
+        let slash_pos = target_path.find("/") catch { NotFound => target_path.len() }
+        let top = if slash_pos > 0u64 { target_path[0u64..slash_pos].clone() } else { "." }
+        let cur = dirty_dirs.get_cloned(top) ?? 0u64
+        dirty_dirs.insert(move top, cur + 1u64)
+    }
+
+    if branch.is_empty() {
+        branch = "detached"
+    }
+
+    let out: Vec<str> = []
+    if total_dirty == 0u64 {
+        out.push("Git: ${branch} (clean)")
+    } else {
+        let ranked: Vec<(str, u64)> = []
+        let keys = dirty_dirs.keys_view()
+        for k in keys {
+            let c = dirty_dirs.get_cloned(k) ?? 0u64
+            ranked.push((k.clone(), c))
+        }
+        ranked.sort_by { a, b =>
+            if a.1 > b.1 {
+                .Less
+            } else if a.1 < b.1 {
+                .Greater
+            } else {
+                a.0.cmp(b.0)
+            }
+        }
+        let summary: Vec<str> = []
+        let lim = if ranked.len() > 5u64 { 5u64 } else { ranked.len() }
+        let i: u64 = 0u64
+        while i < lim {
+            summary.push("${ranked[i].0}:${ranked[i].1}")
+            i += 1u64
+        }
+        let joined = std.text.join(summary, ", ")
+        out.push("Git: ${branch} (${total_dirty} dirty: ${joined})")
+    }
+
+    if log_raw_opt is .Some(log_raw) {
+        let commits: Vec<str> = []
+        let lat: u64 = 0u64
+        while lat < log_raw.len() && commits.len() < 3u64 {
+            let s = lat
+            let e = std.bytes.next_line(log_raw, mut lat)
+            let line = log_raw[s..e].trim()
+            if !line.is_empty() {
+                commits.push(truncate_utf8_clean(line, 72u64))
+            }
+        }
+        if !commits.is_empty() {
+            let cjoined = std.text.join(commits, " | ")
+            out.push("Recent: ${cjoined}")
+        }
+    }
+    .Some(move out)
+}
+
+priv fn collect_build_env_summary(workspace_dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let has_cargo = is_file_path(join_path(join_path(workspace_dir, "src-tauri"), "Cargo.toml")) ||
+        is_file_path(join_path(workspace_dir, "Cargo.toml"))
+    let has_node = is_file_path(join_path(workspace_dir, "package.json"))
+    if !has_cargo && !has_node {
+        return .None
+    }
+
+    let is_worktree = is_file_path(join_path(workspace_dir, ".git"))
+    let parts: Vec<str> = []
+    if is_worktree {
+        parts.push("worktree=yes")
+    }
+    if has_cargo {
+        let has_shared = std.sys.Env.var_non_empty("CARGO_TARGET_DIR") is .Some(_)
+        let cfg_ok = is_file_path(join_path(join_path(workspace_dir, ".cargo"), "config.toml"))
+        parts.push(if has_shared {
+            "target=shared-warm(keep CARGO_TARGET_DIR,no vcvars64)"
+        } else {
+            "target=local"
+        })
+        parts.push(if cfg_ok { "cargo-cfg=ok" } else { "cargo-cfg=MISSING" })
+    }
+    if has_node {
+        let nm_ok = path_exists(join_path(workspace_dir, "node_modules"))
+        parts.push(if nm_ok { "node_modules=ok" } else { "node_modules=MISSING" })
+    }
+    if std.path.host_flavor() is .Windows {
+        parts.push("win-sandbox:cargo/vitest need BypassSandbox:true")
+    }
+    let joined = std.text.join(parts, " | ")
+    .Some("BuildEnv: ${joined}")
+}
+
+priv fn is_key_root_file(name: str) -> bool {
+    match name {
+        "package.json" | "Cargo.toml" | "pyproject.toml" | "go.mod" | "Makefile" |
+        "AGENTS.md" | "CLAUDE.md" | "tsconfig.json" | "vite.config.ts" => true
+        _ => false
+    }
+}
+
+priv fn collect_two_level_layout(workspace_dir: str, deadline_ns: u64) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
+    let entries = std.sys.Fs.list(workspace_dir) catch { std.sys.IoError => return [] }
+    let dirs: Vec<str> = []
+    let files: Vec<str> = []
+    let seen: u64 = 0u64
+    for entry in entries {
+        if seen >= 120u64 || std.sys.Clock.now() >= deadline_ns {
+            break
+        }
+        seen += 1u64
+        if is_skipped_dir_name(entry.name) {
+            continue
+        }
+        if entry.kind is .Dir {
+            dirs.push(entry.name.clone())
+        } else if entry.kind is .File {
+            files.push(entry.name.clone())
+        }
+    }
+    dirs.sort()
+    files.sort()
+
+    let items: Vec<str> = []
+    let dir_lim = if dirs.len() > 12u64 { 12u64 } else { dirs.len() }
+    let i: u64 = 0u64
+    while i < dir_lim {
+        let dname = dirs[i].clone()
+        if std.sys.Clock.now() >= deadline_ns {
+            items.push("${dname}/")
+            i += 1u64
+            continue
+        }
+        let dpath = join_path(workspace_dir, dname)
+        let sub_entries = std.sys.Fs.list(dpath) catch { std.sys.IoError => [] }
+        let subdirs: Vec<str> = []
+        let sub_seen: u64 = 0u64
+        for sub in sub_entries {
+            if sub_seen >= 40u64 || std.sys.Clock.now() >= deadline_ns {
+                break
+            }
+            sub_seen += 1u64
+            if !is_skipped_dir_name(sub.name) && sub.kind is .Dir {
+                subdirs.push(sub.name.clone())
+            }
+        }
+        subdirs.sort()
+        if subdirs.is_empty() {
+            items.push("${dname}/")
+        } else {
+            let preview: Vec<str> = []
+            let slim = if subdirs.len() > 4u64 { 4u64 } else { subdirs.len() }
+            let j: u64 = 0u64
+            while j < slim {
+                preview.push(subdirs[j].clone())
+                j += 1u64
+            }
+            let pjoined = std.text.join(preview, ",")
+            items.push("${dname}/{${pjoined}}")
+        }
+        i += 1u64
+    }
+
+    for f in files {
+        if is_key_root_file(f) {
+            items.push(f.clone())
+        }
+    }
+    items
+}
+
+priv fn collect_make_targets(raw: str) -> Vec<str> {
+    let targets: Vec<str> = []
+    let at: u64 = 0u64
+    while at < raw.len() && targets.len() < 5u64 {
+        let start = at
+        let end = std.bytes.next_line(raw, mut at)
+        let line: view str = raw[start..end]
+        if line.is_empty() || line.starts_with("\t") || line.starts_with("#") || line.starts_with(".") || line.contains("=") {
+            continue
+        }
+        let colon = line.find(":") catch { NotFound => continue }
+        let t = line[0u64..colon].trim()
+        if t.is_empty() || t.contains(" ") {
+            continue
+        }
+        let ok = true
+        let i: u64 = 0u64
+        while i < t.len() {
+            let b = t.byte(i)
+            let is_id = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) ||
+                (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8
+            if !is_id {
+                ok = false
+                break
+            }
+            i += 1u64
+        }
+        if ok {
+            targets.push(move t)
+        }
+    }
+    targets
+}
+
+priv fn extract_npm_scripts(raw: str) -> Vec<str> {
+    let val = std.json.Value.parse(raw) catch { std.json.Bad => return [] }
+    let .Some(scripts) = val.get_view("scripts") else {
+        return []
+    }
+    if !scripts.is_object() {
+        return []
+    }
+    let priority: Vec<str> = [
+        "dev", "build", "test", "typecheck", "lint", "check",
+        "verify:gate", "verify:gate:fast", "verify:ipc", "verify:design",
+    ]
+    let picked: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for p in priority {
+        if scripts.get_view(p) is .Some(_) {
+            if seen.insert(p.clone()) {
+                picked.push(p.clone())
+            }
+        }
+    }
+    match scripts {
+        .Object { keys, values: _ } => {
+            let ki: u64 = 0u64
+            while ki < keys.len() {
+                if picked.len() >= 8u64 {
+                    break
+                }
+                let k = keys[ki].clone()
+                if seen.insert(k.clone()) {
+                    picked.push(move k)
+                }
+                ki += 1u64
+            }
+        }
+        _ => {}
+    }
+    picked
+}
+
+priv fn collect_project_scripts(workspace_dir: str, deadline_ns: u64) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
+    let scan_roots: Vec<(str, str)> = [("", workspace_dir.clone())]
+    let entries = std.sys.Fs.list(workspace_dir) catch { std.sys.IoError => [] }
+    let sub_dirs: Vec<str> = []
+    let seen: u64 = 0u64
+    for e in entries {
+        if seen >= 64u64 {
+            break
+        }
+        seen += 1u64
+        if !is_skipped_dir_name(e.name) && !e.name.starts_with(".") && e.kind is .Dir {
+            sub_dirs.push(e.name.clone())
+        }
+    }
+    sub_dirs.sort()
+    let lim = if sub_dirs.len() > 10u64 { 10u64 } else { sub_dirs.len() }
+    let i: u64 = 0u64
+    while i < lim {
+        let name = sub_dirs[i].clone()
+        let full = join_path(workspace_dir, name)
+        scan_roots.push((move name, move full))
+        i += 1u64
+    }
+
+    let results: Vec<str> = []
+    for (prefix, dir) in scan_roots {
+        if std.sys.Clock.now() >= deadline_ns {
+            break
+        }
+        let label = if prefix.is_empty() { "" } else { "${prefix}:" }
+
+        let pkg_path = join_path(dir, "package.json")
+        if is_file_path(pkg_path) {
+            let raw_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(pkg_path)?) } catch {
+                std.sys.IoError => .None
+                Malformed => .None
+            }
+            if raw_opt is .Some(raw) {
+                let picked = extract_npm_scripts(raw)
+                if !picked.is_empty() {
+                    let pjoined = std.text.join(picked, ",")
+                    results.push("${label}npm[${pjoined}]")
+                }
+            }
+        }
+
+        let cargo_path = join_path(dir, "Cargo.toml")
+        if is_file_path(cargo_path) {
+            let raw_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(cargo_path)?) } catch {
+                std.sys.IoError => .None
+                Malformed => .None
+            }
+            if raw_opt is .Some(raw) {
+                let tag = if raw.contains("[workspace]") { "cargo-ws" } else { "cargo" }
+                results.push("${label}${tag}")
+            }
+        }
+
+        if is_file_path(join_path(dir, "pyproject.toml")) {
+            results.push("${label}pyproject")
+        }
+        if is_file_path(join_path(dir, "go.mod")) {
+            results.push("${label}go")
+        }
+
+        let make_path = join_path(dir, "Makefile")
+        if is_file_path(make_path) {
+            let raw_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(make_path)?) } catch {
+                std.sys.IoError => .None
+                Malformed => .None
+            }
+            if raw_opt is .Some(raw) {
+                let targets = collect_make_targets(raw)
+                if !targets.is_empty() {
+                    let tjoined = std.text.join(targets, ",")
+                    results.push("${label}make[${tjoined}]")
+                }
+            }
+        }
+    }
+    results
+}
+
+priv struct OddFileEntry {
+    mtime_ns: i64
+    slug: str
+    path: str
+}
+
+priv fn collect_active_odd_specs(workspace_dir: str, deadline_ns: u64) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
+    let odd_dir = join_path(join_path(workspace_dir, "odd"), "tasks")
+    let entries = std.sys.Fs.list(odd_dir) catch { std.sys.IoError => return [] }
+    let files: Vec<OddFileEntry> = []
+    let seen: u64 = 0u64
+    for e in entries {
+        if seen >= 200u64 || std.sys.Clock.now() >= deadline_ns {
+            break
+        }
+        seen += 1u64
+        if e.kind is .File && is_md_file(e.name) {
+            let full = join_path(odd_dir, e.name)
+            let mtime_ns: i64 = match (
+                try { Option.Some(std.sys.Fs.stat(full)?) } catch { std.sys.IoError => .None }
+            ) {
+                .Some(st) => st.modified.ns
+                .None => 0i64
+            }
+            let slug = e.name[0u64..(e.name.len() - 3u64)].clone()
+            files.push(OddFileEntry { mtime_ns: mtime_ns, slug: move slug, path: move full })
+        }
+    }
+    files.sort_by { a, b =>
+        if a.mtime_ns > b.mtime_ns {
+            .Less
+        } else if a.mtime_ns < b.mtime_ns {
+            .Greater
+        } else {
+            a.slug.cmp(b.slug)
+        }
+    }
+
+    let active: Vec<str> = []
+    let lim = if files.len() > 15u64 { 15u64 } else { files.len() }
+    let i: u64 = 0u64
+    while i < lim && active.len() < 4u64 {
+        if std.sys.Clock.now() >= deadline_ns {
+            break
+        }
+        let item = files[i]
+        let raw_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(item.path)?) } catch {
+            std.sys.IoError => .None
+            Malformed => .None
+        }
+        if raw_opt is .Some(raw) {
+            let done: u64 = 0u64
+            let pending: u64 = 0u64
+            let at: u64 = 0u64
+            while at < raw.len() {
+                let s = at
+                let e = std.bytes.next_line(raw, mut at)
+                let t = raw[s..e].trim_view()
+                if t.starts_with("- [x]") || t.starts_with("- [X]") {
+                    done += 1u64
+                } else if t.starts_with("- [ ]") {
+                    pending += 1u64
+                }
+            }
+            let total = done + pending
+            if pending > 0u64 && total > 0u64 {
+                active.push("${item.slug} (${done}/${total})")
+            }
+        }
+        i += 1u64
+    }
+    active
+}
+
+/// Build a compact (`<= max_bytes` UTF-8) workspace snapshot within the scan circuit breaker.
+pub fn build_workspace_snapshot(workspace_dir: str, opts: SnapshotOptions) -> WorkspaceSnapshot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    build_workspace_snapshot_with_context(workspace_dir, opts, .None, .None)
+}
+
+/// Build a compact workspace snapshot with optional `env_facts_block` placed after
+/// `Active ODD:` and strictly before `rule_notice`.
+pub fn build_workspace_snapshot_with_env_facts(
+    workspace_dir: str,
+    opts: SnapshotOptions,
+    env_facts_block: Option<str>,
+) -> WorkspaceSnapshot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    build_workspace_snapshot_with_context(workspace_dir, opts, env_facts_block, .None)
+}
+
+/// Build a compact workspace snapshot with optional `env_facts_block` and bounded
+/// `memory_block` (`<= 450` chars) strictly before `rule_notice` (never evicted).
+pub fn build_workspace_snapshot_with_context(
+    workspace_dir: str,
+    opts: SnapshotOptions,
+    env_facts_block: Option<str>,
+    memory_block: Option<str>,
+) -> WorkspaceSnapshot needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let start_ns = std.sys.Clock.now()
+    if is_unsafe_snapshot_dir(workspace_dir) {
+        return WorkspaceSnapshot {
+            text: ""
+            oversized_rules: []
+            elapsed_ms: (std.sys.Clock.now() - start_ns) / 1_000_000u64
+            skipped_reason: .Some("unsafe_or_missing_dir")
+        }
+    }
+
+    let oversized_rules = detect_oversized_workspace_rule_files(workspace_dir)
+    let ws_name = "workspace"
+    if std.path.file_name_view_in(std.path.host_flavor(), workspace_dir) is .Some(n) {
+        ws_name = n.to_owned()
+    }
+
+    let lines: Vec<str> = ["[kite-ctx SessionStart] Workspace: ${ws_name}"]
+
+    if collect_git_snapshot(workspace_dir, opts.git_timeout_ms) is .Some(git_lines) {
+        for gl in git_lines {
+            lines.push(gl.clone())
+        }
+    }
+
+    let scan_ms = if opts.scan_timeout_ms < 20u64 { 20u64 } else { opts.scan_timeout_ms }
+    let deadline_ns = std.sys.Clock.now() + scan_ms * 1_000_000u64
+
+    let layout = collect_two_level_layout(workspace_dir, deadline_ns)
+    if !layout.is_empty() {
+        let ljoined = std.text.join(layout, ", ")
+        lines.push("Layout: ${ljoined}")
+    }
+
+    let scripts = collect_project_scripts(workspace_dir, deadline_ns)
+    if !scripts.is_empty() {
+        let sjoined = std.text.join(scripts, " | ")
+        lines.push("Scripts: ${sjoined}")
+    }
+
+    if collect_build_env_summary(workspace_dir) is .Some(build_env) {
+        lines.push(move build_env)
+    }
+
+    let odd_items = collect_active_odd_specs(workspace_dir, deadline_ns)
+    if !odd_items.is_empty() {
+        let ojoined = std.text.join(odd_items, ", ")
+        lines.push("Active ODD: ${ojoined}")
+    }
+
+    if env_facts_block is .Some(facts) {
+        let ft = facts.trim()
+        if !ft.is_empty() {
+            lines.push(move ft)
+        }
+    }
+
+    if memory_block is .Some(mem) {
+        let mt = mem.trim()
+        if !mt.is_empty() {
+            lines.push(clip_chars_snapshot(mt, MAX_MEMORY_DIGEST_SNAPSHOT_CHARS))
+        }
+    }
+
+    let rule_notice = format_rule_limit_notice(oversized_rules.view_of())
+    let max_bytes = if opts.max_bytes < 128u64 { 128u64 } else { opts.max_bytes }
+    let base = std.text.join(lines, "\n")
+
+    let final_text = if rule_notice is .Some(notice) {
+        let combined = "${base}\n${notice}"
+        if combined.len() <= max_bytes {
+            combined
+        } else {
+            let suffix = "\n${notice}"
+            let body_budget = if max_bytes > suffix.len() { max_bytes - suffix.len() } else { 0u64 }
+            if body_budget >= 64u64 {
+                "${truncate_utf8_clean(base, body_budget)}${suffix}"
+            } else {
+                truncate_utf8_clean(combined, max_bytes)
+            }
+        }
+    } else if base.len() <= max_bytes {
+        base
+    } else {
+        truncate_utf8_clean(base, max_bytes)
+    }
+
+    WorkspaceSnapshot {
+        text: move final_text
+        oversized_rules: move oversized_rules
+        elapsed_ms: (std.sys.Clock.now() - start_ns) / 1_000_000u64
+        skipped_reason: .None
+    }
+}
+
+/// Format a `WorkspaceSnapshot` into the exact Antigravity `SessionStart` hook JSON response.
+/// Returns `{}` when empty so startup always fails open.
+pub fn format_antigravity_session_start_json(snapshot: WorkspaceSnapshot) -> str {
+    if snapshot.text.trim_view().is_empty() {
+        return "{}"
+    }
+    let w = std.json.Writer.with_capacity(snapshot.text.len() + 64u64)
+    w.begin_object()
+    w.key("injectSteps")
+    w.begin_array()
+    w.begin_object()
+    w.key("systemMessage")
+    w.begin_object()
+    w.key("systemMessage")
+    w.str(snapshot.text)
+    w.end_object()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// Evaluate a raw `SessionStart` JSON stdin payload and emit the Antigravity hook response.
+pub fn evaluate_session_start_input(stdin_json: str, opts: SnapshotOptions) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cleaned = stdin_json.trim_view()
+    if cleaned.len() >= 3u64 && cleaned.byte(0u64) == 239u8 && cleaned.byte(1u64) == 187u8 && cleaned.byte(2u64) == 191u8 {
+        cleaned = cleaned[3u64..cleaned.len()].trim_view()
+    }
+    if cleaned.is_empty() {
+        return "{}"
+    }
+    let parsed = std.json.Value.parse(cleaned) catch { std.json.Bad => return "{}" }
+    let .Some(ws_dir) = resolve_workspace_from_payload(parsed) else {
+        return "{}"
+    }
+    let snap = build_workspace_snapshot(ws_dir, opts)
+    format_antigravity_session_start_json(snap)
+}

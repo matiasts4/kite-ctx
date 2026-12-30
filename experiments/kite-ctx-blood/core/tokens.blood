@@ -1,0 +1,75 @@
+namespace kite_ctx.core
+
+/// Deterministic fast token estimator (~4 Unicode scalar chars per token, ceil division).
+/// Mirrors Rust `kite_ctx::tokens::estimate_tokens`.
+pub fn estimate_tokens(text: str) -> u64 {
+    if text.is_empty() {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        let dec = std.text.decode_char(text, at)
+        count += 1u64
+        at += dec.len
+    }
+    (count + 3u64) / 4u64
+}
+
+/// Compute lowercase hex SHA-256 digest of arbitrary UTF-8 text.
+/// Mirrors Rust `kite_ctx::tokens::sha256_hex`.
+pub fn sha256_hex(text: str) -> str {
+    let digest = std.crypto.sha256(text)
+    std.enc.hex_32(digest)
+}
+
+/// Compute a truncated 16-hex-char SHA-256 identifier (64 bits, compact for CCR markers).
+/// Mirrors Rust `kite_ctx::tokens::short_hash`.
+pub fn short_hash(text: str) -> str {
+    let full = sha256_hex(text)
+    full[0u64..16u64].clone()
+}
+
+/// Compute lowercase hex BLAKE3 digest of arbitrary bytes/text.
+pub fn blake3_hex(data: [u8]) -> str {
+    let digest = std.hash.blake3(data)
+    std.enc.hex_32(digest)
+}
+
+/// Canonical savings summary produced by every compression or reuse operation.
+/// Mirrors Rust `kite_ctx::tokens::SavingsReceipt`.
+@derive(Eq, Show, std.Json)
+pub struct SavingsReceipt {
+    pub raw_tokens: u64
+    pub compressed_tokens: u64
+    pub tokens_saved: u64
+    pub strategy: str
+    pub cache_hit: bool
+    pub ccr_hash: Option<str> = .None
+}
+
+pub fn SavingsReceipt.new(raw: str, compressed: str, move strategy: str) -> SavingsReceipt {
+    let raw_tokens = estimate_tokens(raw)
+    let compressed_tokens = estimate_tokens(compressed)
+    let tokens_saved = if raw_tokens > compressed_tokens {
+        raw_tokens - compressed_tokens
+    } else {
+        0u64
+    }
+    SavingsReceipt {
+        raw_tokens: raw_tokens
+        compressed_tokens: compressed_tokens
+        tokens_saved: tokens_saved
+        strategy: move strategy
+        cache_hit: false
+        ccr_hash: .None
+    }
+}
+
+pub fn SavingsReceipt.savings_percent(r: SavingsReceipt) -> f64 {
+    if r.raw_tokens == 0u64 {
+        return 0.0
+    }
+    (r.tokens_saved.to_f64() / r.raw_tokens.to_f64()) * 100.0
+}

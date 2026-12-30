@@ -1,0 +1,894 @@
+namespace kite_ctx.protocol.wire
+
+priv const DEFAULT_MODEL: str = "claude-sonnet-4-5"
+priv const SCHEMA_VERSION: str = "kite-replay-v1"
+priv const CONTEXT_THRESHOLD_150K: u64 = 150000u64
+
+// Pricing constants matching `claude-sonnet-4-5` USD per 1M tokens.
+priv const SONNET_INPUT_USD_PER_1M: f64 = 3.0
+priv const SONNET_CACHED_USD_PER_1M: f64 = 0.30
+priv const SONNET_CACHE_WRITE_5M_USD_PER_1M: f64 = 3.75
+priv const SONNET_OUTPUT_USD_PER_1M: f64 = 15.0
+
+// Effective token weights matching `kite_ctx::pricing::resolve_effective_weights`.
+priv const WEIGHT_INPUT: f64 = 1.0
+priv const WEIGHT_CACHE_READ: f64 = 0.10
+priv const WEIGHT_CACHE_WRITE_5M: f64 = 1.25
+priv const WEIGHT_OUTPUT: f64 = 5.0
+
+/// One turn's normalized cache accounting sample.
+/// Mirrors Rust `kite_ctx::cache_ledger::CacheSample`.
+@derive(Copy, Eq, Show)
+pub struct CacheSample {
+    pub at_ms: i64
+    pub input_tokens: u64
+    pub cached_tokens: u64
+    pub output_tokens: u64
+}
+
+/// Fold event boundary recorded in the cache ledger.
+/// Mirrors Rust `kite_ctx::cache_ledger::FoldEventSample`.
+@derive(Eq, Show)
+pub struct FoldEventSample {
+    pub fold_seq: u64
+    pub block_id: str
+    pub at_ms: i64
+    pub removed_tokens: u64
+    pub summary_tokens: u64
+    pub divergence_start_tokens: u64
+    pub view_before: u64
+    pub view_after: u64
+}
+
+/// Exact additive decomposition of missed input tokens for a single sample.
+/// Conservation invariant (whenever `cur.cached_tokens <= cur.input_tokens`):
+/// `cur.cached_tokens + new_content + comp_repay + ttl_repay == cur.input_tokens`.
+@derive(Copy, Eq, Show)
+pub struct SampleDecomposition {
+    pub missed: u64
+    pub new_content: u64
+    pub comp_repay: u64
+    pub ttl_repay: u64
+    pub fold_seq: Option<u64>
+}
+
+/// Decompose a sample's missed tokens into `new_content`, `comp_repay`, and `ttl_repay`
+/// with zero residual whenever `cur.cached_tokens <= cur.input_tokens`.
+/// Mirrors Rust `kite_ctx::cache_ledger::decompose_sample`.
+pub fn decompose_sample(
+    prev: Option<CacheSample>,
+    cur: CacheSample,
+    pending_folds: [FoldEventSample]
+) -> SampleDecomposition {
+    let missed = if cur.input_tokens > cur.cached_tokens {
+        cur.input_tokens - cur.cached_tokens
+    } else {
+        0u64
+    }
+    let growth = match prev {
+        .Some(p) => if cur.input_tokens > p.input_tokens {
+            cur.input_tokens - p.input_tokens
+        } else {
+            0u64
+        }
+        .None => 0u64
+    }
+    let new_content = if missed < growth { missed } else { growth }
+    let remainder = missed - new_content
+
+    let comp_repay: u64 = 0u64
+    let fold_seq: Option<u64> = .None
+    if remainder > 0u64 && !pending_folds.is_empty() {
+        let best_idx: u64 = 0u64
+        let i: u64 = 1u64
+        while i < pending_folds.len() {
+            let cur_f = pending_folds[i]
+            let best_f = pending_folds[best_idx]
+            if cur_f.divergence_start_tokens < best_f.divergence_start_tokens
+                || (cur_f.divergence_start_tokens == best_f.divergence_start_tokens && cur_f.fold_seq < best_f.fold_seq)
+            {
+                best_idx = i
+            }
+            i += 1u64
+        }
+        let best = pending_folds[best_idx]
+        let after_div = if cur.input_tokens > best.divergence_start_tokens {
+            cur.input_tokens - best.divergence_start_tokens
+        } else {
+            0u64
+        }
+        let structural_excess = if after_div > new_content {
+            after_div - new_content
+        } else {
+            0u64
+        }
+        let repay = if remainder < structural_excess { remainder } else { structural_excess }
+        comp_repay = repay
+        if repay > 0u64 {
+            fold_seq = .Some(best.fold_seq)
+        }
+    }
+    let ttl_repay = remainder - comp_repay
+
+    SampleDecomposition {
+        missed: missed
+        new_content: new_content
+        comp_repay: comp_repay
+        ttl_repay: ttl_repay
+        fold_seq: fold_seq
+    }
+}
+
+/// Per-arm metrics for one replay topology.
+/// Mirrors Rust `kite_ctx::replay_v1::TopologyArmMetrics`.
+@derive(Eq, Show, std.Json)
+pub struct TopologyArmMetrics {
+    pub arm: str
+    pub turns: u64
+    pub workers: u64
+    pub context_input_tokens: u64
+    pub cache_read_tokens: u64
+    pub cache_write_tokens: u64
+    pub fresh_input_tokens: u64
+    pub ttl_repay_tokens: u64
+    pub comp_repay_tokens: u64
+    pub output_tokens: u64
+    pub mechanism_overhead_tokens: u64
+    pub effective_tokens: f64
+    pub estimated_usd: f64
+    pub cache_hit_pct: f64
+    pub avg_context_tokens: u64
+    pub peak_context_tokens: u64
+    pub turns_under_150k_pct: f64
+    pub worker_2_to_n_turn1_kv_hit_pct: Option<f64>
+    pub recall_probes_passed: u64
+    pub recall_probes_total: u64
+    pub recall_probe_pct: f64
+    pub grand_ledger_residual: i64
+}
+
+/// Side-by-side baseline vs optimized comparison for one replay topology.
+/// Mirrors Rust `kite_ctx::replay_v1::TopologyComparison`.
+@derive(Eq, Show, std.Json)
+pub struct TopologyComparison {
+    pub topology: str
+    pub description: str
+    pub baseline: TopologyArmMetrics
+    pub optimized: TopologyArmMetrics
+    pub effective_tokens_delta_pct: f64
+    pub usd_saved: f64
+    pub usd_delta_pct: f64
+    pub cache_hit_delta_pp: f64
+    pub ttl_repay_delta_pct: f64
+    pub recall_non_inferior: bool
+    pub residual_zero: bool
+}
+
+/// Full 4-topology `kite-ctx v1.0` deterministic replay report.
+/// Mirrors Rust `kite_ctx::replay_v1::ReplayV1Report`.
+@derive(Eq, Show, std.Json)
+pub struct ReplayV1Report {
+    pub schema_version: str
+    pub pricing_model: str
+    pub topologies: Vec<TopologyComparison>
+    pub total_baseline_effective_tokens: f64
+    pub total_optimized_effective_tokens: f64
+    pub total_effective_delta_pct: f64
+    pub total_baseline_usd: f64
+    pub total_optimized_usd: f64
+    pub total_usd_saved: f64
+    pub total_usd_delta_pct: f64
+    pub all_residuals_zero: bool
+    pub all_recall_non_inferior: bool
+}
+
+priv struct ArmAcc {
+    arm: str
+    workers: u64
+    turns: u64
+    context_input_tokens: u64
+    cache_read_tokens: u64
+    cache_write_tokens: u64
+    fresh_input_tokens: u64
+    ttl_repay_tokens: u64
+    comp_repay_tokens: u64
+    output_tokens: u64
+    mechanism_overhead_tokens: u64
+    effective_tokens: f64
+    estimated_usd: f64
+    peak_context_tokens: u64
+    turns_under_150k: u64
+    worker_2_to_n_turn1_kv_hit_pct: Option<f64>
+    recall_probes_passed: u64
+    recall_probes_total: u64
+    grand_ledger_residual: i64
+    prev_sample: Option<CacheSample>
+}
+
+priv fn ArmAcc.new(move arm: str, workers: u64) -> ArmAcc {
+    ArmAcc {
+        arm: move arm
+        workers: workers
+        turns: 0u64
+        context_input_tokens: 0u64
+        cache_read_tokens: 0u64
+        cache_write_tokens: 0u64
+        fresh_input_tokens: 0u64
+        ttl_repay_tokens: 0u64
+        comp_repay_tokens: 0u64
+        output_tokens: 0u64
+        mechanism_overhead_tokens: 0u64
+        effective_tokens: 0.0
+        estimated_usd: 0.0
+        peak_context_tokens: 0u64
+        turns_under_150k: 0u64
+        worker_2_to_n_turn1_kv_hit_pct: .None
+        recall_probes_passed: 0u64
+        recall_probes_total: 0u64
+        grand_ledger_residual: 0i64
+        prev_sample: .None
+    }
+}
+
+priv fn ArmAcc.reset_stream(mut a: ArmAcc) {
+    a.prev_sample = .None
+}
+
+priv fn round2(v: f64) -> f64 {
+    let scaled = v * 100.0
+    if scaled >= 0.0 {
+        (scaled + 0.5).to_i64().to_f64() / 100.0
+    } else {
+        (scaled - 0.5).to_i64().to_f64() / 100.0
+    }
+}
+
+priv fn round6(v: f64) -> f64 {
+    let scaled = v * 1000000.0
+    if scaled >= 0.0 {
+        (scaled + 0.5).to_i64().to_f64() / 1000000.0
+    } else {
+        (scaled - 0.5).to_i64().to_f64() / 1000000.0
+    }
+}
+
+priv fn abs_f64(v: f64) -> f64 {
+    if v < 0.0 { 0.0 - v } else { v }
+}
+
+priv fn pct_delta(base: f64, opt: f64) -> f64 {
+    if abs_f64(base) < 0.000000001 {
+        0.0
+    } else {
+        round2(((opt - base) / base) * 100.0)
+    }
+}
+
+priv fn ArmAcc.record_turn(
+    mut a: ArmAcc,
+    at_ms: i64,
+    fresh_input: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output: u64,
+    overhead: u64
+) {
+    let context_input = fresh_input + cache_read + cache_write
+    a.turns += 1u64
+    a.fresh_input_tokens += fresh_input
+    a.cache_read_tokens += cache_read
+    a.cache_write_tokens += cache_write
+    a.context_input_tokens += context_input
+    a.output_tokens += output
+    a.mechanism_overhead_tokens += overhead
+    if context_input > a.peak_context_tokens {
+        a.peak_context_tokens = context_input
+    }
+    if context_input < CONTEXT_THRESHOLD_150K {
+        a.turns_under_150k += 1u64
+    }
+
+    let billed_fresh = fresh_input + overhead
+    a.effective_tokens += billed_fresh.to_f64() * WEIGHT_INPUT
+        + cache_read.to_f64() * WEIGHT_CACHE_READ
+        + cache_write.to_f64() * WEIGHT_CACHE_WRITE_5M
+        + output.to_f64() * WEIGHT_OUTPUT
+
+    a.estimated_usd += (billed_fresh.to_f64() * SONNET_INPUT_USD_PER_1M
+        + cache_read.to_f64() * SONNET_CACHED_USD_PER_1M
+        + cache_write.to_f64() * SONNET_CACHE_WRITE_5M_USD_PER_1M
+        + output.to_f64() * SONNET_OUTPUT_USD_PER_1M) / 1000000.0
+
+    let cur = CacheSample {
+        at_ms: at_ms
+        input_tokens: context_input
+        cached_tokens: cache_read
+        output_tokens: output
+    }
+    let empty_folds: Vec<FoldEventSample> = []
+    let decomp = decompose_sample(a.prev_sample, cur, empty_folds.view_of())
+    a.ttl_repay_tokens += decomp.ttl_repay
+    a.comp_repay_tokens += decomp.comp_repay
+    let accounted = cur.cached_tokens.to_i64()
+        + decomp.new_content.to_i64()
+        + decomp.comp_repay.to_i64()
+        + decomp.ttl_repay.to_i64()
+    a.grand_ledger_residual += cur.input_tokens.to_i64() - accounted
+    a.prev_sample = .Some(cur)
+}
+
+priv fn ArmAcc.finish(move a: ArmAcc) -> TopologyArmMetrics {
+    let cache_hit_pct = if a.context_input_tokens > 0u64 {
+        (a.cache_read_tokens.to_f64() / a.context_input_tokens.to_f64()) * 100.0
+    } else {
+        0.0
+    }
+    let recall_probe_pct = if a.recall_probes_total > 0u64 {
+        (a.recall_probes_passed.to_f64() / a.recall_probes_total.to_f64()) * 100.0
+    } else {
+        100.0
+    }
+    let turns_under_150k_pct = if a.turns > 0u64 {
+        (a.turns_under_150k.to_f64() * 100.0) / a.turns.to_f64()
+    } else {
+        100.0
+    }
+    let avg_ctx = if a.turns > 0u64 { a.context_input_tokens / a.turns } else { 0u64 }
+    let kv_w: Option<f64> = match a.worker_2_to_n_turn1_kv_hit_pct {
+        .Some(v) => .Some(round2(v))
+        .None => .None
+    }
+    TopologyArmMetrics {
+        arm: move a.arm
+        turns: a.turns
+        workers: a.workers
+        context_input_tokens: a.context_input_tokens
+        cache_read_tokens: a.cache_read_tokens
+        cache_write_tokens: a.cache_write_tokens
+        fresh_input_tokens: a.fresh_input_tokens
+        ttl_repay_tokens: a.ttl_repay_tokens
+        comp_repay_tokens: a.comp_repay_tokens
+        output_tokens: a.output_tokens
+        mechanism_overhead_tokens: a.mechanism_overhead_tokens
+        effective_tokens: round2(a.effective_tokens)
+        estimated_usd: round6(a.estimated_usd)
+        cache_hit_pct: round2(cache_hit_pct)
+        avg_context_tokens: avg_ctx
+        peak_context_tokens: a.peak_context_tokens
+        turns_under_150k_pct: round2(turns_under_150k_pct)
+        worker_2_to_n_turn1_kv_hit_pct: kv_w
+        recall_probes_passed: a.recall_probes_passed
+        recall_probes_total: a.recall_probes_total
+        recall_probe_pct: round2(recall_probe_pct)
+        grand_ledger_residual: a.grand_ledger_residual
+    }
+}
+
+priv fn finalize_comparison(
+    move topology: str,
+    move description: str,
+    move baseline: TopologyArmMetrics,
+    move optimized: TopologyArmMetrics
+) -> TopologyComparison {
+    let eff_delta = pct_delta(baseline.effective_tokens, optimized.effective_tokens)
+    let usd_saved = round6(baseline.estimated_usd - optimized.estimated_usd)
+    let usd_delta = pct_delta(baseline.estimated_usd, optimized.estimated_usd)
+    let cache_delta = round2(optimized.cache_hit_pct - baseline.cache_hit_pct)
+    let ttl_delta = pct_delta(baseline.ttl_repay_tokens.to_f64(), optimized.ttl_repay_tokens.to_f64())
+    let recall_ok = optimized.recall_probe_pct + 0.000000001 >= baseline.recall_probe_pct
+    let residual_ok = baseline.grand_ledger_residual == 0i64 && optimized.grand_ledger_residual == 0i64
+    TopologyComparison {
+        topology: move topology
+        description: move description
+        baseline: move baseline
+        optimized: move optimized
+        effective_tokens_delta_pct: eff_delta
+        usd_saved: usd_saved
+        usd_delta_pct: usd_delta
+        cache_hit_delta_pp: cache_delta
+        ttl_repay_delta_pct: ttl_delta
+        recall_non_inferior: recall_ok
+        residual_zero: residual_ok
+    }
+}
+
+priv fn recall_anchors() -> Vec<str> {
+    [
+        "CONSTRAINT: zero-copy ring buffer",
+        "DECISION: sqlite wal mode",
+        "ERROR: E0502 borrow conflict",
+        "ANCHOR: src/core/engine.rs:142",
+        "Open objectives: finalize v1 ledger",
+        "CCR_HANDLE: lossless_recovery"
+    ]
+}
+
+priv fn count_anchors(text: str, anchors: [str]) -> u64 {
+    let passed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < anchors.len() {
+        if text.contains(anchors[i]) {
+            passed += 1u64
+        }
+        i += 1u64
+    }
+    passed
+}
+
+priv fn repeat_str(s: str, n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() * n)
+    let i: u64 = 0u64
+    while i < n {
+        b.push_str(s)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str(move b) catch {
+        Malformed => ""
+    }
+}
+
+priv fn shared_swarm_spec(move swarm_id: str, shuffled_idx: u64) -> kite_ctx.core.swarm.SwarmPrefixSpec {
+    let base_instructions = repeat_str(
+        "You are a disciplined backend engineer working inside a shared swarm workspace. Preserve strict API boundaries, zero ad-hoc fallbacks, and clean error handling.\n",
+        32u64
+    )
+    let repo_capsule = repeat_str(
+        "Module map: src-tauri/crates/kite-ctx/src/{kv_aligner,shared_ctx,tokens,swarm_kv,free_ride,cache_ledger}.rs. All JSON payloads serialize deterministically with sorted keys and LF endings.\n",
+        28u64
+    )
+    let active_odd_excerpt = repeat_str(
+        "ODD S3: Canonicalize shared swarm prefix bytes across workers 1..N with cache breakpoint immediately before per-worker assignment tails.\n",
+        18u64
+    )
+    let t_read = std.json.Value.parse("{\"name\":\"read_file\",\"description\":\"Read a workspace file slice\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}") catch {
+        std.json.Bad => .Null
+    }
+    let t_edit = std.json.Value.parse("{\"description\":\"Edit an existing file\",\"input_schema\":{\"properties\":{\"target\":{\"type\":\"string\"}},\"type\":\"object\"},\"name\":\"edit_file\"}") catch {
+        std.json.Bad => .Null
+    }
+    let t_run = std.json.Value.parse("{\"name\":\"run_command\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"}}},\"description\":\"Execute a shell command\"}") catch {
+        std.json.Bad => .Null
+    }
+    let rem = shuffled_idx % 3u64
+    let schemas: Vec<std.json.Value> = if rem == 0u64 {
+        [move t_read, move t_edit, move t_run]
+    } else if rem == 1u64 {
+        [move t_run, move t_read, move t_edit]
+    } else {
+        [move t_edit, move t_run, move t_read]
+    }
+    kite_ctx.core.swarm.SwarmPrefixSpec {
+        swarm_id: move swarm_id
+        provider: .Anthropic
+        base_instructions: move base_instructions
+        repo_capsule: move repo_capsule
+        active_odd_excerpt: move active_odd_excerpt
+        shared_tool_schemas: move schemas
+    }
+}
+
+/// Topology 1: Composite single-agent progression (8t fast-path + 40t edit/test + 300t marathon).
+priv fn run_single_agent_progression() -> TopologyComparison {
+    let base = ArmAcc.new("baseline", 1u64)
+    let opt = ArmAcc.new("optimized", 1u64)
+    let phase_turns: [u64; 3] = [8u64, 40u64, 300u64]
+    let phase_sys: [u64; 3] = [3500u64, 4000u64, 4500u64]
+    let phase_delta: [u64; 3] = [1100u64, 2800u64, 1900u64]
+    let phase_out: [u64; 3] = [420u64, 680u64, 740u64]
+    let clock_ms: i64 = 1000000i64
+
+    let pi: u64 = 0u64
+    while pi < 3u64 {
+        let turns = phase_turns[pi]
+        let sys_tok = phase_sys[pi]
+        let tool_delta = phase_delta[pi]
+        let out_tok = phase_out[pi]
+        base.reset_stream()
+        opt.reset_stream()
+        let base_ctx = sys_tok
+        let opt_ctx = sys_tok
+        let t: u64 = 0u64
+        while t < turns {
+            clock_ms += 25000i64
+            let b_prev = base_ctx
+            base_ctx += if t == 0u64 { tool_delta } else { tool_delta + 320u64 }
+            if base_ctx > 210000u64 {
+                base_ctx = 165000u64
+                base.record_turn(clock_ms, base_ctx, 0u64, 0u64, out_tok + 180u64, 0u64)
+            } else {
+                let cache_read = if t == 0u64 { 0u64 } else { b_prev }
+                base.record_turn(clock_ms, 0u64, cache_read, base_ctx - cache_read, out_tok, 0u64)
+            }
+
+            let o_overhead: u64 = if turns <= 8u64 { 40u64 } else { 85u64 }
+            let o_delta: u64 = if turns <= 8u64 {
+                if tool_delta > 120u64 { tool_delta - 120u64 } else { 0u64 }
+            } else {
+                (tool_delta.to_f64() * 0.42).to_u64()
+            }
+            let o_out: u64 = if turns <= 8u64 {
+                out_tok
+            } else {
+                (out_tok.to_f64() * 0.72).to_u64()
+            }
+            let o_prev = opt_ctx
+            opt_ctx += o_delta
+            if turns > 8u64 && opt_ctx > 115000u64 {
+                opt_ctx = 42000u64
+                opt.record_turn(clock_ms, 0u64, 0u64, opt_ctx, o_out, o_overhead + 120u64)
+            } else {
+                let cache_read = if t == 0u64 { 0u64 } else { o_prev }
+                opt.record_turn(clock_ms, 0u64, cache_read, opt_ctx - cache_read, o_out, o_overhead)
+            }
+            t += 1u64
+        }
+        pi += 1u64
+    }
+
+    let anchors = recall_anchors()
+    let retained = std.text.join(anchors.clone(), "\n")
+    let passed = count_anchors(retained, anchors.view_of())
+    base.recall_probes_total = anchors.len()
+    base.recall_probes_passed = passed
+    opt.recall_probes_total = anchors.len()
+    opt.recall_probes_passed = passed
+    finalize_comparison(
+        "single_agent_8t_40t_300t",
+        "Composite single-agent progression (8t fast-path + 40t edit/test + 300t marathon)",
+        base.finish(),
+        opt.finish()
+    )
+}
+
+/// Shared runner for `orchestrator_plus_4_subagents` and `swarm_6_workers`.
+priv fn run_multi_worker_topology(
+    move topology_name: str,
+    move description: str,
+    swarm_id: str,
+    total_workers: u64,
+    turns_per_worker: u64,
+    singleflight_dedup: bool
+) -> TopologyComparison {
+    let base = ArmAcc.new("baseline", total_workers)
+    let opt = ArmAcc.new("optimized", total_workers)
+    let ledger = kite_ctx.core.swarm.SwarmPrefixLedger.new()
+    let baseline_digest: Option<str> = .None
+    let clock_ms: i64 = 2000000i64
+    let anchors = recall_anchors()
+    let anchors_joined = std.text.join(anchors.clone(), "\n")
+    let last_compiled_prefix = ""
+
+    let idx: u64 = 1u64
+    while idx <= total_workers {
+        let spec = shared_swarm_spec(swarm_id.clone(), idx)
+        let combined_odd = "${spec.active_odd_excerpt}\n${anchors_joined}"
+        let combined_inst = "${spec.base_instructions}\r\nSession 550e8400-e29b-41d4-a716-44665544000${idx} at 2026-12-23T11:2${idx}:00Z   "
+        let final_spec = kite_ctx.core.swarm.SwarmPrefixSpec {
+            swarm_id: move spec.swarm_id
+            provider: spec.provider
+            base_instructions: move combined_inst
+            repo_capsule: move spec.repo_capsule
+            active_odd_excerpt: move combined_odd
+            shared_tool_schemas: move spec.shared_tool_schemas
+        }
+        let extra: Map<str, str> = Map.new<str, str>()
+        extra.insert("trace_id", "trace-${swarm_id}-${idx}")
+        let role = if idx == 1u64 && !singleflight_dedup { "coordinator" } else { "backend" }
+        let worker = kite_ctx.core.swarm.WorkerTailSpec {
+            worker_id: "worker-${idx}"
+            role: move role
+            assignment: "Implement isolated slice #${idx} with unit tests."
+            extra_metadata: move extra
+            ambient_peer_radar: .None
+        }
+        let compiled = kite_ctx.core.swarm.compile_swarm_worker_prefix(final_spec, worker)
+        last_compiled_prefix = compiled.shared_prefix_text.clone()
+        if baseline_digest is .Some(expected) {
+            assert compiled.prefix_blake3 == expected
+        } else {
+            baseline_digest = .Some(compiled.prefix_blake3.clone())
+        }
+        let reg = ledger.register_worker(compiled, "worker-${idx}")
+
+        let shared_tok = compiled.shared_prefix_tokens
+        let tail_tok = compiled.worker_tail_tokens
+        base.reset_stream()
+        let b_ctx = shared_tok + tail_tok + 1800u64
+        let t: u64 = 0u64
+        while t < turns_per_worker {
+            clock_ms += 12000i64
+            if t == 0u64 {
+                base.record_turn(clock_ms, 0u64, 0u64, b_ctx, 560u64, 0u64)
+            } else {
+                let prev = b_ctx
+                let extra_delta: u64 = if singleflight_dedup { 1400u64 } else { 900u64 }
+                b_ctx += 1100u64 + extra_delta
+                base.record_turn(clock_ms, 0u64, prev, b_ctx - prev, 520u64, 0u64)
+            }
+            t += 1u64
+        }
+
+        opt.reset_stream()
+        let o_ctx = shared_tok + tail_tok
+        let ot: u64 = 0u64
+        while ot < turns_per_worker {
+            clock_ms += 12000i64
+            if ot == 0u64 {
+                opt.record_turn(clock_ms, 0u64, reg.estimated_cached_tokens, reg.estimated_fresh_tokens, 390u64, 45u64)
+            } else {
+                let delta: u64 = if singleflight_dedup && idx >= 2u64 { 280u64 } else { 460u64 }
+                let prev = o_ctx
+                o_ctx += delta
+                opt.record_turn(clock_ms, 0u64, prev, delta, 360u64, 55u64)
+            }
+            ot += 1u64
+        }
+        idx += 1u64
+    }
+
+    let snap_opt = ledger.snapshot(swarm_id)
+    let opt_hit: f64 = match snap_opt {
+        .Some(rec) => rec.avg_turn1_hit_pct
+        .None => 0.0
+    }
+    base.worker_2_to_n_turn1_kv_hit_pct = .Some(0.0)
+    opt.worker_2_to_n_turn1_kv_hit_pct = .Some(opt_hit)
+    base.recall_probes_total = anchors.len()
+    base.recall_probes_passed = count_anchors(anchors_joined, anchors.view_of())
+    opt.recall_probes_total = anchors.len()
+    opt.recall_probes_passed = count_anchors(last_compiled_prefix, anchors.view_of())
+    finalize_comparison(move topology_name, move description, base.finish(), opt.finish())
+}
+
+priv fn mk_fold_msg(
+    move id: str,
+    role: kite_ctx.core.analysis.FoldRole,
+    ct: kite_ctx.core.analysis.FoldContentType,
+    move text: str,
+    move tn: Option<str>,
+    move cid: Option<str>
+) -> kite_ctx.core.analysis.FoldMessage {
+    kite_ctx.core.analysis.FoldMessage {
+        id: move id
+        role: role
+        content_type: ct
+        text: move text
+        tool_name: move tn
+        tool_call_id: move cid
+    }
+}
+
+/// Topology 4: 80-turn session with periodic >360s idle gaps exercising real Free-Ride compaction.
+priv fn run_long_session_ttl_gaps() -> TopologyComparison {
+    let base = ArmAcc.new("baseline", 1u64)
+    let opt = ArmAcc.new("optimized", 1u64)
+    let clock = kite_ctx.core.analysis.SessionTtlClock.new()
+    let cfg = kite_ctx.core.analysis.FreeRideConfig {
+        provider: "anthropic"
+        ttl_secs_override: .Some(300u64)
+        window_tokens: 200000u64
+        emergency_ratio: 0.90
+        min_tokens_to_compact: 16000u64
+        preserve_recent_messages: 6u64
+        reasoning_drop_threshold_chars: 1200u64
+        min_tool_result_chars_to_mask: 400u64
+    }
+    let latch = kite_ctx.core.analysis.ViewLatchState.default()
+    let anchors = recall_anchors()
+    let messages: Vec<kite_ctx.core.analysis.FoldMessage> = []
+    messages.push(mk_fold_msg(
+        "sys",
+        .System,
+        .Text,
+        "You are Kite Code operating with lossless CCR recovery.",
+        .None,
+        .None
+    ))
+    let seed_line = repeat_str("baseline source context line\n", 48u64)
+    let ai: u64 = 0u64
+    while ai < anchors.len() {
+        let cid = "seed-${ai}"
+        messages.push(mk_fold_msg(
+            "seed-tc-${ai}",
+            .Assistant,
+            .ToolCall,
+            "inspect anchor ${ai}",
+            .Some("read_file"),
+            .Some(cid.clone())
+        ))
+        messages.push(mk_fold_msg(
+            "seed-tr-${ai}",
+            .Tool,
+            .ToolResult,
+            "${anchors[ai]}\n${seed_line}",
+            .Some("read_file"),
+            .Some(move cid)
+        ))
+        ai += 1u64
+    }
+
+    let now_ms: i64 = 10000000i64
+    let base_ctx: u64 = 165000u64
+    let prev_opt_ctx: u64 = 0u64
+    let thought_pad = repeat_str("x", 2800u64)
+    let payload_pad = repeat_str("payload line for ccr backup\n", 320u64)
+
+    let turn: u64 = 0u64
+    while turn < 80u64 {
+        let is_ttl_gap = turn > 0u64 && (turn % 8u64 == 0u64)
+        now_ms += if is_ttl_gap { 365000i64 } else { 20000i64 }
+
+        let b_prev = base_ctx
+        base_ctx += 850u64
+        if is_ttl_gap {
+            base.record_turn(now_ms, 0u64, 0u64, base_ctx, 620u64, 0u64)
+        } else {
+            let cache_read = if turn == 0u64 { 0u64 } else { b_prev }
+            base.record_turn(now_ms, 0u64, cache_read, base_ctx - cache_read, 580u64, 0u64)
+        }
+
+        let cid = "c-${turn}"
+        messages.push(mk_fold_msg(
+            "r-${turn}",
+            .Assistant,
+            .Reasoning,
+            "thought-${turn}: ${thought_pad}",
+            .None,
+            .None
+        ))
+        messages.push(mk_fold_msg(
+            "tc-${turn}",
+            .Assistant,
+            .ToolCall,
+            "read module_${turn}.rs",
+            .Some("read_file"),
+            .Some(cid.clone())
+        ))
+        messages.push(mk_fold_msg(
+            "tr-${turn}",
+            .Tool,
+            .ToolResult,
+            "ANCHOR: src/mod_${turn}.rs:10 keep\n${payload_pad}",
+            .Some("read_file"),
+            .Some(move cid)
+        ))
+        messages.push(mk_fold_msg(
+            "u-${turn}",
+            .User,
+            .Text,
+            "Continue step ${turn}.",
+            .None,
+            .None
+        ))
+
+        let outcome = kite_ctx.core.analysis.evaluate_and_apply_free_ride(
+            mut clock,
+            "ttl-gap-session",
+            messages,
+            mut latch,
+            now_ms,
+            cfg
+        )
+        assert outcome.temperature != .EmergencyWindowGuard
+        assert outcome.comp_repay_tokens == 0u64
+        messages = move outcome.messages
+
+        let cur_ctx = outcome.tokens_after
+        let overhead: u64 = if outcome.compacted { 140u64 } else { 40u64 }
+        if turn == 0u64 || is_ttl_gap {
+            opt.record_turn(now_ms, 0u64, 0u64, cur_ctx, 410u64, overhead)
+        } else {
+            let cache_read = if prev_opt_ctx < cur_ctx { prev_opt_ctx } else { cur_ctx }
+            opt.record_turn(now_ms, 0u64, cache_read, cur_ctx - cache_read, 390u64, overhead)
+        }
+        prev_opt_ctx = cur_ctx
+        turn += 1u64
+    }
+
+    let joined_parts: Vec<str> = []
+    let mi: u64 = 0u64
+    while mi < messages.len() {
+        joined_parts.push(messages[mi].text.clone())
+        mi += 1u64
+    }
+    let joined = std.text.join(joined_parts, "\n")
+    let passed = count_anchors(joined, anchors.view_of())
+    base.recall_probes_total = anchors.len()
+    base.recall_probes_passed = anchors.len()
+    opt.recall_probes_total = anchors.len()
+    opt.recall_probes_passed = passed
+    finalize_comparison(
+        "long_session_ttl_gaps",
+        "80-turn session with periodic >360s idle gaps exercising Free-Ride Cold-Boundary Compaction",
+        base.finish(),
+        opt.finish()
+    )
+}
+
+/// Run the full zero-USD 4-topology `kite-ctx v1.0` deterministic replay benchmark.
+/// Mirrors Rust `kite_ctx::replay_v1::run_v1_replay_benchmark`.
+pub fn run_v1_replay_benchmark() -> ReplayV1Report {
+    let topologies: Vec<TopologyComparison> = [
+        run_single_agent_progression(),
+        run_multi_worker_topology(
+            "orchestrator_plus_4_subagents",
+            "Coordinator + 4 parallel subagents with SwarmPrefixCompiler & parent epistemic stubs",
+            "orch-4-subagents",
+            5u64,
+            10u64,
+            false
+        ),
+        run_multi_worker_topology(
+            "swarm_6_workers",
+            "6 parallel workers with byte-identical BLAKE3 prefix & singleflight deduplication",
+            "swarm-6-workers",
+            6u64,
+            10u64,
+            true
+        ),
+        run_long_session_ttl_gaps()
+    ]
+    let total_base_eff: f64 = 0.0
+    let total_opt_eff: f64 = 0.0
+    let total_base_usd: f64 = 0.0
+    let total_opt_usd: f64 = 0.0
+    let all_residuals_zero = true
+    let all_recall_non_inferior = true
+    let i: u64 = 0u64
+    while i < topologies.len() {
+        let t = topologies[i]
+        total_base_eff += t.baseline.effective_tokens
+        total_opt_eff += t.optimized.effective_tokens
+        total_base_usd += t.baseline.estimated_usd
+        total_opt_usd += t.optimized.estimated_usd
+        if !t.residual_zero {
+            all_residuals_zero = false
+        }
+        if !t.recall_non_inferior {
+            all_recall_non_inferior = false
+        }
+        i += 1u64
+    }
+    ReplayV1Report {
+        schema_version: SCHEMA_VERSION
+        pricing_model: DEFAULT_MODEL
+        total_effective_delta_pct: pct_delta(total_base_eff, total_opt_eff)
+        total_baseline_effective_tokens: round2(total_base_eff)
+        total_optimized_effective_tokens: round2(total_opt_eff)
+        total_usd_saved: round6(total_base_usd - total_opt_usd)
+        total_usd_delta_pct: pct_delta(total_base_usd, total_opt_usd)
+        total_baseline_usd: round6(total_base_usd)
+        total_optimized_usd: round6(total_opt_usd)
+        all_residuals_zero: all_residuals_zero
+        all_recall_non_inferior: all_recall_non_inferior
+        topologies: move topologies
+    }
+}
+
+/// Format a `ReplayV1Report` as a concise Markdown summary table.
+/// Mirrors Rust `kite_ctx::replay_v1::format_replay_v1_markdown`.
+pub fn format_replay_v1_markdown(report: ReplayV1Report) -> str {
+    let lines: Vec<str> = [
+        "# kite-ctx v1.0 — L3 Zero-USD 4-Topology Replay Benchmark",
+        "",
+        "- Schema: `${report.schema_version}` | Pricing: `${report.pricing_model}` | Residuals zero: `${report.all_residuals_zero}` | Recall non-inferior: `${report.all_recall_non_inferior}`",
+        "- Total effective tokens: `${report.total_baseline_effective_tokens}` -> `${report.total_optimized_effective_tokens}` (`${report.total_effective_delta_pct}%`) | Total USD: `$${report.total_baseline_usd}` -> `$${report.total_optimized_usd}` (saved `$${report.total_usd_saved}`, `${report.total_usd_delta_pct}%`)",
+        "",
+        "| Topology | Base EffTok | Opt EffTok | Delta | USD Saved | Avg Ctx (Base -> Opt) | KV Hit (W2..N) | Recall | Residual |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    ]
+    let i: u64 = 0u64
+    while i < report.topologies.len() {
+        let t = report.topologies[i]
+        let kv_w = match t.optimized.worker_2_to_n_turn1_kv_hit_pct {
+            .Some(v) => "${v}%"
+            .None => "n/a"
+        }
+        lines.push(
+            "| `${t.topology}` | ${t.baseline.effective_tokens} | ${t.optimized.effective_tokens} | ${t.effective_tokens_delta_pct}% | $${t.usd_saved} | ${t.baseline.avg_context_tokens} -> ${t.optimized.avg_context_tokens} | ${kv_w} | ${t.optimized.recall_probe_pct}% | ${t.optimized.grand_ledger_residual} |"
+        )
+        i += 1u64
+    }
+    lines.push("")
+    std.text.join(lines, "\n")
+}

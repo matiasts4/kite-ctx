@@ -1,0 +1,9 @@
+Package {
+    name: "kite_ctx.graph"
+    version: "0.1.0"
+    caps: [.Random]
+    deps: [
+        Dep { name: "kite_ctx.core" }
+        Dep { name: "tree_sitter", source: .Blood, caps: [.Random] }
+    ]
+}

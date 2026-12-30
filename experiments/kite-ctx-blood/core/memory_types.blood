@@ -1,0 +1,561 @@
+namespace kite_ctx.core.memory
+
+/// Default scope for saved observations.
+pub fn default_scope() -> str {
+    "project"
+}
+
+/// Default source kind for saved observations.
+pub fn default_source_kind() -> str {
+    "manual"
+}
+
+/// Default FTS match mode for observation search.
+pub fn default_match_mode() -> str {
+    "all"
+}
+
+/// Default search result limit.
+pub fn default_search_limit() -> u64 {
+    20u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SaveObservationInput {
+    pub project_key: str
+    pub scope: str = "project"
+    pub obs_type: str
+    pub topic_key: Option<str> = .None
+    pub title: str
+    pub content: str
+    pub source_kind: str = "manual"
+    pub source_ref: str = ""
+    pub source_agent: Option<str> = .None
+    pub session_id: Option<str> = .None
+    pub pinned: bool = false
+    pub status: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SaveObservationExtInput {
+    pub base: SaveObservationInput
+    pub cwd: Option<str> = .None
+    pub project_choice_reason: Option<str> = .None
+    pub recovery_token: Option<str> = .None
+    pub capture_prompt: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectObservation {
+    pub id: i64
+    pub sync_id: str
+    pub project_key: str
+    pub scope: str
+    pub obs_type: str
+    pub topic_key: Option<str> = .None
+    pub title: str
+    pub content: str
+    pub summary: str
+    pub source_kind: str
+    pub source_ref: str
+    pub source_agent: Option<str> = .None
+    pub session_id: Option<str> = .None
+    pub pinned: bool
+    pub status: str
+    pub review_after: Option<i64> = .None
+    pub revision_count: i64
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ObservationSummary {
+    pub id: i64
+    pub sync_id: str
+    pub project_key: str
+    pub obs_type: str
+    pub topic_key: Option<str> = .None
+    pub title: str
+    pub summary: str
+    pub source_kind: str
+    pub source_ref: str
+    pub pinned: bool
+    pub status: str
+    pub review_after: Option<i64> = .None
+    pub needs_review: bool
+    pub revision_count: i64
+    pub relation_count: i64
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ObservationVersion {
+    pub id: i64
+    pub observation_id: i64
+    pub revision: i64
+    pub title: str
+    pub content: str
+    pub updated_at: i64
+}
+
+@derive(Show, std.Json)
+pub struct MemoryRelation {
+    pub id: i64
+    pub source_id: i64
+    pub target_id: i64
+    pub relation: str
+    pub reason: str
+    pub evidence: str
+    pub confidence: f64
+    pub judgment_status: str
+    pub created_at: i64
+    pub updated_at: i64
+    pub source_title: Option<str> = .None
+    pub target_title: Option<str> = .None
+}
+
+@derive(Show, std.Json)
+pub struct ProjectObservationDetail {
+    pub observation: ProjectObservation
+    pub versions: Vec<ObservationVersion>
+    pub relations: Vec<MemoryRelation>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SaveObservationOutcome {
+    pub observation: ProjectObservation
+    pub created: bool
+    pub candidate_related_ids: Vec<i64>
+}
+
+@derive(Show, std.Json)
+pub struct PendingJudgment {
+    pub id: i64
+    pub sync_id: str
+    pub source_id: i64
+    pub target_id: i64
+    pub relation: str
+    pub reason: str
+    pub evidence: str
+    pub confidence: f64
+    pub judgment_status: str
+    pub source_title: Option<str> = .None
+    pub target_title: Option<str> = .None
+    pub target_summary: Option<str> = .None
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+@derive(Show, std.Json)
+pub struct SaveObservationWithJudgmentsOutcome {
+    pub observation: ProjectObservation
+    pub created: bool
+    pub candidate_related_ids: Vec<i64>
+    pub judgment_required: bool
+    pub pending_judgments: Vec<PendingJudgment>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UpdateObservationInput {
+    pub id: i64
+    pub expected_project_key: Option<str> = .None
+    pub title: Option<str> = .None
+    pub content: Option<str> = .None
+    pub obs_type: Option<str> = .None
+    pub topic_key: Option<str> = .None
+    pub scope: Option<str> = .None
+    pub status: Option<str> = .None
+    pub pinned: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SearchObservationsFilter {
+    pub project_key: Option<str> = .None
+    pub all_projects: bool = false
+    pub query: Option<str> = .None
+    pub scope: Option<str> = .None
+    pub obs_type: Option<str> = .None
+    pub status: Option<str> = .None
+    pub match_mode: str = "all"
+    pub include_superseded: bool = false
+    pub limit: u64 = 20u64
+}
+
+pub fn SearchObservationsFilter.default() -> SearchObservationsFilter {
+    SearchObservationsFilter {
+        project_key: .None
+        all_projects: false
+        query: .None
+        scope: .None
+        obs_type: .None
+        status: .None
+        match_mode: default_match_mode()
+        include_superseded: false
+        limit: default_search_limit()
+    }
+}
+
+@derive(Show, std.Json)
+pub struct JudgeRelationInput {
+    pub judgment_id: str
+    pub relation: str
+    pub reason: str = ""
+    pub evidence: str = ""
+    pub confidence: Option<f64> = .None
+    pub actor: Option<str> = .None
+    pub model_provenance: Option<str> = .None
+    pub expected_project_key: Option<str> = .None
+}
+
+@derive(Show, std.Json)
+pub struct JudgmentResult {
+    pub judgment_id: str
+    pub relation: Option<MemoryRelation> = .None
+    pub sync_id: Option<str> = .None
+    pub applied: bool
+    pub target_superseded: bool
+    pub message: str
+}
+
+@derive(Show, std.Json)
+pub struct CompareObservationsInput {
+    pub id_a: i64
+    pub id_b: i64
+    pub relation: str
+    pub confidence: f64
+    pub reasoning: str
+    pub model: Option<str> = .None
+    pub actor: Option<str> = .None
+    pub expected_project_key: Option<str> = .None
+}
+
+@derive(Show, std.Json)
+pub struct CompareResult {
+    pub relation: MemoryRelation
+    pub sync_id: str
+    pub cached_not_conflict: bool
+    pub target_superseded: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectSessionSummary {
+    pub session_id: str
+    pub project_key: str
+    pub agent_id: Option<str> = .None
+    pub title: str
+    pub summary: str
+    pub started_at: i64
+    pub ended_at: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SessionRecord {
+    pub session_id: str
+    pub project_key: str
+    pub agent_id: Option<str> = .None
+    pub title: str
+    pub summary: str
+    pub status: str
+    pub origin_node: str
+    pub started_at: i64
+    pub ended_at: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectContextDigest {
+    pub project_key: str
+    pub markdown: str
+    pub entry_count: u64
+    pub needs_review_count: u64
+    pub char_count: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectMemoryStats {
+    pub project_key: str
+    pub active_count: u64
+    pub superseded_count: u64
+    pub pinned_count: u64
+    pub lesson_count: u64
+    pub decision_count: u64
+    pub odd_count: u64
+    pub review_due_count: u64
+    pub relation_count: u64
+    pub session_count: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SyncFingerprint {
+    pub mtime_ms: Option<i64> = .None
+    pub byte_len: i64
+    pub sha256: str
+    pub synced_at: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExternalImportReport {
+    pub imported_observations: u64 = 0u64
+    pub skipped_observations: u64 = 0u64
+    pub imported_sessions: u64 = 0u64
+    pub imported_relations: u64 = 0u64
+    pub redacted_count: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FullExternalImportReport {
+    pub base: ExternalImportReport
+    pub imported_versions: u64 = 0u64
+    pub imported_prompts: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectResolution {
+    pub cwd: str
+    pub project: Option<str> = .None
+    pub project_source: str
+    pub available_projects: Vec<str>
+    pub recovery_token: Option<str> = .None
+    pub known_in_db: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectInfo {
+    pub project_key: str
+    pub observation_count: u64
+    pub active_count: u64
+    pub pinned_count: u64
+    pub session_count: u64
+    pub prompt_count: u64
+    pub last_updated_at: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MemoryPrompt {
+    pub id: i64
+    pub sync_id: str
+    pub project_key: str
+    pub session_id: Option<str> = .None
+    pub role: str
+    pub content: str
+    pub content_hash: str
+    pub origin_node: str
+    pub created_at: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PassiveCaptureReport {
+    pub extracted: u64 = 0u64
+    pub saved: u64 = 0u64
+    pub deduplicated: u64 = 0u64
+    pub skipped_blocked: u64 = 0u64
+    pub saved_ids: Vec<i64> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TimelineResult {
+    pub project_key: str
+    pub focus: ObservationSummary
+    pub before: Vec<ObservationSummary>
+    pub after: Vec<ObservationSummary>
+    pub total_in_project: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConsolidateObservationsInput {
+    pub project_key: str
+    pub source_ids: Vec<i64>
+    pub title: str
+    pub content: str
+    pub obs_type: Option<str> = .None
+    pub topic_key: Option<str> = .None
+    pub scope: Option<str> = .None
+    pub pinned: bool = false
+    pub confirm: bool = false
+    pub fingerprint: Option<str> = .None
+    pub source_agent: Option<str> = .None
+    pub session_id: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConsolidateObservationsOutcome {
+    pub applied: bool
+    pub drift_detected: bool
+    pub fingerprint: str
+    pub source_ids: Vec<i64>
+    pub source_titles: Vec<str>
+    pub survivor_id: Option<i64> = .None
+    pub survivor: Option<ProjectObservation> = .None
+    pub preview_content: str
+    pub message: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MergeProjectsReport {
+    pub target_project: str = ""
+    pub merged_from: Vec<str> = []
+    pub moved_observations: u64 = 0u64
+    pub moved_sessions: u64 = 0u64
+    pub moved_prompts: u64 = 0u64
+    pub moved_sync_state: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GitSyncManifest {
+    pub format_version: u32
+    pub project_key: str
+    pub exported_at: i64
+    pub observation_count: u64
+    pub relation_count: u64
+    pub chunk_files: Vec<str>
+    pub sha256: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GitSyncExportReport {
+    pub project_key: str = ""
+    pub memory_dir: str = ""
+    pub exported_observations: u64 = 0u64
+    pub exported_relations: u64 = 0u64
+    pub skipped_non_project_scope: u64 = 0u64
+    pub chunk_files: Vec<str> = []
+    pub manifest_sha256: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GitSyncImportReport {
+    pub project_key: str = ""
+    pub imported_observations: u64 = 0u64
+    pub updated_observations: u64 = 0u64
+    pub skipped_observations: u64 = 0u64
+    pub imported_relations: u64 = 0u64
+    pub redacted_count: u64 = 0u64
+    pub blocked_count: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ObservationDelta {
+    pub sync_id: str
+    pub project_key: str
+    pub scope: str
+    pub obs_type: str
+    pub topic_key: Option<str> = .None
+    pub title: str
+    pub content: str
+    pub source_kind: str
+    pub source_ref: str
+    pub source_agent: Option<str> = .None
+    pub session_id: Option<str> = .None
+    pub pinned: bool
+    pub status: str
+    pub review_after: Option<i64> = .None
+    pub revision_count: i64
+    pub origin_node: str
+    pub updated_seq: i64
+    pub content_hash: str
+    pub deleted_at: Option<i64> = .None
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+@derive(Show, std.Json)
+pub struct RelationDelta {
+    pub sync_id: str
+    pub source_sync_id: str
+    pub target_sync_id: str
+    pub relation: str
+    pub reason: str
+    pub evidence: str
+    pub confidence: f64
+    pub judgment_status: str
+    pub marked_by_actor: str
+    pub model_provenance: Option<str> = .None
+    pub updated_seq: i64
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SessionDelta {
+    pub session_id: str
+    pub project_key: str
+    pub agent_id: Option<str> = .None
+    pub title: str
+    pub summary: str
+    pub status: str
+    pub origin_node: str
+    pub updated_seq: i64
+    pub started_at: i64
+    pub ended_at: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PromptDelta {
+    pub sync_id: str
+    pub project_key: str
+    pub session_id: Option<str> = .None
+    pub role: str
+    pub content: str
+    pub content_hash: str
+    pub origin_node: str
+    pub updated_seq: i64
+    pub created_at: i64
+}
+
+@derive(Show, std.Json)
+pub struct DeltaSyncBatch {
+    pub origin_node: str = ""
+    pub since_seq: i64 = 0i64
+    pub max_seq: i64 = 0i64
+    pub has_more: bool = false
+    pub observations: Vec<ObservationDelta> = []
+    pub relations: Vec<RelationDelta> = []
+    pub sessions: Vec<SessionDelta> = []
+    pub prompts: Vec<PromptDelta> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeltaApplyReport {
+    pub applied_observations: u64 = 0u64
+    pub updated_observations: u64 = 0u64
+    pub skipped_observations: u64 = 0u64
+    pub conflict_observations: u64 = 0u64
+    pub blocked_observations: u64 = 0u64
+    pub applied_relations: u64 = 0u64
+    pub applied_sessions: u64 = 0u64
+    pub applied_prompts: u64 = 0u64
+    pub max_applied_seq: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SyncCursor {
+    pub peer_id: str
+    pub direction: str
+    pub last_seq: i64
+    pub last_synced_at: i64
+    pub last_error: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MemoryDoctorCheck {
+    pub name: str
+    pub status: str
+    pub detail: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MemoryDoctorReport {
+    pub healthy: bool
+    pub schema_version: i64
+    pub node_id: str
+    pub change_seq: i64
+    pub project_key: Option<str> = .None
+    pub observation_count: u64
+    pub fts_observation_count: u64
+    pub prompt_count: u64
+    pub fts_prompt_count: u64
+    pub pending_judgment_count: u64
+    pub overdue_review_count: u64
+    pub sync_cursor_lag: i64
+    pub checks: Vec<MemoryDoctorCheck>
+}

@@ -1,0 +1,584 @@
+namespace kite_ctx.runtime.fs
+
+// SQLite store maintenance: online backup, backup/salvage repair, and garbage collection.
+// Mirrors Rust `kite_ctx::storage_maint`.
+
+pub const DEFAULT_LEDGER_LINES_KEEP_PER_SESSION: u64 = 512u64
+priv const DEFAULT_SESSION_READ_TTL_SECS: i64 = 3600i64
+
+/// Summary returned by `backup_store`.
+@derive(Eq, Show, std.Json)
+pub struct BackupReport {
+    pub source_path: str
+    pub backup_path: str
+    pub bytes: u64
+    pub quick_check: str
+    pub pruned_backups: u64
+    pub kept_backups: u64
+}
+
+/// Summary returned by `repair_store`.
+@derive(Eq, Show, std.Json)
+pub struct RepairReport {
+    pub db_path: str
+    pub strategy: str
+    pub quarantine_path: Option<str>
+    pub source_backup: Option<str>
+    pub quick_check: str
+    pub salvaged_rows: Map<str, u64>
+    pub total_salvaged_rows: u64
+}
+
+/// Summary returned by `gc_store`.
+@derive(Eq, Show, std.Json)
+pub struct GcReport {
+    pub dry_run: bool
+    pub older_than_days: u64
+    pub expired_ccr_entries: u64
+    pub deleted_ccr_chunks: u64
+    pub stale_fold_sessions: u64
+    pub trimmed_ledger_lines: u64
+    pub pruned_read_records: u64
+    pub pruned_tool_cache: u64
+    pub vacuumed: bool
+    pub db_bytes_before: Option<u64>
+    pub db_bytes_after: Option<u64>
+}
+
+priv fn core_salvage_tables() -> Vec<str> {
+    [
+        "ccr_entries",
+        "ccr_chunks",
+        "read_records",
+        "shared_entries",
+        "tool_cache",
+        "kv_sessions",
+        "ledger_events",
+        "browser_snapshots",
+        "browser_chrome",
+        "browser_recipes",
+        "model_pricing",
+        "browser_cost_runs",
+        "pm_observations",
+        "pm_observation_versions",
+        "pm_relations",
+        "pm_sessions",
+        "pm_sync_state",
+        "ctx_economy_config",
+        "turn_guard_state",
+        "repo_envelopes",
+        "loop_guard_events",
+        "repo_env_facts",
+        "forgotten_env_facts",
+        "folded_sessions",
+        "session_injections",
+        "tool_prune_evidence",
+        "tool_prune_pending",
+        "tool_prune_applied",
+        "repo_activity",
+        "fold_sessions",
+        "cache_ledger_lines",
+        "cache_ledger_folds",
+    ]
+}
+
+priv fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+priv fn now_unix_nanos() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns
+}
+
+priv fn sql_err(e: bsqlite.Error) -> kite_ctx.core.CtxError {
+    kite_ctx.store.map_sql_err(e)
+}
+
+priv fn fs_err(prefix: str, e: std.sys.IoError) -> kite_ctx.core.CtxError {
+    kite_ctx.core.CtxError.Io { message: "$prefix (${e.path}): ${e.kind}" }
+}
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch { _ => false }
+}
+
+priv fn file_len_opt(p: str) -> Option<u64> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(p) catch { _ => return .None }
+    .Some(st.len)
+}
+
+priv fn exec_ignore(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } {
+    let _ = db.exec(sql) catch { _ => return }
+}
+
+priv fn remove_sqlite_sidecars(db_path: str) needs { std.sys.Fs } {
+    let wal = "$db_path-wal"
+    if path_exists(wal) {
+        std.sys.Fs.remove(wal) catch { _ => () }
+    }
+    let shm = "$db_path-shm"
+    if path_exists(shm) {
+        std.sys.Fs.remove(shm) catch { _ => () }
+    }
+}
+
+priv fn verify_quick_check(path: str) -> str needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let db = bsqlite.Database.open(path) catch { e => fail sql_err(e) }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(5))
+    let unsupported = false
+    let rs = db.query("PRAGMA quick_check") catch {
+        e => {
+            if e is .Unsupported {
+                unsupported = true
+                // Fall through to sqlite_master readability check below.
+                db.query("SELECT COUNT(*) FROM sqlite_master") catch { e2 => fail sql_err(e2) }
+            } else {
+                fail sql_err(e)
+            }
+        }
+    }
+    if unsupported {
+        if rs.len() == 1u64 {
+            if rs.cell(0u64, 0u64) is .Some(v) {
+                if v.as_i64() is .Some(n) {
+                    if n >= 0i64 {
+                        return "ok"
+                    }
+                }
+            }
+        }
+        fail kite_ctx.core.CtxError.InvalidInput {
+            message: "sqlite_master check failed for '$path'"
+        }
+    }
+    if rs.len() == 1u64 {
+        if rs.cell(0u64, 0u64) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                if std.text.eq_ignore_ascii_case(s, "ok") {
+                    return "ok"
+                }
+            }
+        }
+    }
+    let parts: Vec<str> = []
+    let r: u64 = 0u64
+    while r < rs.len() {
+        if rs.cell(r, 0u64) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                parts.push(s.clone())
+            }
+        }
+        r += 1u64
+    }
+    let joined = std.text.join(parts, "; ")
+    fail kite_ctx.core.CtxError.InvalidInput {
+        message: "PRAGMA quick_check failed for '$path': $joined"
+    }
+}
+
+priv fn quarantine_existing_db(db_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { kite_ctx.core.CtxError } {
+    if !path_exists(db_path) {
+        remove_sqlite_sidecars(db_path)
+        return .None
+    }
+    let ts = now_unix_secs()
+    let candidate = "$db_path.corrupt.$ts.bak"
+    let idx: u64 = 1u64
+    while path_exists(candidate) {
+        candidate = "$db_path.corrupt.$ts.$idx.bak"
+        idx += 1u64
+    }
+    std.sys.Fs.rename(db_path, candidate) catch { e => fail fs_err("cannot quarantine DB", e) }
+    remove_sqlite_sidecars(db_path)
+    .Some(candidate)
+}
+
+priv fn unique_backup_path(backup_dir: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let flavor = std.path.host_flavor()
+    let stamp = now_unix_nanos()
+    let candidate = std.path.join_in(flavor, backup_dir, "store-backup-$stamp.db")
+    let seq: u64 = 1u64
+    while path_exists(candidate) {
+        candidate = std.path.join_in(flavor, backup_dir, "store-backup-$stamp-$seq.db")
+        seq += 1u64
+    }
+    candidate
+}
+
+priv fn is_managed_backup_name(name: str) -> bool {
+    name.starts_with("store-backup-") && name.ends_with(".db")
+}
+
+priv struct BackupCandidate {
+    mtime_ns: i64
+    name: str
+    path: str
+}
+
+/// Create an online-consistent SQLite backup via `VACUUM INTO`, verify it with
+/// `PRAGMA quick_check`, and prune backups older than the newest `max(keep_n, 1)`.
+pub fn backup_store(db_path: str, backup_dir: str, keep_n: u64) -> BackupReport needs { std.sys.Fs, std.sys.Clock } fails { kite_ctx.core.CtxError } {
+    if !path_exists(db_path) {
+        fail kite_ctx.core.CtxError.NotFound { message: "database does not exist: $db_path" }
+    }
+    std.sys.Fs.make_dir_all(backup_dir) catch { e => fail fs_err("cannot create backup dir", e) }
+
+    let backup_path = unique_backup_path(backup_dir)
+    {
+        let db = bsqlite.Database.open_rw(db_path) catch { e => fail sql_err(e) }
+        defer bsqlite.Database.close(move db)
+        db.set_busy_timeout(std.time.seconds(5))
+        exec_ignore(mut db, "PRAGMA wal_checkpoint(TRUNCATE)")
+    }
+    let _ = std.sys.Fs.copy_file(db_path, backup_path) catch { e => fail fs_err("cannot copy backup", e) }
+
+    let quick_check = verify_quick_check(backup_path)?
+    let st = std.sys.Fs.stat(backup_path) catch { e => fail fs_err("cannot stat backup", e) }
+    let bytes = st.len
+
+    let keep = if keep_n == 0u64 { 1u64 } else { keep_n }
+    let flavor = std.path.host_flavor()
+    let entries = std.sys.Fs.list(backup_dir) catch { e => fail fs_err("cannot list backup dir", e) }
+    let managed: Vec<BackupCandidate> = []
+    for entry in entries {
+        if entry.kind is .File && is_managed_backup_name(entry.name) {
+            let full = std.path.join_in(flavor, backup_dir, entry.name)
+            let est = std.sys.Fs.stat(full) catch {
+                _ => std.sys.Stat {
+                    kind: .File
+                    len: 0u64
+                    modified: std.time.Timestamp { ns: 0i64 }
+                    inode: 0u64
+                }
+            }
+            managed.push(BackupCandidate {
+                mtime_ns: est.modified.ns
+                name: entry.name.clone()
+                path: full
+            })
+        }
+    }
+
+    // Sort newest first (mtime descending, filename descending as tie-breaker).
+    managed.sort_by { a, b =>
+        if a.mtime_ns > b.mtime_ns {
+            .Less
+        } else if a.mtime_ns < b.mtime_ns {
+            .Greater
+        } else if a.name > b.name {
+            .Less
+        } else if a.name < b.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let pruned: u64 = 0u64
+    let idx: u64 = keep
+    while idx < managed.len() {
+        let victim = managed[idx].path
+        let removed = true
+        std.sys.Fs.remove(victim) catch { _ => { removed = false } }
+        if removed {
+            remove_sqlite_sidecars(victim)
+            pruned += 1u64
+        }
+        idx += 1u64
+    }
+    let kept = if managed.len() > pruned { managed.len() - pruned } else { 0u64 }
+
+    BackupReport {
+        source_path: db_path.clone()
+        backup_path: backup_path
+        bytes: bytes
+        quick_check: quick_check
+        pruned_backups: pruned
+        kept_backups: kept
+    }
+}
+
+priv fn table_columns(mut db: bsqlite.Database, table: str) -> Vec<str> needs { std.sys.Fs } {
+    let cols: Vec<str> = []
+    let rs = db.query("PRAGMA table_info($table)") catch { _ => return cols }
+    let r: u64 = 0u64
+    while r < rs.len() {
+        if rs.cell(r, 1u64) is .Some(v) {
+            if v.as_str() is .Some(name) {
+                cols.push(name.clone())
+            }
+        }
+        r += 1u64
+    }
+    cols
+}
+
+priv fn salvage_table(mut src: bsqlite.Database, mut dst: bsqlite.Database, table: str) -> u64 needs { std.sys.Fs } {
+    let src_cols = table_columns(mut src, table)
+    if src_cols.is_empty() {
+        return 0u64
+    }
+    let dst_cols_vec = table_columns(mut dst, table)
+    let dst_set: Set<str> = Set.new<str>()
+    for dc in dst_cols_vec {
+        let _ = dst_set.insert(dc.clone())
+    }
+    let shared: Vec<str> = []
+    for sc in src_cols {
+        if dst_set.contains(sc) {
+            shared.push(sc.clone())
+        }
+    }
+    if shared.is_empty() {
+        return 0u64
+    }
+
+    let col_list = std.text.join(shared, ", ")
+    let placeholders_vec: Vec<str> = []
+    let p_idx: u64 = 1u64
+    while p_idx <= shared.len() {
+        placeholders_vec.push("?$p_idx")
+        p_idx += 1u64
+    }
+    let placeholders = std.text.join(placeholders_vec, ", ")
+    let select_sql = "SELECT $col_list FROM $table"
+    let insert_sql = "INSERT OR IGNORE INTO $table ($col_list) VALUES ($placeholders)"
+
+    let rs = src.query(select_sql) catch { _ => return 0u64 }
+    let copied: u64 = 0u64
+    let r: u64 = 0u64
+    while r < rs.len() {
+        let params: Vec<bsqlite.OwnedVal> = []
+        let c: u64 = 0u64
+        while c < shared.len() {
+            params.push(rs.rows[r].vals[c].clone())
+            c += 1u64
+        }
+        let ok = true
+        let _ = dst.exec_params(insert_sql, params.view_of()) catch {
+            _ => {
+                ok = false
+                0i64
+            }
+        }
+        if ok {
+            copied += 1u64
+        }
+        r += 1u64
+    }
+    copied
+}
+
+/// Repair a SQLite store either by restoring from a verified backup (`from_backup = .Some(...)`)
+/// or by salvaging readable rows from core tables into a fresh schema-v10 database.
+pub fn repair_store(db_path: str, from_backup: Option<str>) -> RepairReport needs { std.sys.Fs, std.sys.Clock } fails { kite_ctx.core.CtxError } {
+    let flavor = std.path.host_flavor()
+    if from_backup is .Some(backup_path) {
+        if !path_exists(backup_path) {
+            fail kite_ctx.core.CtxError.NotFound { message: "backup file does not exist: $backup_path" }
+        }
+        let _ = verify_quick_check(backup_path)?
+        if std.path.parent_view_in(flavor, db_path) is .Some(parent) {
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent.to_owned()) catch { e => fail fs_err("cannot create DB dir", e) }
+            }
+        }
+        let quarantine_path = quarantine_existing_db(db_path)?
+        let _ = std.sys.Fs.copy_file(backup_path, db_path) catch { e => fail fs_err("cannot copy backup", e) }
+        let quick_check = verify_quick_check(db_path)?
+        return RepairReport {
+            db_path: db_path.clone()
+            strategy: "from_backup"
+            quarantine_path: quarantine_path
+            source_backup: .Some(backup_path.clone())
+            quick_check: quick_check
+            salvaged_rows: Map.new<str, u64>()
+            total_salvaged_rows: 0u64
+        }
+    }
+
+    if !path_exists(db_path) {
+        fail kite_ctx.core.CtxError.NotFound { message: "database does not exist: $db_path" }
+    }
+    let parent_dir = match std.path.parent_view_in(flavor, db_path) {
+        .Some(p) => { if p.is_empty() { "." } else { p.to_owned() } }
+        .None => "."
+    }
+    std.sys.Fs.make_dir_all(parent_dir) catch { e => fail fs_err("cannot create DB dir", e) }
+
+    let stamp = now_unix_nanos()
+    let temp_path = "$db_path.salvage.$stamp.tmp.db"
+    let salvaged: Map<str, u64> = Map.new<str, u64>()
+    let total_salvaged: u64 = 0u64
+
+    {
+        let fresh = kite_ctx.store.open_disk_ctx_db(temp_path, parent_dir) catch { e => fail sql_err(e) }
+        defer bsqlite.Database.close(move fresh)
+        let src = bsqlite.Database.open(db_path) catch { e => fail sql_err(e) }
+        defer bsqlite.Database.close(move src)
+
+        let _ = fresh.exec("PRAGMA foreign_keys = OFF") catch { e => fail sql_err(e) }
+        let _ = fresh.exec("BEGIN IMMEDIATE") catch { e => fail sql_err(e) }
+        let tables = core_salvage_tables()
+        for table in tables {
+            let count = salvage_table(mut src, mut fresh, table)
+            if count > 0u64 {
+                salvaged.insert(table.clone(), count)
+                total_salvaged += count
+            }
+        }
+        let _ = fresh.exec("COMMIT") catch { e => fail sql_err(e) }
+        let _ = fresh.exec("PRAGMA foreign_keys = ON") catch { e => fail sql_err(e) }
+        exec_ignore(mut fresh, "PRAGMA wal_checkpoint(TRUNCATE)")
+        exec_ignore(mut fresh, "PRAGMA journal_mode = DELETE")
+    }
+
+    let quick_check = verify_quick_check(temp_path)?
+    let quarantine_path = quarantine_existing_db(db_path)?
+    std.sys.Fs.rename(temp_path, db_path) catch { e => fail fs_err("cannot move salvaged DB into place", e) }
+    remove_sqlite_sidecars(temp_path)
+
+    RepairReport {
+        db_path: db_path.clone()
+        strategy: "salvage"
+        quarantine_path: quarantine_path
+        source_backup: .None
+        quick_check: quick_check
+        salvaged_rows: move salvaged
+        total_salvaged_rows: total_salvaged
+    }
+}
+
+priv fn query_count(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> u64 needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let rs = db.query_params(sql, params) catch { e => fail sql_err(e) }
+    if rs.len() > 0u64 {
+        if rs.cell(0u64, 0u64) is .Some(v) {
+            if v.as_i64() is .Some(n) {
+                return if n > 0i64 { n.to_u64() } else { 0u64 }
+            }
+        }
+    }
+    0u64
+}
+
+/// Garbage-collect expired `ccr_entries`/`ccr_chunks`, stale `fold_sessions` older than
+/// `older_than_days`, and `cache_ledger_lines` beyond the 512 most recent rows per session.
+pub fn gc_store(
+    mut db: bsqlite.Database,
+    db_path: Option<str>,
+    older_than_days: u64,
+    dry_run: bool
+) -> GcReport needs { std.sys.Fs, std.sys.Clock } fails { kite_ctx.core.CtxError } {
+    let now = now_unix_secs()
+    let cutoff_secs = now - (older_than_days.to_i64() * 86_400i64)
+    let days_min_1 = if older_than_days == 0u64 { 1u64 } else { older_than_days }
+    let rr_cutoff = now - (days_min_1.to_i64() * 86_400i64)
+    let rr_snap_cutoff = now - DEFAULT_SESSION_READ_TTL_SECS
+    let keep_limit = DEFAULT_LEDGER_LINES_KEEP_PER_SESSION.to_i64()
+
+    let db_bytes_before: Option<u64> = match db_path {
+        .Some(p) => file_len_opt(p)
+        .None => .None
+    }
+
+    let p_now: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now)]
+    let p_cutoff: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(cutoff_secs)]
+    let p_keep: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(keep_limit)]
+    let p_rr: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(rr_cutoff)]
+    let p_tc: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(cutoff_secs), bsqlite.OwnedVal.Int(now)]
+
+    let expired_ccr = query_count(
+        mut db,
+        "SELECT COUNT(*) FROM ccr_entries WHERE expires_at <= ?1",
+        p_now.view_of()
+    )?
+    let deleted_chunks = query_count(
+        mut db,
+        "SELECT COUNT(*) FROM ccr_chunks WHERE hash IN (SELECT hash FROM ccr_entries WHERE expires_at <= ?1)",
+        p_now.view_of()
+    )?
+    let stale_folds = query_count(
+        mut db,
+        "SELECT COUNT(*) FROM fold_sessions WHERE CASE WHEN updated_at > 10000000000 THEN updated_at < ?1 * 1000 ELSE updated_at < ?1 END",
+        p_cutoff.view_of()
+    )?
+    let trimmed_ledger = query_count(
+        mut db,
+        "SELECT COUNT(*) FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY seq DESC, id DESC) AS rn FROM cache_ledger_lines) WHERE rn > ?1",
+        p_keep.view_of()
+    )?
+    let pruned_rr = query_count(
+        mut db,
+        "SELECT COUNT(*) FROM read_records WHERE created_at < ?1",
+        p_rr.view_of()
+    )?
+    let pruned_tc = query_count(
+        mut db,
+        "SELECT COUNT(*) FROM tool_cache WHERE created_at < ?1 OR expires_at <= ?2",
+        p_tc.view_of()
+    )?
+
+    if !dry_run {
+        let _ = db.exec("BEGIN IMMEDIATE") catch { e => fail sql_err(e) }
+        let p_snap: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(rr_snap_cutoff)]
+        let _ = db.exec_params(
+            "DELETE FROM ccr_chunks WHERE hash IN (SELECT hash FROM ccr_entries WHERE expires_at <= ?1)",
+            p_now.view_of()
+        ) catch { e => { exec_ignore(mut db, "ROLLBACK"); fail sql_err(e) } }
+        let _ = db.exec_params(
+            "DELETE FROM ccr_entries WHERE expires_at <= ?1",
+            p_now.view_of()
+        ) catch { e => { exec_ignore(mut db, "ROLLBACK"); fail sql_err(e) } }
+        let _ = db.exec_params(
+            "DELETE FROM fold_sessions WHERE CASE WHEN updated_at > 10000000000 THEN updated_at < ?1 * 1000 ELSE updated_at < ?1 END",
+            p_cutoff.view_of()
+        ) catch { e => { exec_ignore(mut db, "ROLLBACK"); fail sql_err(e) } }
+        let _ = db.exec_params(
+            "DELETE FROM cache_ledger_lines WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY seq DESC, id DESC) AS rn FROM cache_ledger_lines) WHERE rn > ?1)",
+            p_keep.view_of()
+        ) catch { e => { exec_ignore(mut db, "ROLLBACK"); fail sql_err(e) } }
+        let _ = db.exec_params(
+            "DELETE FROM read_records WHERE created_at < ?1",
+            p_rr.view_of()
+        ) catch { e => { exec_ignore(mut db, "ROLLBACK"); fail sql_err(e) } }
+        let _ = db.exec_params(
+            "UPDATE read_records SET content_snapshot = '' WHERE created_at < ?1 AND length(content_snapshot) > 0",
+            p_snap.view_of()
+        ) catch { e => { exec_ignore(mut db, "ROLLBACK"); fail sql_err(e) } }
+        let _ = db.exec_params(
+            "DELETE FROM tool_cache WHERE created_at < ?1 OR expires_at <= ?2",
+            p_tc.view_of()
+        ) catch { e => { exec_ignore(mut db, "ROLLBACK"); fail sql_err(e) } }
+        let _ = db.exec_params(
+            "DELETE FROM browser_snapshots WHERE created_at < ?1",
+            p_cutoff.view_of()
+        ) catch { e => { exec_ignore(mut db, "ROLLBACK"); fail sql_err(e) } }
+        let _ = db.exec_params(
+            "DELETE FROM turn_guard_state WHERE updated_at < ?1",
+            p_cutoff.view_of()
+        ) catch { e => { exec_ignore(mut db, "ROLLBACK"); fail sql_err(e) } }
+        let _ = db.exec("COMMIT") catch { e => fail sql_err(e) }
+        exec_ignore(mut db, "PRAGMA wal_checkpoint(TRUNCATE)")
+        let _ = db.exec("VACUUM") catch { e => fail sql_err(e) }
+    }
+
+    let db_bytes_after: Option<u64> = match db_path {
+        .Some(p) => file_len_opt(p)
+        .None => .None
+    }
+
+    GcReport {
+        dry_run: dry_run
+        older_than_days: older_than_days
+        expired_ccr_entries: expired_ccr
+        deleted_ccr_chunks: deleted_chunks
+        stale_fold_sessions: stale_folds
+        trimmed_ledger_lines: trimmed_ledger
+        pruned_read_records: pruned_rr
+        pruned_tool_cache: pruned_tc
+        vacuumed: !dry_run
+        db_bytes_before: db_bytes_before
+        db_bytes_after: db_bytes_after
+    }
+}

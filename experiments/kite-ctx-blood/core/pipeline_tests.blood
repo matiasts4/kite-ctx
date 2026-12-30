@@ -1,0 +1,16 @@
+namespace kite_ctx.core
+
+test "detect_content_kind classifies all 10 ContentKind categories identically to Rust" {
+    assert detect_content_kind("") == .Text
+    assert detect_content_kind("   \n  ") == .Text
+    assert detect_content_kind("{\"a\":1,\"b\":[2,3]}") == .Json
+    assert detect_content_kind("[1,2,3]") == .Json
+    assert detect_content_kind("diff --git a/foo.rs b/foo.rs\nindex 123..456 100644\n--- a/foo.rs\n+++ b/foo.rs\n@@ -1,2 +1,2 @@\n-old\n+new") == .Diff
+    assert detect_content_kind("src/a.rs:10:fn foo()\nsrc/b.rs:20:fn bar()\nC:\\proj\\c.rs:30:fn baz()") == .Grep
+    assert detect_content_kind("src/a.rs\nsrc/b.rs\nsrc/c.rs\nsrc/d.rs") == .Paths
+    assert detect_content_kind("GET https://api.example.com/v1 200 12ms\nPOST https://api.example.com/v2 201 30ms") == .NetworkWaterfall
+    assert detect_content_kind("- RootWebArea \"App\"\n  - button \"Submit\" [@e1]\n  - link \"Docs\" [@e2]") == .AxTree
+    assert detect_content_kind("<!DOCTYPE html><html><body><div>hi</div></body></html>") == .Dom
+    assert detect_content_kind("line1\nline2\nline3\nline4\nline5\nline6") == .Log
+    assert detect_content_kind("short note") == .Text
+}

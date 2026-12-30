@@ -1,0 +1,390 @@
+namespace kite_ctx.core.cmd_filters_lang
+
+// Rust / Cargo output filters for kite_ctx.core.cmd_filters_lang.
+// 100% pure (caps: []). Uses `regex` and helpers from git.blood.
+
+priv fn cargo_value_flags() -> Vec<str> {
+    ["-C", "-Z", "--manifest-path", "--target-dir", "--color", "--config", "--explain"]
+}
+
+pub fn filter_cargo(args: Vec<str>, output: str, exit_code: i32) -> Option<LangFilterHit> {
+    let clean = strip_ansi_str(output)
+    let .Some(idx) = resolve_subcommand_index_lang(args, cargo_value_flags(), true) else {
+        return .None
+    }
+    let sub = ascii_lower_str(args[idx])
+    match sub {
+        "test" | "nextest" => .Some(make_lang_hit(clean, compact_cargo_test(clean, exit_code), "cargo_test"))
+        "check" | "build" | "clippy" => .Some(make_lang_hit(clean, compact_cargo_build(clean, exit_code), "cargo_build"))
+        _ => .None
+    }
+}
+
+priv fn is_cargo_progress_noise(trimmed: str) -> bool {
+    trimmed.starts_with("Compiling ")
+        || trimmed.starts_with("Downloading ")
+        || trimmed.starts_with("Downloaded ")
+        || trimmed.starts_with("Checking ")
+        || trimmed.starts_with("Fresh ")
+        || trimmed.starts_with("Locking ")
+        || trimmed.starts_with("Updating ")
+        || trimmed.starts_with("Blocking waiting for file lock")
+}
+
+priv fn is_cargo_warning_summary(trimmed: str) -> bool {
+    (trimmed.starts_with("warning: ") && trimmed.contains("generated ") && trimmed.contains("warning"))
+        || (trimmed.starts_with("warning: `") && trimmed.contains("emitted"))
+        || trimmed.starts_with("For more information about this error")
+        || trimmed.starts_with("Some errors have detailed explanations")
+}
+
+priv fn is_rustc_error_header(line: str) -> bool {
+    if line.starts_with("error:") {
+        return true
+    }
+    try {
+        let m = regex.Matcher.compile("^error\\[E[0-9]+\\]:", .{})?
+        regex.is_match(m, line)
+    } catch {
+        regex.Refused { .. } => line.starts_with("error[")
+    }
+}
+
+priv fn is_rustc_diag_continuation(line: str, trimmed: str) -> bool {
+    if trimmed.starts_with("note:")
+        || trimmed.starts_with("help:")
+        || trimmed.starts_with("= note:")
+        || trimmed.starts_with("= help:")
+        || trimmed.starts_with("--> ")
+        || trimmed.starts_with("|")
+        || line.starts_with(" ")
+    {
+        return true
+    }
+    match split_once_str(trimmed, "|") {
+        .Some((lhs, _)) => {
+            let lt = lhs.trim()
+            !lt.is_empty() && is_all_ascii_digits(lt)
+        }
+        .None => false
+    }
+}
+
+priv fn compact_cargo_test(output: str, exit_code: i32) -> str {
+    let summaries: Vec<str> = []
+    let failure_lines: Vec<str> = []
+    let in_failures_block = false
+    let in_compiler_error = false
+    let pending_error_blank = false
+    let in_nextest_block = false
+    let passed_count: u64 = 0u64
+
+    let lines = split_lines_vec(output)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1u64
+        let trimmed = line.trim()
+
+        if is_cargo_progress_noise(trimmed) {
+            in_compiler_error = false
+            pending_error_blank = false
+            in_nextest_block = false
+            continue
+        }
+        if is_cargo_warning_summary(trimmed) {
+            in_compiler_error = false
+            pending_error_blank = false
+            continue
+        }
+        if trimmed.starts_with("Running ") || trimmed.starts_with("Doc-tests ") {
+            in_failures_block = false
+            in_compiler_error = false
+            pending_error_blank = false
+            in_nextest_block = false
+            continue
+        }
+        if trimmed.starts_with("Starting ") && trimmed.contains(" tests across ") {
+            in_nextest_block = false
+            continue
+        }
+        if trimmed.starts_with("PASS [") {
+            passed_count += 1u64
+            in_nextest_block = false
+            continue
+        }
+        if trimmed.starts_with("SKIP [") {
+            in_nextest_block = false
+            continue
+        }
+        if trimmed.starts_with("test ") && trimmed.ends_with("... ok") {
+            passed_count += 1u64
+            continue
+        }
+        if trimmed.starts_with("test result:") || trimmed.starts_with("Summary [") {
+            in_failures_block = false
+            in_compiler_error = false
+            pending_error_blank = false
+            in_nextest_block = false
+            summaries.push(trimmed)
+            continue
+        }
+        if trimmed == "failures:" {
+            in_failures_block = true
+            in_compiler_error = false
+            pending_error_blank = false
+            in_nextest_block = false
+            failure_lines.push(line)
+            continue
+        }
+        if trimmed.starts_with("FAIL [")
+            || trimmed.starts_with("TIMEOUT [")
+            || trimmed.starts_with("ABORT [")
+            || trimmed.starts_with("EXECFAIL [")
+            || trimmed.starts_with("--- STDOUT")
+            || trimmed.starts_with("--- STDERR")
+        {
+            in_nextest_block = true
+            in_compiler_error = false
+            pending_error_blank = false
+            failure_lines.push(line)
+            continue
+        }
+        if trimmed.len() >= 6u64 && is_all_byte(trimmed, '-') {
+            in_nextest_block = false
+            continue
+        }
+        if in_nextest_block {
+            failure_lines.push(line)
+            continue
+        }
+        if is_rustc_error_header(line) {
+            in_compiler_error = !line.starts_with("error: could not compile")
+                && !line.starts_with("error: aborting")
+                && !line.starts_with("error: test run failed")
+            pending_error_blank = false
+            failure_lines.push(line)
+            continue
+        }
+        if line.starts_with("warning:") {
+            in_compiler_error = false
+            pending_error_blank = false
+            continue
+        }
+
+        if in_compiler_error {
+            if trimmed.is_empty() {
+                pending_error_blank = true
+                continue
+            }
+            if pending_error_blank {
+                if is_rustc_diag_continuation(line, trimmed) {
+                    pending_error_blank = false
+                    failure_lines.push(line)
+                    continue
+                }
+                in_compiler_error = false
+                pending_error_blank = false
+            } else {
+                failure_lines.push(line)
+                continue
+            }
+        }
+
+        if in_failures_block
+            || trimmed.ends_with("FAILED")
+            || trimmed.starts_with("error")
+            || trimmed.starts_with("thread '")
+            || trimmed.starts_with("panicked at")
+        {
+            failure_lines.push(line)
+        }
+    }
+
+    if exit_code == 0 && failure_lines.is_empty() && !summaries.is_empty() {
+        return std.text.join(summaries, "\n")
+    }
+
+    let out: Vec<str> = []
+    let f: u64 = 0u64
+    while f < failure_lines.len() {
+        out.push(failure_lines[f].clone())
+        f += 1u64
+    }
+    let s: u64 = 0u64
+    while s < summaries.len() {
+        out.push(summaries[s].clone())
+        s += 1u64
+    }
+    if out.is_empty() {
+        if passed_count > 0u64 && exit_code == 0 {
+            let p_s = u64_to_str(passed_count)
+            return "${p_s} passed"
+        }
+        return output.clone()
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn compact_cargo_build(output: str, exit_code: i32) -> str {
+    let error_blocks: Vec<str> = []
+    let seen_errors = Set.new<str>()
+    let compact_warnings: Vec<str> = []
+    let seen_warnings = Set.new<str>()
+    let tail_notes: Vec<str> = []
+
+    // 0 = none, 1 = error, 2 = warning
+    let current_kind: u8 = 0u8
+    let current_lines: Vec<str> = []
+    let pending_blank = false
+
+    let lines = split_lines_vec(output)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1u64
+        let trimmed = line.trim()
+
+        if is_cargo_progress_noise(trimmed) {
+            continue
+        }
+        if is_cargo_warning_summary(trimmed) {
+            flush_cargo_diag(current_kind, mut current_lines, mut error_blocks, mut seen_errors, mut compact_warnings, mut seen_warnings)
+            current_kind = 0u8
+            pending_blank = false
+            continue
+        }
+
+        if is_rustc_error_header(line) {
+            flush_cargo_diag(current_kind, mut current_lines, mut error_blocks, mut seen_errors, mut compact_warnings, mut seen_warnings)
+            current_kind = 0u8
+            pending_blank = false
+            if line.starts_with("error: could not compile") || line.starts_with("error: aborting") {
+                tail_notes.push(trimmed)
+            } else {
+                current_kind = 1u8
+                current_lines.push(line)
+            }
+            continue
+        }
+
+        if line.starts_with("warning:") {
+            flush_cargo_diag(current_kind, mut current_lines, mut error_blocks, mut seen_errors, mut compact_warnings, mut seen_warnings)
+            pending_blank = false
+            current_kind = 2u8
+            current_lines.push(line)
+            continue
+        }
+
+        if current_kind != 0u8 {
+            if trimmed.is_empty() {
+                if current_kind == 1u8 {
+                    pending_blank = true
+                } else {
+                    flush_cargo_diag(current_kind, mut current_lines, mut error_blocks, mut seen_errors, mut compact_warnings, mut seen_warnings)
+                    current_kind = 0u8
+                    pending_blank = false
+                }
+                continue
+            }
+            if pending_blank {
+                if current_kind == 1u8 && is_rustc_diag_continuation(line, trimmed) {
+                    pending_blank = false
+                    current_lines.push(line)
+                    continue
+                }
+                flush_cargo_diag(current_kind, mut current_lines, mut error_blocks, mut seen_errors, mut compact_warnings, mut seen_warnings)
+                current_kind = 0u8
+                pending_blank = false
+            } else {
+                current_lines.push(line)
+                continue
+            }
+        }
+
+        if trimmed.starts_with("Finished ") && exit_code == 0 {
+            tail_notes.push(trimmed)
+        } else if !trimmed.is_empty() {
+            tail_notes.push(line)
+        }
+    }
+    flush_cargo_diag(current_kind, mut current_lines, mut error_blocks, mut seen_errors, mut compact_warnings, mut seen_warnings)
+
+    let out: Vec<str> = []
+    let e: u64 = 0u64
+    while e < error_blocks.len() {
+        out.push(error_blocks[e].clone())
+        e += 1u64
+    }
+
+    let warn_limit: u64 = if !error_blocks.is_empty() { 10u64 } else { 25u64 }
+    if !compact_warnings.is_empty() {
+        let shown = if compact_warnings.len() < warn_limit { compact_warnings.len() } else { warn_limit }
+        let w: u64 = 0u64
+        while w < shown {
+            out.push(compact_warnings[w].clone())
+            w += 1u64
+        }
+        if compact_warnings.len() > shown {
+            let omitted = u64_to_str(compact_warnings.len() - shown)
+            out.push("... (+${omitted} unique warnings omitted)")
+        }
+    }
+
+    let t: u64 = 0u64
+    while t < tail_notes.len() {
+        out.push(tail_notes[t].clone())
+        t += 1u64
+    }
+
+    if out.is_empty() {
+        output.trim()
+    } else {
+        std.text.join(out, "\n")
+    }
+}
+
+priv fn flush_cargo_diag(
+    kind: u8,
+    mut lines: Vec<str>,
+    mut error_blocks: Vec<str>,
+    mut seen_errors: Set<str>,
+    mut compact_warnings: Vec<str>,
+    mut seen_warnings: Set<str>
+) {
+    if kind == 0u8 || lines.is_empty() {
+        lines.clear()
+        return
+    }
+    if kind == 1u8 {
+        let block = trim_end_ascii(std.text.join(lines, "\n"))
+        if seen_errors.insert(block.clone()) {
+            error_blocks.push(block)
+        }
+    } else if kind == 2u8 {
+        let first = trim_start_ascii(lines[0u64])
+        let header = match strip_pfx(first, "warning:") {
+            .Some(rest) => rest.trim()
+            .None => first.trim()
+        }
+        let location = ""
+        let i: u64 = 0u64
+        while i < lines.len() {
+            let lt = trim_start_ascii(lines[i])
+            if strip_pfx(lt, "--> ") is .Some(rest) {
+                location = rest.trim()
+                break
+            }
+            i += 1u64
+        }
+        let key = "${location}\t${header}"
+        if seen_warnings.insert(key) {
+            if location.is_empty() {
+                compact_warnings.push("WARN ${header}")
+            } else {
+                compact_warnings.push("WARN ${location} — ${header}")
+            }
+        }
+    }
+    lines.clear()
+}

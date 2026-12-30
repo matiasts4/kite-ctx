@@ -1,0 +1,11 @@
+Package {
+    name: "kite_ctx.protocol"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "kite_ctx.core" }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+    ]
+}

@@ -1,0 +1,1115 @@
+namespace kite_ctx.graph
+
+// Core CodeGraph builder, incremental updater, edge resolver, and query engine.
+
+const MAX_FILE_BYTES: u64 = 1048576u64
+const MAX_CALL_FANOUT: u64 = 6u64
+
+pub fn should_skip_dir(name: str) -> bool {
+    match name {
+        ".git" => true
+        "node_modules" => true
+        "target" => true
+        "dist" => true
+        "build" => true
+        ".next" => true
+        ".nuxt" => true
+        ".svelte-kit" => true
+        ".venv" => true
+        "venv" => true
+        "__pycache__" => true
+        ".cargo" => true
+        ".cache" => true
+        ".kite" => true
+        ".kite-space" => true
+        ".codegraph" => true
+        ".atl" => true
+        ".turbo" => true
+        ".idea" => true
+        ".vscode" => true
+        ".gradle" => true
+        "Pods" => true
+        "vendor" => true
+        "coverage" => true
+        "test-results" => true
+        "bench-results" => true
+        "releases" => true
+        "out" => true
+        _ => false
+    }
+}
+
+pub fn path_stem(raw: str) -> str {
+    let norm = raw.replace("\\", "/")
+    let file = last_segment(norm, 47u8)
+    let file2 = last_segment(file, 58u8)
+    let stem = strip_last_ext(file2)
+    std.text.ascii_lower_str(stem)
+}
+
+pub fn test_stem_candidates(stem: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("${stem}_test")
+    out.push("${stem}_tests")
+    out.push("${stem}.test")
+    out.push("${stem}.spec")
+    out.push("test_${stem}")
+    out
+}
+
+pub fn is_binary_str(s: str) -> bool {
+    let check_len = s.len()
+    if check_len > 8192u64 {
+        check_len = 8192u64
+    }
+    let i: u64 = 0u64
+    while i < check_len {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn hex_blake3(h: [u8; 32]) -> str {
+    std.enc.hex_32(h)
+}
+
+pub struct FileManifestEntry {
+    pub file_id: FileId
+    pub rel_path_id: StrId
+    pub mtime_ns: u64
+    pub size_bytes: u64
+    pub content_blake3: [u8; 32]
+    pub language: LanguageKind
+    pub is_test_file: bool
+}
+
+pub struct SymbolRecord {
+    pub sym_id: SymId
+    pub file_id: FileId
+    pub name_id: StrId
+    pub fqn_id: StrId
+    pub kind: SymKind
+    pub start_line: u32
+    pub end_line: u32
+    pub sig_end_line: u32
+    pub body_blake3: [u8; 32]
+    pub sig_blake3: [u8; 32]
+    pub is_exported: bool
+    pub is_test: bool
+}
+
+pub struct SymbolHit {
+    pub sym_id: u32
+    pub rel_path: str
+    pub name: str
+    pub fqn: str
+    pub kind: str
+    pub start_line: u32
+    pub end_line: u32
+    pub sig_end_line: u32
+    pub body_blake3: str
+    pub sig_blake3: str
+    pub is_exported: bool
+    pub is_test: bool
+    pub score: f32
+}
+
+pub struct NeighborRef {
+    pub sym_id: u32
+    pub rel_path: str
+    pub name: str
+    pub fqn: str
+    pub kind: str
+    pub edge_kind: str
+    pub direction: str
+    pub start_line: u32
+    pub sig_end_line: u32
+}
+
+pub struct ImpactNode {
+    pub sym_id: u32
+    pub rel_path: str
+    pub fqn: str
+    pub kind: str
+    pub depth: u64
+    pub via_edge: str
+    pub is_test: bool
+}
+
+pub struct AffectedTest {
+    pub rel_path: str
+    pub symbol_fqn: Option<str>
+    pub reason: str
+    pub depth: u64
+}
+
+pub struct CallPath {
+    pub from_fqn: str
+    pub to_fqn: str
+    pub edge_kind: str
+}
+
+pub struct ExploreResult {
+    pub query: str
+    pub symbols: Vec<SymbolHit>
+    pub neighbors: Vec<NeighborRef>
+    pub paths: Vec<CallPath>
+}
+
+pub struct RehydrateStats {
+    pub loaded_from_snapshot: bool
+    pub snapshot_rebuilt: bool
+    pub reparsed_files: u64
+    pub added_files: u64
+    pub removed_files: u64
+    pub elapsed_ms: f64
+}
+
+pub struct GraphStats {
+    pub files: u64
+    pub symbols: u64
+    pub edges: u64
+    pub approx_ram_bytes: u64
+    pub last_disk_bytes: u64
+    pub incremental_updates: u64
+}
+
+pub struct CodeGraph {
+    pub root: str
+    pub interner: StringInterner
+    pub files: Vec<FileManifestEntry>
+    pub symbols: Vec<SymbolRecord>
+    pub csr: CsrGraph
+    pub index: InvertedIndex
+    pub path_to_file: Map<str, u32>
+    pub file_to_syms: Map<u32, Vec<u32>>
+    pub name_to_syms: Map<str, Vec<u32>>
+    pub stem_to_files: Map<str, Vec<u32>>
+    pub dead_files: Set<u32>
+    pub dead_syms: Set<u32>
+    pub pending_parsed: Vec<(u32, ParsedFile)>
+    pub extra_out: Map<u32, Vec<(u32, EdgeKind)>>
+    pub extra_in: Map<u32, Vec<(u32, EdgeKind)>>
+    pub last_disk_bytes: u64
+    pub incremental_updates: u64
+}
+
+pub fn CodeGraph.new(root: str) -> CodeGraph {
+    CodeGraph {
+        root: root.clone()
+        interner: StringInterner.new()
+        files: []
+        symbols: []
+        csr: CsrGraph.empty(0u64)
+        index: InvertedIndex.new()
+        path_to_file: Map.new<str, u32>()
+        file_to_syms: Map.new<u32, Vec<u32>>()
+        name_to_syms: Map.new<str, Vec<u32>>()
+        stem_to_files: Map.new<str, Vec<u32>>()
+        dead_files: Set.new<u32>()
+        dead_syms: Set.new<u32>()
+        pending_parsed: []
+        extra_out: Map.new<u32, Vec<(u32, EdgeKind)>>()
+        extra_in: Map.new<u32, Vec<(u32, EdgeKind)>>()
+        last_disk_bytes: 0u64
+        incremental_updates: 0u64
+    }
+}
+
+priv fn push_map_u32_list(mut m: Map<u32, Vec<u32>>, key: u32, val: u32) {
+    let existing = m.get_cloned(key)
+    if existing is .Some(list) {
+        list.push(val)
+        m.insert(key, move list)
+    } else {
+        let list: Vec<u32> = []
+        list.push(val)
+        m.insert(key, move list)
+    }
+}
+
+priv fn push_map_str_list(mut m: Map<str, Vec<u32>>, key: str, val: u32) {
+    let existing = m.get_cloned(key)
+    if existing is .Some(list) {
+        list.push(val)
+        m.insert(key.clone(), move list)
+    } else {
+        let list: Vec<u32> = []
+        list.push(val)
+        m.insert(key.clone(), move list)
+    }
+}
+
+priv fn push_extra_edge(mut m: Map<u32, Vec<(u32, EdgeKind)>>, key: u32, dst: u32, kind: EdgeKind) {
+    let existing = m.get_cloned(key)
+    if existing is .Some(list) {
+        list.push((dst, kind))
+        m.insert(key, move list)
+    } else {
+        let list: Vec<(u32, EdgeKind)> = []
+        list.push((dst, kind))
+        m.insert(key, move list)
+    }
+}
+
+priv fn ingest_parsed_file(
+    mut g: CodeGraph,
+    rel_path: str,
+    mtime_ns: u64,
+    size_bytes: u64,
+    content_hash: [u8; 32],
+    parsed: ParsedFile
+) -> u32 {
+    let file_id = g.files.len().to_u32()
+    let rel_path_id = g.interner.intern(rel_path)
+    g.files.push(FileManifestEntry {
+        file_id: FileId { id: file_id }
+        rel_path_id: rel_path_id
+        mtime_ns: mtime_ns
+        size_bytes: size_bytes
+        content_blake3: content_hash
+        language: parsed.language
+        is_test_file: parsed.is_test_file
+    })
+    g.path_to_file.insert(rel_path.clone(), file_id)
+    push_map_str_list(mut g.stem_to_files, path_stem(rel_path), file_id)
+
+    let fsyms: Vec<u32> = []
+    let si: u64 = 0u64
+    while si < parsed.symbols.len() {
+        let ps = parsed.symbols[si]
+        let sym_id = g.symbols.len().to_u32()
+        let name_id = g.interner.intern(ps.name)
+        let fqn_id = g.interner.intern(ps.fqn)
+        g.symbols.push(SymbolRecord {
+            sym_id: SymId { id: sym_id }
+            file_id: FileId { id: file_id }
+            name_id: name_id
+            fqn_id: fqn_id
+            kind: ps.kind
+            start_line: ps.start_line
+            end_line: ps.end_line
+            sig_end_line: ps.sig_end_line
+            body_blake3: ps.body_blake3
+            sig_blake3: ps.sig_blake3
+            is_exported: ps.is_exported
+            is_test: ps.is_test
+        })
+        g.index.insert_symbol(sym_id, mut g.interner, ps.name, ps.fqn, rel_path)
+        push_map_str_list(mut g.name_to_syms, ps.name.clone(), sym_id)
+        fsyms.push(sym_id)
+        si += 1u64
+    }
+    g.file_to_syms.insert(file_id, move fsyms)
+    file_id
+}
+
+priv fn tombstone_file(mut g: CodeGraph, fid: u32) {
+    let _ = g.dead_files.insert(fid)
+    let maybe_syms = g.file_to_syms.remove(fid)
+    if maybe_syms is .Some(syms) {
+        let i: u64 = 0u64
+        while i < syms.len() {
+            let _ = g.dead_syms.insert(syms[i])
+            i += 1u64
+        }
+    }
+}
+
+priv fn hashes_equal(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn resolve_edges_for_file(g: CodeGraph, file_id: u32, parsed: ParsedFile, mut out: Vec<EdgeRecord>) {
+    let maybe_fsyms = g.file_to_syms.get_view(file_id)
+    let .Some(fsyms) = maybe_fsyms else { return }
+    if fsyms.len() == 0u64 {
+        return
+    }
+    let anchor_sym = fsyms[0u64]
+
+    // Import edges
+    let ii: u64 = 0u64
+    while ii < parsed.imports.len() {
+        let imp = parsed.imports[ii]
+        let spec_stem = path_stem(imp.specifier)
+        let maybe_tfids = g.stem_to_files.get_view_str(spec_stem)
+        if maybe_tfids is .Some(tfids) {
+            let ti: u64 = 0u64
+            while ti < tfids.len() {
+                let tfid = tfids[ti]
+                if tfid != file_id && !g.dead_files.contains(tfid) {
+                    let maybe_tsyms = g.file_to_syms.get_view(tfid)
+                    if maybe_tsyms is .Some(tsyms) {
+                        if tsyms.len() > 0u64 {
+                            let target_sym = tsyms[0u64]
+                            out.push(EdgeRecord { src: anchor_sym, dst: target_sym, kind: .Imports })
+                            if parsed.is_test_file {
+                                out.push(EdgeRecord { src: target_sym, dst: anchor_sym, kind: .Tests })
+                            }
+                        }
+                    }
+                }
+                ti += 1u64
+            }
+        }
+        let si: u64 = 0u64
+        while si < imp.symbols.len() {
+            let maybe_targets = g.name_to_syms.get_view_str(imp.symbols[si])
+            if maybe_targets is .Some(targets) {
+                let limit = targets.len()
+                if limit > 3u64 {
+                    limit = 3u64
+                }
+                let ti: u64 = 0u64
+                while ti < limit {
+                    let tsym = targets[ti]
+                    if g.symbols[tsym.to_u64()].file_id.id != file_id && !g.dead_syms.contains(tsym) {
+                        out.push(EdgeRecord { src: anchor_sym, dst: tsym, kind: .Imports })
+                        if parsed.is_test_file {
+                            out.push(EdgeRecord { src: tsym, dst: anchor_sym, kind: .Tests })
+                        }
+                    }
+                    ti += 1u64
+                }
+            }
+            si += 1u64
+        }
+        ii += 1u64
+    }
+
+    // Call edges
+    let ci: u64 = 0u64
+    while ci < parsed.calls.len() {
+        let call = parsed.calls[ci]
+        let caller = anchor_sym
+        if call.caller_fqn_idx is .Some(cidx) {
+            if cidx < fsyms.len() {
+                caller = fsyms[cidx]
+            }
+        }
+        let maybe_targets = g.name_to_syms.get_view_str(call.callee_name)
+        if maybe_targets is .Some(targets) {
+            let same_file_only = targets.len() > MAX_CALL_FANOUT
+            let ti: u64 = 0u64
+            while ti < targets.len() {
+                let tsym = targets[ti]
+                let t_fid = g.symbols[tsym.to_u64()].file_id.id
+                if tsym != caller && !g.dead_syms.contains(tsym) && (!same_file_only || t_fid == file_id) {
+                    out.push(EdgeRecord { src: caller, dst: tsym, kind: .Calls })
+                    if parsed.is_test_file && t_fid != file_id && !same_file_only {
+                        out.push(EdgeRecord { src: tsym, dst: caller, kind: .Tests })
+                    }
+                }
+                ti += 1u64
+            }
+        }
+        ci += 1u64
+    }
+
+    // Type relationships
+    let ri: u64 = 0u64
+    while ri < parsed.type_rels.len() {
+        let rel = parsed.type_rels[ri]
+        if rel.src_fqn_idx < fsyms.len() {
+            let src_sym = fsyms[rel.src_fqn_idx]
+            let maybe_targets = g.name_to_syms.get_view_str(rel.target_name)
+            if maybe_targets is .Some(targets) {
+                let limit = targets.len()
+                if limit > 4u64 {
+                    limit = 4u64
+                }
+                let ti: u64 = 0u64
+                while ti < limit {
+                    let tsym = targets[ti]
+                    if tsym != src_sym && !g.dead_syms.contains(tsym) && g.symbols[tsym.to_u64()].kind.is_type_like() {
+                        out.push(EdgeRecord { src: src_sym, dst: tsym, kind: rel.kind })
+                    }
+                    ti += 1u64
+                }
+            }
+        }
+        ri += 1u64
+    }
+}
+
+priv fn add_convention_test_edges(g: CodeGraph, mut out: Vec<EdgeRecord>) {
+    let fi: u64 = 0u64
+    while fi < g.files.len() {
+        let f = g.files[fi]
+        if !f.is_test_file && !g.dead_files.contains(f.file_id.id) {
+            let rel = g.interner.get(f.rel_path_id).to_owned()
+            let stem = path_stem(rel)
+            let maybe_src = g.file_to_syms.get_view(f.file_id.id)
+            if maybe_src is .Some(src_syms) {
+                if src_syms.len() > 0u64 {
+                    let src_sym = src_syms[0u64]
+                    let cands = test_stem_candidates(stem)
+                    let ci: u64 = 0u64
+                    while ci < cands.len() {
+                        let maybe_tfids = g.stem_to_files.get_view_str(cands[ci])
+                        if maybe_tfids is .Some(tfids) {
+                            let ti: u64 = 0u64
+                            while ti < tfids.len() {
+                                let tfid = tfids[ti]
+                                if !g.dead_files.contains(tfid) {
+                                    let maybe_tsyms = g.file_to_syms.get_view(tfid)
+                                    if maybe_tsyms is .Some(tsyms) {
+                                        if tsyms.len() > 0u64 {
+                                            out.push(EdgeRecord { src: src_sym, dst: tsyms[0u64], kind: .Tests })
+                                        }
+                                    }
+                                }
+                                ti += 1u64
+                            }
+                        }
+                        ci += 1u64
+                    }
+                }
+            }
+        }
+        fi += 1u64
+    }
+}
+
+pub fn CodeGraph.add_file_bytes(mut g: CodeGraph, rel_path: str, content: str, mtime_ns: u64) -> bool {
+    let norm = rel_path.replace("\\", "/")
+    if LanguageKind.from_path(norm) is .None {
+        return false
+    }
+    let size_bytes = content.len()
+    if size_bytes > MAX_FILE_BYTES || is_binary_str(content) {
+        return false
+    }
+    let hash = std.hash.blake3(content)
+    let parsed = parse_source(norm, content)
+    let file_id = ingest_parsed_file(mut g, norm, mtime_ns, size_bytes, hash, parsed.clone())
+    g.pending_parsed.push((file_id, move parsed))
+    true
+}
+
+pub fn CodeGraph.finalize(mut g: CodeGraph) {
+    let edges: Vec<EdgeRecord> = []
+    let i: u64 = 0u64
+    while i < g.pending_parsed.len() {
+        let entry = g.pending_parsed[i]
+        resolve_edges_for_file(g, entry.0, entry.1, mut edges)
+        i += 1u64
+    }
+    add_convention_test_edges(g, mut edges)
+    g.csr = CsrGraph.build(g.symbols.len(), edges)
+    g.pending_parsed.clear()
+}
+
+pub fn CodeGraph.update_file_bytes(mut g: CodeGraph, rel_path: str, content: str, mtime_ns: u64) -> bool {
+    let norm = rel_path.replace("\\", "/")
+    if LanguageKind.from_path(norm) is .None {
+        return false
+    }
+    let size_bytes = content.len()
+    if size_bytes > MAX_FILE_BYTES || is_binary_str(content) {
+        return false
+    }
+    let new_hash = std.hash.blake3(content)
+    let maybe_old = g.path_to_file.get_cloned(norm)
+    if maybe_old is .Some(old_fid) {
+        let old_idx = old_fid.to_u64()
+        if !g.dead_files.contains(old_fid) && hashes_equal(g.files[old_idx].content_blake3, new_hash) {
+            g.files[old_idx].mtime_ns = mtime_ns
+            g.files[old_idx].size_bytes = size_bytes
+            return false
+        }
+        tombstone_file(mut g, old_fid)
+    }
+    let parsed = parse_source(norm, content)
+    let file_id = ingest_parsed_file(mut g, norm, mtime_ns, size_bytes, new_hash, parsed.clone())
+    let new_edges: Vec<EdgeRecord> = []
+    resolve_edges_for_file(g, file_id, parsed, mut new_edges)
+    let i: u64 = 0u64
+    while i < new_edges.len() {
+        let e = new_edges[i]
+        push_extra_edge(mut g.extra_out, e.src, e.dst, e.kind)
+        push_extra_edge(mut g.extra_in, e.dst, e.src, e.kind)
+        i += 1u64
+    }
+    g.incremental_updates += 1u64
+    true
+}
+
+pub fn CodeGraph.remove_file(mut g: CodeGraph, rel_path: str) -> bool {
+    let norm = rel_path.replace("\\", "/")
+    let maybe_fid = g.path_to_file.remove(norm)
+    let .Some(fid) = maybe_fid else { return false }
+    tombstone_file(mut g, fid)
+    g.incremental_updates += 1u64
+    true
+}
+
+priv fn file_rel_path_of(g: CodeGraph, fid: FileId) -> view str {
+    let idx = fid.id.to_u64()
+    if idx < g.files.len() {
+        return g.interner.get(g.files[idx].rel_path_id)
+    }
+    ""
+}
+
+priv fn materialize_hit(g: CodeGraph, sym_id: u32, score: f32) -> Option<SymbolHit> {
+    let idx = sym_id.to_u64()
+    if idx >= g.symbols.len() {
+        return .None
+    }
+    let s = g.symbols[idx]
+    let rel_path: view str = file_rel_path_of(g, s.file_id)
+    let name: view str = g.interner.get(s.name_id)
+    let fqn: view str = g.interner.get(s.fqn_id)
+    .Some(SymbolHit {
+        sym_id: sym_id
+        rel_path: rel_path.to_owned()
+        name: name.to_owned()
+        fqn: fqn.to_owned()
+        kind: s.kind.as_str()
+        start_line: s.start_line
+        end_line: s.end_line
+        sig_end_line: s.sig_end_line
+        body_blake3: hex_blake3(s.body_blake3)
+        sig_blake3: hex_blake3(s.sig_blake3)
+        is_exported: s.is_exported
+        is_test: s.is_test
+        score: score
+    })
+}
+
+priv fn materialize_neighbor(g: CodeGraph, sym_id: u32, edge_kind: EdgeKind, dir: str) -> Option<NeighborRef> {
+    let idx = sym_id.to_u64()
+    if idx >= g.symbols.len() {
+        return .None
+    }
+    let s = g.symbols[idx]
+    let rel_path: view str = file_rel_path_of(g, s.file_id)
+    let name: view str = g.interner.get(s.name_id)
+    let fqn: view str = g.interner.get(s.fqn_id)
+    .Some(NeighborRef {
+        sym_id: sym_id
+        rel_path: rel_path.to_owned()
+        name: name.to_owned()
+        fqn: fqn.to_owned()
+        kind: s.kind.as_str()
+        edge_kind: edge_kind.as_str()
+        direction: dir.clone()
+        start_line: s.start_line
+        sig_end_line: s.sig_end_line
+    })
+}
+
+priv fn all_out_edges(g: CodeGraph, node: u32) -> Vec<(u32, EdgeKind)> {
+    let out = g.csr.out_edges(node)
+    let maybe_extra = g.extra_out.get_view(node)
+    if maybe_extra is .Some(extra) {
+        let i: u64 = 0u64
+        while i < extra.len() {
+            out.push(extra[i])
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn all_in_edges(g: CodeGraph, node: u32) -> Vec<(u32, EdgeKind)> {
+    let out = g.csr.in_edges(node)
+    let maybe_extra = g.extra_in.get_view(node)
+    if maybe_extra is .Some(extra) {
+        let i: u64 = 0u64
+        while i < extra.len() {
+            out.push(extra[i])
+            i += 1u64
+        }
+    }
+    out
+}
+
+pub fn CodeGraph.search_symbols(g: CodeGraph, query: str, limit: u64) -> Vec<SymbolHit> {
+    let raw = g.index.search(query, g.interner, g.symbols, g.files, g.dead_syms, limit)
+    let out: Vec<SymbolHit> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let hit = materialize_hit(g, raw[i].0, raw[i].1)
+        if hit is .Some(h) {
+            out.push(move h)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn CodeGraph.file_symbols(g: CodeGraph, rel_path: str) -> Vec<SymbolHit> {
+    let out: Vec<SymbolHit> = []
+    let norm = rel_path.replace("\\", "/")
+    let maybe_fid = g.path_to_file.get_view_str(norm)
+    let .Some(fid) = maybe_fid else { return out }
+    if g.dead_files.contains(fid) {
+        return out
+    }
+    let maybe_syms = g.file_to_syms.get_view(fid)
+    let .Some(syms) = maybe_syms else { return out }
+    let i: u64 = 0u64
+    while i < syms.len() {
+        let sid = syms[i]
+        if !g.dead_syms.contains(sid) {
+            let hit = materialize_hit(g, sid, 1.0f32)
+            if hit is .Some(h) {
+                out.push(move h)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn CodeGraph.neighbors_1hop(g: CodeGraph, sym_id: u32, limit: u64) -> Vec<NeighborRef> {
+    let out: Vec<NeighborRef> = []
+    let seen = Set.new<str>()
+    let outs = all_out_edges(g, sym_id)
+    let i: u64 = 0u64
+    while i < outs.len() && out.len() < limit {
+        let dst = outs[i].0
+        let kind = outs[i].1
+        let key = "out:${dst}:${kind.to_u8()}"
+        if !g.dead_syms.contains(dst) && seen.insert(key) {
+            let nr = materialize_neighbor(g, dst, kind, "out")
+            if nr is .Some(n) {
+                out.push(move n)
+            }
+        }
+        i += 1u64
+    }
+    let ins = all_in_edges(g, sym_id)
+    let j: u64 = 0u64
+    while j < ins.len() && out.len() < limit {
+        let src = ins[j].0
+        let kind = ins[j].1
+        let key = "in:${src}:${kind.to_u8()}"
+        if !g.dead_syms.contains(src) && seen.insert(key) {
+            let nr = materialize_neighbor(g, src, kind, "in")
+            if nr is .Some(n) {
+                out.push(move n)
+            }
+        }
+        j += 1u64
+    }
+    out
+}
+
+priv fn resolve_seed_syms(g: CodeGraph, target: str) -> Vec<u32> {
+    let norm = target.replace("\\", "/")
+    let maybe_fid = g.path_to_file.get_view_str(norm)
+    if maybe_fid is .Some(fid) {
+        let out: Vec<u32> = []
+        let maybe_syms = g.file_to_syms.get_view(fid)
+        if maybe_syms is .Some(syms) {
+            let i: u64 = 0u64
+            while i < syms.len() {
+                if !g.dead_syms.contains(syms[i]) {
+                    out.push(syms[i])
+                }
+                i += 1u64
+            }
+        }
+        return out
+    }
+    let maybe_named = g.name_to_syms.get_view_str(target)
+    if maybe_named is .Some(syms) {
+        let live: Vec<u32> = []
+        let i: u64 = 0u64
+        while i < syms.len() {
+            if !g.dead_syms.contains(syms[i]) {
+                live.push(syms[i])
+            }
+            i += 1u64
+        }
+        if live.len() > 0u64 {
+            return live
+        }
+    }
+    let hits = g.search_symbols(target, 5u64)
+    let out: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < hits.len() {
+        out.push(hits[i].sym_id)
+        i += 1u64
+    }
+    out
+}
+
+pub fn CodeGraph.impact(g: CodeGraph, target: str, max_depth: u64, limit: u64) -> Vec<ImpactNode> {
+    let results: Vec<ImpactNode> = []
+    let seeds = resolve_seed_syms(g, target)
+    if seeds.len() == 0u64 || limit == 0u64 {
+        return results
+    }
+    let visited = Set.new<u32>()
+    let queue: Vec<(u32, u64)> = []
+    let qhead: u64 = 0u64
+    let si: u64 = 0u64
+    while si < seeds.len() {
+        let s = seeds[si]
+        if visited.insert(s) {
+            queue.push((s, 0u64))
+        }
+        si += 1u64
+    }
+
+    while qhead < queue.len() && results.len() < limit {
+        let item = queue[qhead]
+        qhead += 1u64
+        let node = item.0
+        let depth = item.1
+        if depth >= max_depth {
+            continue
+        }
+        let ins = all_in_edges(g, node)
+        let i: u64 = 0u64
+        while i < ins.len() && results.len() < limit {
+            let src = ins[i].0
+            let kind = ins[i].1
+            if !g.dead_syms.contains(src) && visited.insert(src) {
+                let sidx = src.to_u64()
+                if sidx < g.symbols.len() {
+                    let sym = g.symbols[sidx]
+                    let rel_path: view str = file_rel_path_of(g, sym.file_id)
+                    let fqn: view str = g.interner.get(sym.fqn_id)
+                    results.push(ImpactNode {
+                        sym_id: src
+                        rel_path: rel_path.to_owned()
+                        fqn: fqn.to_owned()
+                        kind: sym.kind.as_str()
+                        depth: depth + 1u64
+                        via_edge: kind.as_str()
+                        is_test: sym.is_test
+                    })
+                    queue.push((src, depth + 1u64))
+                }
+            }
+            i += 1u64
+        }
+        let outs = all_out_edges(g, node)
+        let j: u64 = 0u64
+        while j < outs.len() && results.len() < limit {
+            let dst = outs[j].0
+            let kind = outs[j].1
+            if kind == .Tests && !g.dead_syms.contains(dst) && visited.insert(dst) {
+                let sidx = dst.to_u64()
+                if sidx < g.symbols.len() {
+                    let sym = g.symbols[sidx]
+                    let rel_path: view str = file_rel_path_of(g, sym.file_id)
+                    let fqn: view str = g.interner.get(sym.fqn_id)
+                    results.push(ImpactNode {
+                        sym_id: dst
+                        rel_path: rel_path.to_owned()
+                        fqn: fqn.to_owned()
+                        kind: sym.kind.as_str()
+                        depth: depth + 1u64
+                        via_edge: kind.as_str()
+                        is_test: true
+                    })
+                }
+            }
+            j += 1u64
+        }
+    }
+    results
+}
+
+pub fn CodeGraph.affected_tests(g: CodeGraph, changed_rel_paths: [str], limit: u64) -> Vec<AffectedTest> {
+    let results: Vec<AffectedTest> = []
+    let seen_files = Set.new<str>()
+    let visited_syms = Set.new<u32>()
+    let queue: Vec<(u32, u64)> = []
+    let qhead: u64 = 0u64
+
+    let pi: u64 = 0u64
+    while pi < changed_rel_paths.len() {
+        let norm = changed_rel_paths[pi].replace("\\", "/")
+        let maybe_fid = g.path_to_file.get_view_str(norm)
+        if maybe_fid is .Some(fid) {
+            let fidx = fid.to_u64()
+            if fidx < g.files.len() && g.files[fidx].is_test_file {
+                if seen_files.insert(norm.clone()) && results.len() < limit {
+                    results.push(AffectedTest {
+                        rel_path: norm.clone()
+                        symbol_fqn: .None
+                        reason: "changed_test_file"
+                        depth: 0u64
+                    })
+                }
+            }
+            let maybe_syms = g.file_to_syms.get_view(fid)
+            if maybe_syms is .Some(syms) {
+                let si: u64 = 0u64
+                while si < syms.len() {
+                    let sid = syms[si]
+                    if !g.dead_syms.contains(sid) && visited_syms.insert(sid) {
+                        queue.push((sid, 0u64))
+                    }
+                    si += 1u64
+                }
+            }
+        }
+        let cands = test_stem_candidates(path_stem(norm))
+        let ci: u64 = 0u64
+        while ci < cands.len() {
+            let maybe_cfids = g.stem_to_files.get_view_str(cands[ci])
+            if maybe_cfids is .Some(cfids) {
+                let ti: u64 = 0u64
+                while ti < cfids.len() {
+                    let cfid = cfids[ti]
+                    if !g.dead_files.contains(cfid) {
+                        let cpath: view str = g.interner.get(g.files[cfid.to_u64()].rel_path_id)
+                        let cp = cpath.to_owned()
+                        if seen_files.insert(cp.clone()) && results.len() < limit {
+                            results.push(AffectedTest {
+                                rel_path: move cp
+                                symbol_fqn: .None
+                                reason: "naming_convention"
+                                depth: 1u64
+                            })
+                        }
+                    }
+                    ti += 1u64
+                }
+            }
+            ci += 1u64
+        }
+        pi += 1u64
+    }
+
+    while qhead < queue.len() && results.len() < limit {
+        let item = queue[qhead]
+        qhead += 1u64
+        let sid = item.0
+        let depth = item.1
+        if depth >= 4u64 {
+            continue
+        }
+        let outs = all_out_edges(g, sid)
+        let oi: u64 = 0u64
+        while oi < outs.len() && results.len() < limit {
+            let dst = outs[oi].0
+            let kind = outs[oi].1
+            if kind == .Tests && !g.dead_syms.contains(dst) {
+                let sym = g.symbols[dst.to_u64()]
+                let rpath: view str = file_rel_path_of(g, sym.file_id)
+                let rp = rpath.to_owned()
+                if seen_files.insert(rp.clone()) {
+                    let fqn: view str = g.interner.get(sym.fqn_id)
+                    results.push(AffectedTest {
+                        rel_path: move rp
+                        symbol_fqn: .Some(fqn.to_owned())
+                        reason: "tests_edge"
+                        depth: depth + 1u64
+                    })
+                }
+            }
+            oi += 1u64
+        }
+        let ins = all_in_edges(g, sid)
+        let ii: u64 = 0u64
+        while ii < ins.len() && results.len() < limit {
+            let src = ins[ii].0
+            let kind = ins[ii].1
+            if !g.dead_syms.contains(src) && visited_syms.insert(src) {
+                let sym = g.symbols[src.to_u64()]
+                let f = g.files[sym.file_id.id.to_u64()]
+                if sym.is_test || f.is_test_file {
+                    let rpath: view str = g.interner.get(f.rel_path_id)
+                    let rp = rpath.to_owned()
+                    if seen_files.insert(rp.clone()) {
+                        let fqn: view str = g.interner.get(sym.fqn_id)
+                        results.push(AffectedTest {
+                            rel_path: move rp
+                            symbol_fqn: .Some(fqn.to_owned())
+                            reason: "reverse_${kind.as_str()}"
+                            depth: depth + 1u64
+                        })
+                    }
+                } else {
+                    queue.push((src, depth + 1u64))
+                }
+            }
+            ii += 1u64
+        }
+    }
+
+    if results.len() > limit {
+        results.truncate(limit)
+    }
+    results
+}
+
+pub fn CodeGraph.explore(g: CodeGraph, query: str, limit: u64) -> ExploreResult {
+    let symbols = g.search_symbols(query, limit)
+    let neighbors: Vec<NeighborRef> = []
+    let paths: Vec<CallPath> = []
+    let seen_n = Set.new<u32>()
+    let si: u64 = 0u64
+    while si < symbols.len() {
+        let hit = symbols[si]
+        let ns = g.neighbors_1hop(hit.sym_id, 6u64)
+        let ni: u64 = 0u64
+        while ni < ns.len() {
+            let n = ns[ni].clone()
+            let from_fqn = if n.direction == "out" { hit.fqn.clone() } else { n.fqn.clone() }
+            let to_fqn = if n.direction == "out" { n.fqn.clone() } else { hit.fqn.clone() }
+            if paths.len() < limit * 4u64 {
+                paths.push(CallPath {
+                    from_fqn: move from_fqn
+                    to_fqn: move to_fqn
+                    edge_kind: n.edge_kind.clone()
+                })
+            }
+            if seen_n.insert(n.sym_id) && neighbors.len() < limit * 3u64 {
+                neighbors.push(move n)
+            }
+            ni += 1u64
+        }
+        si += 1u64
+    }
+    ExploreResult {
+        query: query.clone()
+        symbols: move symbols
+        neighbors: move neighbors
+        paths: move paths
+    }
+}
+
+pub fn CodeGraph.shortest_path(g: CodeGraph, from_target: str, to_target: str, max_depth: u64) -> Option<Vec<CallPath>> {
+    let from_seeds = resolve_seed_syms(g, from_target)
+    let to_seeds = resolve_seed_syms(g, to_target)
+    if from_seeds.len() == 0u64 || to_seeds.len() == 0u64 {
+        return .None
+    }
+    let goal_set = Set.new<u32>()
+    let gi: u64 = 0u64
+    while gi < to_seeds.len() {
+        let _ = goal_set.insert(to_seeds[gi])
+        gi += 1u64
+    }
+    let visited = Set.new<u32>()
+    let parent = Map.new<u32, (u32, EdgeKind)>()
+    let queue: Vec<(u32, u64)> = []
+    let qhead: u64 = 0u64
+    let fi: u64 = 0u64
+    while fi < from_seeds.len() {
+        let s = from_seeds[fi]
+        if goal_set.contains(s) {
+            return .Some([])
+        }
+        if visited.insert(s) {
+            queue.push((s, 0u64))
+        }
+        fi += 1u64
+    }
+
+    let found_goal: Option<u32> = .None
+    while qhead < queue.len() {
+        let item = queue[qhead]
+        qhead += 1u64
+        let node = item.0
+        let depth = item.1
+        if depth >= max_depth {
+            continue
+        }
+        let outs = all_out_edges(g, node)
+        let oi: u64 = 0u64
+        while oi < outs.len() {
+            let dst = outs[oi].0
+            let kind = outs[oi].1
+            if !g.dead_syms.contains(dst) && visited.insert(dst) {
+                parent.insert(dst, (node, kind))
+                if goal_set.contains(dst) {
+                    found_goal = .Some(dst)
+                    break
+                }
+                queue.push((dst, depth + 1u64))
+            }
+            oi += 1u64
+        }
+        if found_goal is .Some(_) {
+            break
+        }
+    }
+
+    let .Some(goal) = found_goal else { return .None }
+    let rev_path: Vec<CallPath> = []
+    let cur = goal
+    while true {
+        let maybe_p = parent.get_cloned(cur)
+        let .Some(p) = maybe_p else { break }
+        let prev = p.0
+        let kind = p.1
+        let from_fqn: view str = g.interner.get(g.symbols[prev.to_u64()].fqn_id)
+        let to_fqn: view str = g.interner.get(g.symbols[cur.to_u64()].fqn_id)
+        rev_path.push(CallPath {
+            from_fqn: from_fqn.to_owned()
+            to_fqn: to_fqn.to_owned()
+            edge_kind: kind.as_str()
+        })
+        cur = prev
+    }
+    let path: Vec<CallPath> = []
+    let ri = rev_path.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        path.push(rev_path[ri].clone())
+    }
+    .Some(move path)
+}
+
+pub fn CodeGraph.stats(g: CodeGraph) -> GraphStats {
+    let extra_edges: u64 = 0u64
+    let ekeys = g.extra_out.keys_view()
+    let i: u64 = 0u64
+    while i < ekeys.len() {
+        let maybe_l = g.extra_out.get_view(ekeys[i])
+        if maybe_l is .Some(l) {
+            extra_edges += l.len()
+        }
+        i += 1u64
+    }
+    let approx_ram = g.interner.approx_bytes()
+        + g.files.len() * 80u64
+        + g.symbols.len() * 112u64
+        + g.csr.approx_bytes()
+        + g.index.approx_bytes()
+    GraphStats {
+        files: g.files.len() - g.dead_files.len()
+        symbols: g.symbols.len() - g.dead_syms.len()
+        edges: g.csr.edge_count() + extra_edges
+        approx_ram_bytes: approx_ram
+        last_disk_bytes: g.last_disk_bytes
+        incremental_updates: g.incremental_updates
+    }
+}
+
+pub fn CodeGraph.manifest_mtime_sizes(g: CodeGraph) -> Map<str, (u64, u64)> {
+    let out = Map.new<str, (u64, u64)>()
+    let i: u64 = 0u64
+    while i < g.files.len() {
+        let f = g.files[i]
+        if !g.dead_files.contains(f.file_id.id) {
+            let rel = g.interner.get(f.rel_path_id).to_owned()
+            out.insert(rel, (f.mtime_ns, f.size_bytes))
+        }
+        i += 1u64
+    }
+    out
+}

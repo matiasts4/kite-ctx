@@ -1,0 +1,1100 @@
+namespace kite_ctx.store.ledger
+
+pub const DEFAULT_CACHED_CONTEXT_SHARE: f64 = 0.80
+pub const LEDGER_ENGINE_VERSION: str = "0.1.0"
+
+// --- Shared SQLite helpers for `kite_ctx.store.ledger` ---
+
+priv fn sql_exec(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let _ = db.exec_params(sql, params) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+}
+
+priv fn sql_query(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    db.query_params(sql, params) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+}
+
+priv fn opt_text_param(opt: Option<str>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(s) => bsqlite.OwnedVal.text(s)
+        .None => bsqlite.OwnedVal.Null
+    }
+}
+
+priv fn opt_u64_param(opt: Option<u64>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(v) => bsqlite.OwnedVal.Int(v.to_i64())
+        .None => bsqlite.OwnedVal.Null
+    }
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    if rs.cell(row, col) is .Some(v) {
+        return v.as_i64() ?? 0i64
+    }
+    0i64
+}
+
+priv fn cell_u64(rs: bsqlite.RowSet, row: u64, col: u64) -> u64 {
+    let n = cell_i64(rs, row, col)
+    if n > 0i64 { n.to_u64() } else { 0u64 }
+}
+
+priv fn cell_opt_u64(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<u64> {
+    if rs.cell(row, col) is .Some(v) {
+        if v.as_i64() is .Some(n) {
+            let clamped = if n > 0i64 { n.to_u64() } else { 0u64 }
+            return .Some(clamped)
+        }
+    }
+    .None
+}
+
+priv fn cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    if rs.cell(row, col) is .Some(v) {
+        if v.as_f64() is .Some(f) {
+            return f
+        }
+        if v.as_i64() is .Some(n) {
+            return n.to_f64()
+        }
+    }
+    0.0
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if rs.cell(row, col) is .Some(v) {
+        return v.as_str() ?? ""
+    }
+    ""
+}
+
+priv fn cell_opt_str(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    if rs.cell(row, col) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn round_nonneg_u64(x: f64) -> u64 {
+    if !(x > 0.0) { return 0u64 }
+    (x + 0.5).to_u64()
+}
+
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+// --- Pricing lookup (from `pricing.rs` & `browser_cost.rs`) ---
+
+/// Parameterized per-model pricing profile stored in SQLite (`model_pricing`).
+@derive(Show, std.Json)
+pub struct ModelPricingRow {
+    pub model_pattern: str
+    pub input_usd_per_1m: f64
+    pub cached_input_usd_per_1m: f64
+    pub output_usd_per_1m: f64
+    pub image_tokens_per_shot: u64
+    pub cache_write_5m_usd_per_1m: f64
+    pub cache_write_1h_usd_per_1m: f64
+    pub updated_at: i64
+}
+
+priv fn make_pricing_row(
+    move model_pattern: str,
+    input_usd_per_1m: f64,
+    cached_input_usd_per_1m: f64,
+    output_usd_per_1m: f64,
+    cache_write_5m_usd_per_1m: f64,
+    cache_write_1h_usd_per_1m: f64,
+    image_tokens_per_shot: u64
+) -> ModelPricingRow {
+    ModelPricingRow {
+        model_pattern: move model_pattern
+        input_usd_per_1m: input_usd_per_1m
+        cached_input_usd_per_1m: cached_input_usd_per_1m
+        output_usd_per_1m: output_usd_per_1m
+        image_tokens_per_shot: image_tokens_per_shot
+        cache_write_5m_usd_per_1m: cache_write_5m_usd_per_1m
+        cache_write_1h_usd_per_1m: cache_write_1h_usd_per_1m
+        updated_at: 0i64
+    }
+}
+
+/// Built-in baseline pricing profiles used when no user override exists in `model_pricing`.
+pub fn default_pricing_profiles() -> Vec<ModelPricingRow> {
+    [
+        make_pricing_row("claude-fable-5", 5.0, 0.125, 25.0, 6.25, 10.0, 1300u64),
+        make_pricing_row("claude-mythos-5", 15.0, 0.375, 75.0, 18.75, 30.0, 1600u64),
+        make_pricing_row("claude-opus-5-5", 15.0, 0.75, 75.0, 18.75, 30.0, 1600u64),
+        make_pricing_row("claude-sonnet-5-5", 3.0, 0.15, 15.0, 3.75, 6.0, 1300u64),
+        make_pricing_row("claude-haiku-4.5", 1.0, 0.10, 5.0, 1.25, 2.0, 1000u64),
+        make_pricing_row("opus", 15.0, 1.50, 75.0, 18.75, 30.0, 1600u64),
+        make_pricing_row("sonnet", 3.0, 0.30, 15.0, 3.75, 6.0, 1300u64),
+        make_pricing_row("haiku", 0.80, 0.08, 4.0, 1.0, 1.60, 1000u64),
+        make_pricing_row("gemini-4-neon", 2.50, 0.25, 15.0, 0.0, 0.0, 1024u64),
+        make_pricing_row("neon", 2.50, 0.25, 15.0, 0.0, 0.0, 1024u64),
+        make_pricing_row("gemini-4-hydrogen", 1.25, 0.125, 7.50, 0.0, 0.0, 768u64),
+        make_pricing_row("hydrogen", 1.25, 0.125, 7.50, 0.0, 0.0, 768u64),
+        make_pricing_row("gemini-4-pro", 2.50, 0.125, 15.0, 0.0, 0.0, 1024u64),
+        make_pricing_row("gemini-4-flash", 0.30, 0.015, 2.50, 0.0, 0.0, 768u64),
+        make_pricing_row("gemini-4", 1.25, 0.0625, 7.50, 0.0, 0.0, 1024u64),
+        make_pricing_row("gemini-pro", 1.25, 0.31, 10.0, 0.0, 0.0, 1024u64),
+        make_pricing_row("pro", 1.25, 0.31, 10.0, 0.0, 0.0, 1024u64),
+        make_pricing_row("flash", 0.30, 0.075, 2.50, 0.0, 0.0, 768u64),
+        make_pricing_row("gpt-6.2", 3.0, 0.15, 18.0, 3.75, 0.0, 1100u64),
+        make_pricing_row("gpt-6.1", 2.50, 0.125, 15.0, 3.125, 0.0, 1100u64),
+        make_pricing_row("gpt-5.6", 2.50, 0.25, 15.0, 3.125, 0.0, 1100u64),
+        make_pricing_row("gpt-5", 2.50, 0.625, 10.0, 0.0, 0.0, 1100u64),
+        make_pricing_row("gpt-4o", 2.50, 0.625, 10.0, 0.0, 0.0, 1100u64),
+        make_pricing_row("mini", 0.40, 0.10, 1.60, 0.0, 0.0, 768u64),
+        make_pricing_row("grok", 3.0, 0.75, 15.0, 0.0, 0.0, 1100u64),
+        make_pricing_row("default", 3.0, 0.30, 15.0, 0.0, 0.0, 1300u64),
+    ]
+}
+
+priv fn ledger_now_unix_secs() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+}
+
+/// Strip router `provider/` prefixes and `:variant` route suffixes from a raw model ID.
+pub fn normalize_model_id(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let last_slash: Option<u64> = .None
+    let n = trimmed.len()
+    let i: u64 = 0u64
+    while i < n {
+        if trimmed.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+        i += 1u64
+    }
+    let without_provider: str = match last_slash {
+        .Some(pos) => trimmed[(pos + 1u64)..n].trim()
+        .None => trimmed
+    }
+    let colon_pos = without_provider.find(":") catch { NotFound => without_provider.len() }
+    let without_variant: str = if colon_pos < without_provider.len() {
+        without_provider[0u64..colon_pos].trim()
+    } else {
+        without_provider
+    }
+    std.text.ascii_lower_str(without_variant)
+}
+
+/// Compute the effective blended input USD per token given `cached_share`.
+pub fn weighted_input_usd_per_token(row: ModelPricingRow, cached_share: f64) -> f64 {
+    let share = clamp_f64(cached_share, 0.0, 1.0)
+    let uncached = max_f64(row.input_usd_per_1m, 0.0)
+    let cached = min_f64(max_f64(row.cached_input_usd_per_1m, 0.0), uncached)
+    ((1.0 - share) * uncached + share * cached) / 1_000_000.0
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn pattern_matches_model(normalized: str, pat: str) -> bool {
+    if pat.is_empty() {
+        return false
+    }
+    let offset: u64 = 0u64
+    let n = normalized.len()
+    let p_len = pat.len()
+    while offset < n {
+        let found = normalized.find_from(pat, offset) catch { NotFound => { return false } }
+        let end = found + p_len
+        let left_ok = found == 0u64 || !is_ascii_alnum(normalized.byte(found - 1u64))
+        let right_ok = end == n || !is_ascii_alnum(normalized.byte(end))
+        if left_ok && right_ok {
+            return true
+        }
+        offset = found + 1u64
+    }
+    false
+}
+
+priv fn is_size_tier_pattern(pat: str) -> bool {
+    pat == "mini" || pat == "nano" || pat == "lite" || pat == "flash" || pat == "haiku"
+}
+
+pub fn resolve_pricing_from_rows(rows: [ModelPricingRow], model: str) -> ModelPricingRow {
+    let normalized = normalize_model_id(model)
+    if !normalized.is_empty() {
+        for row in rows {
+            if std.text.eq_ignore_ascii_case(row.model_pattern, normalized) {
+                return row.clone()
+            }
+        }
+        let best_idx: Option<u64> = .None
+        let best_pat: str = ""
+        let idx: u64 = 0u64
+        for row in rows {
+            let pat = std.text.ascii_lower_str(row.model_pattern)
+            if pat != "default" && !pat.is_empty() && pattern_matches_model(normalized, pat) {
+                let replace = match best_idx {
+                    .None => true
+                    .Some(_) => {
+                        let new_tier = is_size_tier_pattern(pat)
+                        let cur_tier = is_size_tier_pattern(best_pat)
+                        if new_tier && !cur_tier {
+                            !best_pat.contains(pat)
+                        } else if !new_tier && cur_tier {
+                            pat.contains(best_pat)
+                        } else {
+                            pat.len() > best_pat.len()
+                        }
+                    }
+                }
+                if replace {
+                    best_idx = .Some(idx)
+                    best_pat = pat
+                }
+            }
+            idx += 1u64
+        }
+        if best_idx is .Some(bi) {
+            return rows[bi].clone()
+        }
+    }
+    for row in rows {
+        if std.text.eq_ignore_ascii_case(row.model_pattern, "default") {
+            return row.clone()
+        }
+    }
+    let defs = default_pricing_profiles()
+    defs[defs.len() - 1u64].clone()
+}
+
+pub fn list_pricing_with_db(mut db: bsqlite.Database) -> Vec<ModelPricingRow> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let empty: Vec<bsqlite.OwnedVal> = []
+    let rs = sql_query(
+        mut db,
+        "SELECT model_pattern, input_usd_per_1m, cached_input_usd_per_1m, output_usd_per_1m, image_tokens_per_shot, cache_write_5m_usd_per_1m, cache_write_1h_usd_per_1m, updated_at FROM model_pricing ORDER BY model_pattern ASC",
+        empty.view_of()
+    )?
+    let rows: Vec<ModelPricingRow> = []
+    let n = rs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let img_raw = cell_u64(rs, i, 4u64)
+        let img_clamped = if img_raw < 64u64 { 64u64 } else { img_raw }
+        rows.push(ModelPricingRow {
+            model_pattern: cell_str(rs, i, 0u64)
+            input_usd_per_1m: cell_f64(rs, i, 1u64)
+            cached_input_usd_per_1m: cell_f64(rs, i, 2u64)
+            output_usd_per_1m: cell_f64(rs, i, 3u64)
+            image_tokens_per_shot: img_clamped
+            cache_write_5m_usd_per_1m: cell_f64(rs, i, 5u64)
+            cache_write_1h_usd_per_1m: cell_f64(rs, i, 6u64)
+            updated_at: cell_i64(rs, i, 7u64)
+        })
+        i += 1u64
+    }
+    let defs = default_pricing_profiles()
+    if rows.is_empty() {
+        return defs
+    }
+    for def in defs {
+        let exists = false
+        for r in rows {
+            if std.text.eq_ignore_ascii_case(r.model_pattern, def.model_pattern) {
+                exists = true
+                break
+            }
+        }
+        if !exists {
+            rows.push(def.clone())
+        }
+    }
+    rows
+}
+
+pub fn resolve_pricing_with_db(mut db: bsqlite.Database, model: str) -> ModelPricingRow needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let rows = list_pricing_with_db(mut db)?
+    resolve_pricing_from_rows(rows.view_of(), model)
+}
+
+/// Resolve `(uncached_usd_per_token, cache_weighted_usd_per_token)` using SQLite `model_pricing`
+/// overrides with built-in profile fallback.
+pub fn resolve_input_usd_rates_with_db(mut db: bsqlite.Database, model: str) -> (f64, f64) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let row = resolve_pricing_with_db(mut db, model) catch {
+        _ => resolve_pricing_from_rows(default_pricing_profiles().view_of(), model)
+    }
+    let uncached = max_f64(row.input_usd_per_1m, 0.0) / 1_000_000.0
+    let weighted = weighted_input_usd_per_token(row, DEFAULT_CACHED_CONTEXT_SHARE)
+    (uncached, weighted)
+}
+
+// --- Savings Ledger types & operations (from `ledger.rs`) ---
+
+@derive(Copy, Eq, Show)
+pub enum MechanismOverheadKind {
+    Proposer
+    LoopJudge
+    NudgeWriter
+}
+
+pub fn MechanismOverheadKind.as_str(k: MechanismOverheadKind) -> str {
+    match k {
+        .Proposer => "proposer"
+        .LoopJudge => "loop_judge"
+        .NudgeWriter => "nudge_writer"
+    }
+}
+
+/// Input record captured whenever `kite-ctx` compresses, deduplicates, or reuses context.
+@derive(Eq, Show, std.Json)
+pub struct LedgerEventInput {
+    pub session_id: str
+    pub agent: str
+    pub provider: str
+    pub model: str
+    pub category: str
+    pub command_or_tool: str
+    pub raw_tokens: u64
+    pub compressed_tokens: u64
+    pub cache_hit: bool
+    pub overhead_ms: u64
+}
+
+@derive(Show, std.Json)
+pub struct TotalsSummary {
+    pub requests: u64
+    pub raw_tokens: u64
+    pub compressed_tokens: u64
+    pub tokens_saved: u64
+    pub savings_percent: f64
+    pub cache_hits: u64
+    pub cache_hit_rate: f64
+    pub estimated_usd_saved: f64
+    pub weighted_usd_saved: f64
+    pub gross_tokens_saved: u64
+    pub ccr_retrieved_tokens: u64
+    pub ccr_retrieve_calls: u64
+    pub effective_tokens: f64
+    pub mechanism_overhead_tokens: u64
+    pub mechanism_overhead_frac: f64
+    pub fallback_priced_sessions: u64
+    pub overhead_by_kind: Map<str, u64>
+}
+
+@derive(Show, std.Json)
+pub struct AgentBreakdown {
+    pub agent: str
+    pub requests: u64
+    pub tokens_saved: u64
+    pub savings_percent: f64
+    pub cache_hits: u64
+}
+
+@derive(Show, std.Json)
+pub struct ModelBreakdown {
+    pub model: str
+    pub requests: u64
+    pub tokens_saved: u64
+    pub savings_usd: f64
+    pub savings_percent: f64
+}
+
+@derive(Show, std.Json)
+pub struct CategoryBreakdown {
+    pub category: str
+    pub requests: u64
+    pub tokens_saved: u64
+    pub savings_percent: f64
+}
+
+@derive(Show, std.Json)
+pub struct FeatureBreakdown {
+    pub feature: str
+    pub category: str
+    pub requests: u64
+    pub raw_tokens: u64
+    pub compressed_tokens: u64
+    pub tokens_saved: u64
+    pub savings_percent: f64
+    pub cache_hits: u64
+    pub avg_overhead_ms: f64
+}
+
+@derive(Show, std.Json)
+pub struct QuotaPreservation {
+    pub saved_tokens_30d: u64
+    pub pro_equivalent_pct: f64
+    pub tier_5x_pct: f64
+    pub tier_20x_pct: f64
+}
+
+/// Complete telemetry snapshot consumed by `kite ctx stats --json` and Kite Desktop UI.
+@derive(Show, std.Json)
+pub struct MonitorSnapshot {
+    pub ok: bool
+    pub engine_version: str
+    pub db_path: Option<str>
+    pub active_session_id: Option<str>
+    pub lifetime: TotalsSummary
+    pub session: TotalsSummary
+    pub agents: Vec<AgentBreakdown>
+    pub models: Vec<ModelBreakdown>
+    pub categories: Vec<CategoryBreakdown>
+    pub features: Vec<FeatureBreakdown>
+    pub recent_sparkline: Vec<u64>
+    pub avg_overhead_ms: f64
+    pub ccr_entries: u64
+    pub shared_entries: u64
+    pub read_records: u64
+    pub ccr_retrieve_calls: u64
+    pub ccr_retrieve_tokens: u64
+    pub kv_sessions: u64
+    pub kv_prefix_hits: u64
+    pub tool_cache_entries: u64
+    pub quota_preservation: QuotaPreservation
+}
+
+pub fn normalize_feature_name(category: str, command_or_tool: str) -> str {
+    let cat = category.trim()
+    let tool = command_or_tool.trim()
+    if cat == "read" {
+        if tool == "read:stub" {
+            return "read:dedup"
+        }
+        if tool.starts_with("read:lines:") {
+            return "read:lines"
+        }
+        if tool.is_empty() {
+            return "read:auto"
+        }
+        return tool
+    }
+    if cat == "exec" || cat == "cmd" {
+        if tool.is_empty() {
+            return "exec:generic"
+        }
+        if tool.starts_with("exec:") {
+            return tool
+        }
+        return "exec:${tool}"
+    }
+    if cat == "compress" {
+        return if tool.is_empty() { "compress:auto" } else { tool }
+    }
+    if cat == "share" {
+        return if tool.is_empty() { "share:put" } else { tool }
+    }
+    if cat == "ccr" {
+        return if tool.is_empty() { "ccr:retrieve" } else { tool }
+    }
+    if cat == "mcp" {
+        if tool.is_empty() { return "mcp:stdio" }
+        if tool.starts_with("mcp:") { return tool }
+        return "mcp:${tool}"
+    }
+    if cat == "runtime" {
+        if tool.is_empty() { return "runtime:thread_history" }
+        if tool.starts_with("runtime:") { return tool }
+        return "runtime:${tool}"
+    }
+    if cat == "browser" {
+        if tool.is_empty() { return "browser:snapshot" }
+        if tool.starts_with("browser:") { return tool }
+        return "browser:${tool}"
+    }
+    if tool.starts_with("browser:") {
+        return tool
+    }
+    if tool.is_empty() {
+        return cat
+    }
+    "${cat}:${tool}"
+}
+
+/// Record a single context optimization or cache-reuse event.
+pub fn record_ledger_event(
+    mut db: bsqlite.Database,
+    event: LedgerEventInput
+) needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let tokens_saved = sat_sub_u64(event.raw_tokens, event.compressed_tokens)
+    let now = ledger_now_unix_secs()
+    let hit_val: i64 = if event.cache_hit { 1i64 } else { 0i64 }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(event.session_id),
+        bsqlite.OwnedVal.text(event.agent),
+        bsqlite.OwnedVal.text(event.provider),
+        bsqlite.OwnedVal.text(event.model),
+        bsqlite.OwnedVal.text(event.category),
+        bsqlite.OwnedVal.text(event.command_or_tool),
+        bsqlite.OwnedVal.Int(event.raw_tokens.to_i64()),
+        bsqlite.OwnedVal.Int(event.compressed_tokens.to_i64()),
+        bsqlite.OwnedVal.Int(tokens_saved.to_i64()),
+        bsqlite.OwnedVal.Int(hit_val),
+        bsqlite.OwnedVal.Int(event.overhead_ms.to_i64()),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    sql_exec(
+        mut db,
+        "INSERT INTO ledger_events (session_id, agent, provider, model, category, command_or_tool, raw_tokens, compressed_tokens, tokens_saved, cache_hit, overhead_ms, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params.view_of()
+    )?
+}
+
+/// Record mechanism overhead (proposer, loop judge, nudge writer) so net savings stay honest.
+pub fn record_mechanism_overhead(
+    mut db: bsqlite.Database,
+    session_id: str,
+    agent: str,
+    provider: str,
+    model: str,
+    kind: MechanismOverheadKind,
+    effective_tokens: f64,
+    raw_tokens: u64,
+    overhead_ms: u64
+) needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = ledger_now_unix_secs()
+    let kind_str = MechanismOverheadKind.as_str(kind)
+    let command_or_tool = "overhead:${kind_str}"
+    let safe_effective = if effective_tokens >= 0.0 && effective_tokens == effective_tokens {
+        effective_tokens
+    } else {
+        0.0
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.text(agent),
+        bsqlite.OwnedVal.text(provider),
+        bsqlite.OwnedVal.text(model),
+        bsqlite.OwnedVal.text(command_or_tool),
+        bsqlite.OwnedVal.Int(raw_tokens.to_i64()),
+        bsqlite.OwnedVal.Int(raw_tokens.to_i64()),
+        bsqlite.OwnedVal.Int(overhead_ms.to_i64()),
+        bsqlite.OwnedVal.Real(safe_effective),
+        bsqlite.OwnedVal.text(kind_str),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    sql_exec(
+        mut db,
+        "INSERT INTO ledger_events (session_id, agent, provider, model, category, command_or_tool, raw_tokens, compressed_tokens, tokens_saved, cache_hit, overhead_ms, effective_tokens, overhead_kind, created_at) VALUES (?1, ?2, ?3, ?4, 'overhead', ?5, ?6, ?7, 0, 0, ?8, ?9, ?10, ?11)",
+        params.view_of()
+    )?
+}
+
+pub fn reset_ledger(mut db: bsqlite.Database) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let empty: Vec<bsqlite.OwnedVal> = []
+    sql_exec(mut db, "DELETE FROM ledger_events", empty.view_of())?
+    sql_exec(mut db, "DELETE FROM browser_cost_runs", empty.view_of())?
+}
+
+priv fn empty_totals() -> TotalsSummary {
+    TotalsSummary {
+        requests: 0u64
+        raw_tokens: 0u64
+        compressed_tokens: 0u64
+        tokens_saved: 0u64
+        savings_percent: 0.0
+        cache_hits: 0u64
+        cache_hit_rate: 0.0
+        estimated_usd_saved: 0.0
+        weighted_usd_saved: 0.0
+        gross_tokens_saved: 0u64
+        ccr_retrieved_tokens: 0u64
+        ccr_retrieve_calls: 0u64
+        effective_tokens: 0.0
+        mechanism_overhead_tokens: 0u64
+        mechanism_overhead_frac: 0.0
+        fallback_priced_sessions: 0u64
+        overhead_by_kind: Map.new<str, u64>()
+    }
+}
+
+priv fn query_totals(mut db: bsqlite.Database, session_id: Option<str>) -> TotalsSummary needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let base_select = "SELECT COUNT(*), COALESCE(SUM(CASE WHEN category NOT IN ('ccr', 'overhead') THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category NOT IN ('ccr', 'overhead') THEN raw_tokens ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category != 'overhead' THEN compressed_tokens ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category NOT IN ('ccr', 'overhead') THEN tokens_saved ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category NOT IN ('ccr', 'overhead') AND cache_hit != 0 THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category = 'ccr' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category = 'ccr' THEN compressed_tokens ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category = 'overhead' THEN COALESCE(effective_tokens, CAST(raw_tokens AS REAL)) ELSE 0.0 END), 0.0), COALESCE(SUM(COALESCE(effective_tokens, 0.0)), 0.0) FROM ledger_events"
+
+    let rs = match session_id {
+        .Some(sid) => {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(sid)]
+            sql_query(mut db, "${base_select} WHERE session_id = ?1", p.view_of())?
+        }
+        .None => {
+            let p: Vec<bsqlite.OwnedVal> = []
+            sql_query(mut db, base_select, p.view_of())?
+        }
+    }
+
+    if rs.is_empty() {
+        return empty_totals()
+    }
+
+    let requests = cell_u64(rs, 0u64, 0u64)
+    let requests_non_ccr = cell_u64(rs, 0u64, 1u64)
+    let raw_tokens = cell_u64(rs, 0u64, 2u64)
+    let compressed_tokens = cell_u64(rs, 0u64, 3u64)
+    let gross_tokens_saved = cell_u64(rs, 0u64, 4u64)
+    let cache_hits = cell_u64(rs, 0u64, 5u64)
+    let ccr_retrieve_calls = cell_u64(rs, 0u64, 6u64)
+    let ccr_retrieved_tokens = cell_u64(rs, 0u64, 7u64)
+    let mechanism_overhead_tokens = round_nonneg_u64(cell_f64(rs, 0u64, 8u64))
+    let ledger_effective_tokens = max_f64(cell_f64(rs, 0u64, 9u64), 0.0)
+
+    let folded_sql = "SELECT COALESCE(SUM(COALESCE(effective_tokens, 0.0)), 0.0), COALESCE(SUM(CASE WHEN priced_by = 'fallback' THEN 1 ELSE 0 END), 0) FROM folded_sessions"
+    let folded_rs = match session_id {
+        .Some(sid) => {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(sid)]
+            sql_query(mut db, "${folded_sql} WHERE session_id = ?1", p.view_of())?
+        }
+        .None => {
+            let p: Vec<bsqlite.OwnedVal> = []
+            sql_query(mut db, folded_sql, p.view_of())?
+        }
+    }
+    let folded_effective_tokens = if !folded_rs.is_empty() { max_f64(cell_f64(folded_rs, 0u64, 0u64), 0.0) } else { 0.0 }
+    let fallback_priced_sessions = if !folded_rs.is_empty() { cell_u64(folded_rs, 0u64, 1u64) } else { 0u64 }
+
+    let overhead_by_kind = Map.new<str, u64>()
+    let kind_rs = match session_id {
+        .Some(sid) => {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(sid)]
+            sql_query(
+                mut db,
+                "SELECT COALESCE(overhead_kind, 'unknown'), COALESCE(SUM(COALESCE(effective_tokens, CAST(raw_tokens AS REAL))), 0.0) FROM ledger_events WHERE category = 'overhead' AND session_id = ?1 GROUP BY COALESCE(overhead_kind, 'unknown')",
+                p.view_of()
+            )?
+        }
+        .None => {
+            let p: Vec<bsqlite.OwnedVal> = []
+            sql_query(
+                mut db,
+                "SELECT COALESCE(overhead_kind, 'unknown'), COALESCE(SUM(COALESCE(effective_tokens, CAST(raw_tokens AS REAL))), 0.0) FROM ledger_events WHERE category = 'overhead' GROUP BY COALESCE(overhead_kind, 'unknown')",
+                p.view_of()
+            )?
+        }
+    }
+    let kn = kind_rs.len()
+    let ki: u64 = 0u64
+    while ki < kn {
+        let kind = cell_str(kind_rs, ki, 0u64)
+        let toks = round_nonneg_u64(cell_f64(kind_rs, ki, 1u64))
+        if toks > 0u64 {
+            overhead_by_kind.insert(move kind, toks)
+        }
+        ki += 1u64
+    }
+
+    let tokens_saved = sat_sub_u64(gross_tokens_saved, ccr_retrieved_tokens + mechanism_overhead_tokens)
+    let effective_tokens = ledger_effective_tokens + folded_effective_tokens
+    let mechanism_overhead_frac = if gross_tokens_saved > 0u64 {
+        mechanism_overhead_tokens.to_f64() / gross_tokens_saved.to_f64()
+    } else if mechanism_overhead_tokens > 0u64 {
+        1.0
+    } else {
+        0.0
+    }
+
+    let model_rs = match session_id {
+        .Some(sid) => {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(sid)]
+            sql_query(
+                mut db,
+                "SELECT model, COALESCE(SUM(CASE WHEN category NOT IN ('ccr', 'overhead') THEN tokens_saved ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category = 'ccr' THEN compressed_tokens ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category = 'overhead' THEN CAST(ROUND(COALESCE(effective_tokens, CAST(raw_tokens AS REAL))) AS INTEGER) ELSE 0 END), 0) FROM ledger_events WHERE session_id = ?1 GROUP BY model",
+                p.view_of()
+            )?
+        }
+        .None => {
+            let p: Vec<bsqlite.OwnedVal> = []
+            sql_query(
+                mut db,
+                "SELECT model, COALESCE(SUM(CASE WHEN category NOT IN ('ccr', 'overhead') THEN tokens_saved ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category = 'ccr' THEN compressed_tokens ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category = 'overhead' THEN CAST(ROUND(COALESCE(effective_tokens, CAST(raw_tokens AS REAL))) AS INTEGER) ELSE 0 END), 0) FROM ledger_events GROUP BY model",
+                p.view_of()
+            )?
+        }
+    }
+    let usd: f64 = 0.0
+    let weighted_usd: f64 = 0.0
+    let mn = model_rs.len()
+    let mi: u64 = 0u64
+    while mi < mn {
+        let model = cell_str(model_rs, mi, 0u64)
+        let gross = cell_i64(model_rs, mi, 1u64)
+        let ccr_cost = cell_i64(model_rs, mi, 2u64)
+        let overhead_cost = cell_i64(model_rs, mi, 3u64)
+        let net_i64 = gross - ccr_cost - overhead_cost
+        let net = if net_i64 > 0i64 { net_i64.to_f64() } else { 0.0 }
+        let rates = resolve_input_usd_rates_with_db(mut db, model)?
+        usd += net * rates.0
+        weighted_usd += net * rates.1
+        mi += 1u64
+    }
+
+    let savings_percent = if raw_tokens > 0u64 {
+        (tokens_saved.to_f64() / raw_tokens.to_f64()) * 100.0
+    } else {
+        0.0
+    }
+    let cache_hit_rate = if requests_non_ccr > 0u64 {
+        (cache_hits.to_f64() / requests_non_ccr.to_f64()) * 100.0
+    } else {
+        0.0
+    }
+
+    TotalsSummary {
+        requests: requests
+        raw_tokens: raw_tokens
+        compressed_tokens: compressed_tokens
+        tokens_saved: tokens_saved
+        savings_percent: savings_percent
+        cache_hits: cache_hits
+        cache_hit_rate: cache_hit_rate
+        estimated_usd_saved: usd
+        weighted_usd_saved: weighted_usd
+        gross_tokens_saved: gross_tokens_saved
+        ccr_retrieved_tokens: ccr_retrieved_tokens
+        ccr_retrieve_calls: ccr_retrieve_calls
+        effective_tokens: effective_tokens
+        mechanism_overhead_tokens: mechanism_overhead_tokens
+        mechanism_overhead_frac: mechanism_overhead_frac
+        fallback_priced_sessions: fallback_priced_sessions
+        overhead_by_kind: move overhead_by_kind
+    }
+}
+
+priv fn query_agents(mut db: bsqlite.Database, session_id: Option<str>) -> Vec<AgentBreakdown> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let rs = match session_id {
+        .Some(sid) => {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(sid)]
+            sql_query(
+                mut db,
+                "SELECT agent, COUNT(*), COALESCE(SUM(CASE WHEN category != 'ccr' THEN raw_tokens ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category != 'ccr' THEN tokens_saved ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category = 'ccr' THEN compressed_tokens ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category != 'ccr' AND cache_hit != 0 THEN 1 ELSE 0 END), 0) FROM ledger_events WHERE session_id = ?1 GROUP BY agent ORDER BY (COALESCE(SUM(CASE WHEN category != 'ccr' THEN tokens_saved ELSE 0 END), 0) - COALESCE(SUM(CASE WHEN category = 'ccr' THEN compressed_tokens ELSE 0 END), 0)) DESC",
+                p.view_of()
+            )?
+        }
+        .None => {
+            let p: Vec<bsqlite.OwnedVal> = []
+            sql_query(
+                mut db,
+                "SELECT agent, COUNT(*), COALESCE(SUM(CASE WHEN category != 'ccr' THEN raw_tokens ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category != 'ccr' THEN tokens_saved ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category = 'ccr' THEN compressed_tokens ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category != 'ccr' AND cache_hit != 0 THEN 1 ELSE 0 END), 0) FROM ledger_events GROUP BY agent ORDER BY (COALESCE(SUM(CASE WHEN category != 'ccr' THEN tokens_saved ELSE 0 END), 0) - COALESCE(SUM(CASE WHEN category = 'ccr' THEN compressed_tokens ELSE 0 END), 0)) DESC",
+                p.view_of()
+            )?
+        }
+    }
+    let out: Vec<AgentBreakdown> = []
+    let n = rs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let raw = cell_u64(rs, i, 2u64)
+        let gross = cell_u64(rs, i, 3u64)
+        let ccr_cost = cell_u64(rs, i, 4u64)
+        let saved = sat_sub_u64(gross, ccr_cost)
+        let pct = if raw > 0u64 { (saved.to_f64() / raw.to_f64()) * 100.0 } else { 0.0 }
+        out.push(AgentBreakdown {
+            agent: cell_str(rs, i, 0u64)
+            requests: cell_u64(rs, i, 1u64)
+            tokens_saved: saved
+            savings_percent: pct
+            cache_hits: cell_u64(rs, i, 5u64)
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn query_models(mut db: bsqlite.Database) -> Vec<ModelBreakdown> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let empty: Vec<bsqlite.OwnedVal> = []
+    let rs = sql_query(
+        mut db,
+        "SELECT model, COUNT(*), COALESCE(SUM(CASE WHEN category != 'ccr' THEN raw_tokens ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category != 'ccr' THEN tokens_saved ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category = 'ccr' THEN compressed_tokens ELSE 0 END), 0) FROM ledger_events GROUP BY model ORDER BY (COALESCE(SUM(CASE WHEN category != 'ccr' THEN tokens_saved ELSE 0 END), 0) - COALESCE(SUM(CASE WHEN category = 'ccr' THEN compressed_tokens ELSE 0 END), 0)) DESC",
+        empty.view_of()
+    )?
+    let out: Vec<ModelBreakdown> = []
+    let n = rs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let model = cell_str(rs, i, 0u64)
+        let raw = cell_u64(rs, i, 2u64)
+        let gross = cell_u64(rs, i, 3u64)
+        let ccr_cost = cell_u64(rs, i, 4u64)
+        let saved = sat_sub_u64(gross, ccr_cost)
+        let rates = resolve_input_usd_rates_with_db(mut db, model)?
+        let pct = if raw > 0u64 { (saved.to_f64() / raw.to_f64()) * 100.0 } else { 0.0 }
+        out.push(ModelBreakdown {
+            model: move model
+            requests: cell_u64(rs, i, 1u64)
+            tokens_saved: saved
+            savings_usd: saved.to_f64() * rates.0
+            savings_percent: pct
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn query_categories(mut db: bsqlite.Database) -> Vec<CategoryBreakdown> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let empty: Vec<bsqlite.OwnedVal> = []
+    let rs = sql_query(
+        mut db,
+        "SELECT category, COUNT(*), COALESCE(SUM(CASE WHEN category != 'ccr' THEN raw_tokens ELSE compressed_tokens END), 0), COALESCE(SUM(CASE WHEN category != 'ccr' THEN tokens_saved ELSE 0 END), 0) FROM ledger_events GROUP BY category ORDER BY SUM(CASE WHEN category != 'ccr' THEN tokens_saved ELSE 0 END) DESC",
+        empty.view_of()
+    )?
+    let out: Vec<CategoryBreakdown> = []
+    let n = rs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let raw = cell_u64(rs, i, 2u64)
+        let saved = cell_u64(rs, i, 3u64)
+        let pct = if raw > 0u64 { (saved.to_f64() / raw.to_f64()) * 100.0 } else { 0.0 }
+        out.push(CategoryBreakdown {
+            category: cell_str(rs, i, 0u64)
+            requests: cell_u64(rs, i, 1u64)
+            tokens_saved: saved
+            savings_percent: pct
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv struct FeatureAccum {
+    category: str
+    requests: u64
+    raw_tokens: u64
+    compressed_tokens: u64
+    tokens_saved: u64
+    cache_hits: u64
+    overhead_sum_ms: u64
+}
+
+priv fn query_features(mut db: bsqlite.Database) -> Vec<FeatureBreakdown> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let empty: Vec<bsqlite.OwnedVal> = []
+    let rs = sql_query(
+        mut db,
+        "SELECT category, command_or_tool, raw_tokens, compressed_tokens, tokens_saved, cache_hit, overhead_ms FROM ledger_events",
+        empty.view_of()
+    )?
+    let grouped = Map.new<str, FeatureAccum>()
+    let n = rs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let category = cell_str(rs, i, 0u64)
+        let command_or_tool = cell_str(rs, i, 1u64)
+        let raw = cell_u64(rs, i, 2u64)
+        let compressed = cell_u64(rs, i, 3u64)
+        let saved = cell_u64(rs, i, 4u64)
+        let cache_hit = cell_i64(rs, i, 5u64) > 0i64
+        let overhead_ms = cell_u64(rs, i, 6u64)
+
+        let is_cost_only = category == "ccr" || category == "overhead"
+        let effective_raw = if is_cost_only { compressed } else { raw }
+        let effective_saved = if is_cost_only { 0u64 } else { saved }
+        let effective_hit = !is_cost_only && cache_hit
+
+        let feature = normalize_feature_name(category, command_or_tool)
+        if grouped.get_view(feature) is .Some(existing) {
+            let updated = FeatureAccum {
+                category: if existing.category.is_empty() { move category } else { existing.category.clone() }
+                requests: existing.requests + 1u64
+                raw_tokens: existing.raw_tokens + effective_raw
+                compressed_tokens: existing.compressed_tokens + compressed
+                tokens_saved: existing.tokens_saved + effective_saved
+                cache_hits: existing.cache_hits + (if effective_hit { 1u64 } else { 0u64 })
+                overhead_sum_ms: existing.overhead_sum_ms + overhead_ms
+            }
+            grouped.insert(move feature, move updated)
+        } else {
+            let acc = FeatureAccum {
+                category: move category
+                requests: 1u64
+                raw_tokens: effective_raw
+                compressed_tokens: compressed
+                tokens_saved: effective_saved
+                cache_hits: if effective_hit { 1u64 } else { 0u64 }
+                overhead_sum_ms: overhead_ms
+            }
+            grouped.insert(move feature, move acc)
+        }
+        i += 1u64
+    }
+
+    let out: Vec<FeatureBreakdown> = []
+    let keys = grouped.keys_view()
+    for k in keys {
+        if grouped.get_view(k) is .Some(acc) {
+            let pct = if acc.raw_tokens > 0u64 {
+                (acc.tokens_saved.to_f64() / acc.raw_tokens.to_f64()) * 100.0
+            } else {
+                0.0
+            }
+            let avg_ms = if acc.requests > 0u64 {
+                acc.overhead_sum_ms.to_f64() / acc.requests.to_f64()
+            } else {
+                0.0
+            }
+            out.push(FeatureBreakdown {
+                feature: k.clone()
+                category: acc.category.clone()
+                requests: acc.requests
+                raw_tokens: acc.raw_tokens
+                compressed_tokens: acc.compressed_tokens
+                tokens_saved: acc.tokens_saved
+                savings_percent: pct
+                cache_hits: acc.cache_hits
+                avg_overhead_ms: avg_ms
+            })
+        }
+    }
+
+    out.sort_by { a, b =>
+        if a.tokens_saved != b.tokens_saved {
+            if a.tokens_saved > b.tokens_saved { .Less } else { .Greater }
+        } else if a.requests != b.requests {
+            if a.requests > b.requests { .Less } else { .Greater }
+        } else {
+            a.feature.cmp(b.feature)
+        }
+    }
+    if out.len() > 20u64 {
+        out.truncate(20u64)
+    }
+    out
+}
+
+priv fn query_single_u64(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> u64 needs { std.sys.Fs } {
+    let rs = db.query_params(sql, params) catch { _ => { return 0u64 } }
+    if rs.is_empty() { return 0u64 }
+    cell_u64(rs, 0u64, 0u64)
+}
+
+/// Build a complete telemetry snapshot across lifetime and active session.
+pub fn query_monitor_snapshot(
+    mut db: bsqlite.Database,
+    session_filter: Option<str>,
+    db_path: Option<str>
+) -> MonitorSnapshot needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = ledger_now_unix_secs()
+    let empty: Vec<bsqlite.OwnedVal> = []
+
+    let resolved_session: Option<str> = match session_filter {
+        .Some(s) => {
+            let trimmed = s.trim()
+            if !trimmed.is_empty() {
+                .Some(trimmed)
+            } else {
+                let rs = sql_query(mut db, "SELECT session_id FROM ledger_events ORDER BY id DESC LIMIT 1", empty.view_of())?
+                if !rs.is_empty() { .Some(cell_str(rs, 0u64, 0u64)) } else { .None }
+            }
+        }
+        .None => {
+            let rs = sql_query(mut db, "SELECT session_id FROM ledger_events ORDER BY id DESC LIMIT 1", empty.view_of())?
+            if !rs.is_empty() { .Some(cell_str(rs, 0u64, 0u64)) } else { .None }
+        }
+    }
+
+    let lifetime = query_totals(mut db, .None)?
+    let session = match resolved_session {
+        .Some(sid) => query_totals(mut db, .Some(sid.clone()))?
+        .None => empty_totals()
+    }
+    let agents = query_agents(mut db, resolved_session.clone())?
+    let models = query_models(mut db)?
+    let categories = query_categories(mut db)?
+    let features = query_features(mut db)?
+
+    let spark_rs = sql_query(
+        mut db,
+        "SELECT CASE WHEN category IN ('ccr', 'overhead') THEN 0 ELSE tokens_saved END FROM ledger_events ORDER BY id DESC LIMIT 24",
+        empty.view_of()
+    )?
+    let recent_sparkline: Vec<u64> = []
+    let sn = spark_rs.len()
+    let si: u64 = sn
+    while si > 0u64 {
+        si -= 1u64
+        recent_sparkline.push(cell_u64(spark_rs, si, 0u64))
+    }
+
+    let avg_rs = sql_query(mut db, "SELECT COALESCE(AVG(overhead_ms), 0.0) FROM ledger_events", empty.view_of())?
+    let avg_overhead_ms = if !avg_rs.is_empty() { cell_f64(avg_rs, 0u64, 0u64) } else { 0.0 }
+
+    let now_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now)]
+    let ccr_entries = query_single_u64(mut db, "SELECT COUNT(*) FROM ccr_entries WHERE expires_at > ?1", now_params.view_of())
+    let shared_entries = query_single_u64(mut db, "SELECT COUNT(*) FROM shared_entries WHERE expires_at > ?1", now_params.view_of())
+    let read_records = query_single_u64(mut db, "SELECT COUNT(*) FROM read_records", empty.view_of())
+    let kv_sessions = query_single_u64(mut db, "SELECT COUNT(*) FROM kv_sessions", empty.view_of())
+    let kv_prefix_hits = query_single_u64(mut db, "SELECT COALESCE(SUM(prefix_hits), 0) FROM kv_sessions", empty.view_of())
+    let tool_cache_entries = query_single_u64(mut db, "SELECT COUNT(*) FROM tool_cache WHERE expires_at > ?1", now_params.view_of())
+
+    let window_start = now - (30i64 * 86_400i64)
+    let win_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(window_start)]
+    let gross_30d = query_single_u64(
+        mut db,
+        "SELECT COALESCE(SUM(CASE WHEN category NOT IN ('ccr', 'overhead') THEN tokens_saved ELSE 0 END), 0) FROM ledger_events WHERE created_at >= ?1",
+        win_params.view_of()
+    )
+    let ccr_cost_30d = query_single_u64(
+        mut db,
+        "SELECT COALESCE(SUM(CASE WHEN category = 'ccr' THEN compressed_tokens ELSE 0 END), 0) FROM ledger_events WHERE created_at >= ?1",
+        win_params.view_of()
+    )
+    let overhead_cost_30d = query_single_u64(
+        mut db,
+        "SELECT COALESCE(SUM(CASE WHEN category = 'overhead' THEN CAST(ROUND(COALESCE(effective_tokens, CAST(raw_tokens AS REAL))) AS INTEGER) ELSE 0 END), 0) FROM ledger_events WHERE created_at >= ?1",
+        win_params.view_of()
+    )
+    let saved_tokens_30d = sat_sub_u64(gross_30d, ccr_cost_30d + overhead_cost_30d)
+    let quota_preservation = QuotaPreservation {
+        saved_tokens_30d: saved_tokens_30d
+        pro_equivalent_pct: min_f64((saved_tokens_30d.to_f64() / 5_000_000.0) * 100.0, 100.0)
+        tier_5x_pct: min_f64((saved_tokens_30d.to_f64() / 25_000_000.0) * 100.0, 100.0)
+        tier_20x_pct: min_f64((saved_tokens_30d.to_f64() / 100_000_000.0) * 100.0, 100.0)
+    }
+
+    let ccr_calls = lifetime.ccr_retrieve_calls
+    let ccr_tokens = lifetime.ccr_retrieved_tokens
+
+    MonitorSnapshot {
+        ok: true
+        engine_version: LEDGER_ENGINE_VERSION
+        db_path: db_path.clone()
+        active_session_id: move resolved_session
+        lifetime: move lifetime
+        session: move session
+        agents: move agents
+        models: move models
+        categories: move categories
+        features: move features
+        recent_sparkline: move recent_sparkline
+        avg_overhead_ms: avg_overhead_ms
+        ccr_entries: ccr_entries
+        shared_entries: shared_entries
+        read_records: read_records
+        ccr_retrieve_calls: ccr_calls
+        ccr_retrieve_tokens: ccr_tokens
+        kv_sessions: kv_sessions
+        kv_prefix_hits: kv_prefix_hits
+        tool_cache_entries: tool_cache_entries
+        quota_preservation: move quota_preservation
+    }
+}

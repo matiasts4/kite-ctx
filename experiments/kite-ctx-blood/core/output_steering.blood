@@ -1,0 +1,284 @@
+namespace kite_ctx.core.steering
+
+/// Structural classification of the current conversation turn.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TurnKind {
+    NewUserAsk
+    MechanicalContinuation
+    ErrorContinuation
+    Unknown
+}
+
+/// Structural content block kind (content-blind; zero regex inspection).
+@derive(Eq, Show, std.Json)
+pub enum StructuralBlock {
+    Text
+    Image
+    Document
+    ToolResult { is_error: bool }
+}
+
+/// Minimal structural message view required for turn classification.
+@derive(Eq, Show, std.Json)
+pub struct StructuralMessage {
+    pub role: str
+    pub text: Option<str> = .None
+    pub blocks: Vec<StructuralBlock> = []
+}
+
+/// Ascending reasoning-effort ladder.
+pub const EFFORT_LADDER: [str; 5] = ["minimal", "low", "medium", "high", "xhigh"]
+
+/// Default XML-style sentinel wrapping appended output-steering directives.
+pub const DEFAULT_STEERING_SENTINEL: str = "<kite_output_steering>"
+
+/// Configuration for structural output-side steering.
+@derive(Eq, Show, std.Json)
+pub struct OutputSteeringConfig {
+    pub enabled: bool = true
+    pub verbosity_level: u8 = 2u8
+    pub effort_routing: bool = true
+    pub effort_floor: str = "low"
+}
+
+pub fn OutputSteeringConfig.default() -> OutputSteeringConfig {
+    OutputSteeringConfig {
+        enabled: true
+        verbosity_level: 2u8
+        effort_routing: true
+        effort_floor: "low"
+    }
+}
+
+/// Deterministic output-steering decision for a single turn.
+@derive(Eq, Show, std.Json)
+pub struct OutputSteeringDecision {
+    pub turn_kind: TurnKind
+    pub verbosity_level: u8
+    pub lower_effort: bool
+    pub effort_floor: str
+}
+
+/// Pure structural turn classifier inspecting ONLY the final message.
+///
+/// Zero content regexes are used:
+/// - Final message must have `role == "user"` (otherwise `Unknown`).
+/// - Plain non-empty `text` => `NewUserAsk`.
+/// - Otherwise scans `blocks`:
+///   - Any `Text`, `Image`, or `Document` => `NewUserAsk`.
+///   - All `ToolResult` with at least one `is_error == true` => `ErrorContinuation`.
+///   - All clean `ToolResult` => `MechanicalContinuation`.
+///   - Empty or other => `Unknown`.
+pub fn classify_turn(messages: [StructuralMessage]) -> TurnKind {
+    if messages.is_empty() {
+        return .Unknown
+    }
+    let last = messages[messages.len() - 1u64]
+    if last.role != "user" {
+        return .Unknown
+    }
+
+    if last.text is .Some(text) {
+        if !text.trim_view().is_empty() {
+            return .NewUserAsk
+        }
+    }
+
+    if last.blocks.is_empty() {
+        return .Unknown
+    }
+
+    let saw_tool_result = false
+    let saw_error = false
+    for block in last.blocks {
+        match block {
+            .Text => return .NewUserAsk
+            .Image => return .NewUserAsk
+            .Document => return .NewUserAsk
+            .ToolResult { is_error } => {
+                saw_tool_result = true
+                if is_error {
+                    saw_error = true
+                }
+            }
+        }
+    }
+
+    if !saw_tool_result {
+        .Unknown
+    } else if saw_error {
+        .ErrorContinuation
+    } else {
+        .MechanicalContinuation
+    }
+}
+
+priv fn effort_index(value: str) -> Option<u64> {
+    let normalized = std.text.ascii_lower_str(value.trim_view().to_owned())
+    let i: u64 = 0u64
+    while i < 5u64 {
+        if EFFORT_LADDER[i] == normalized {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn resolve_effort_floor(floor: str) -> str {
+    match effort_index(floor) {
+        .Some(idx) => EFFORT_LADDER[idx].clone()
+        .None => "low"
+    }
+}
+
+/// Clamp `current` effort downward to `floor` strictly when `current > floor`.
+///
+/// Never raises effort; returns `.None` if `current` is absent, unrecognized,
+/// or already `<= floor` (or if `floor` is unrecognized).
+pub fn clamp_effort_to_floor(current: Option<str>, floor: str) -> Option<str> {
+    let .Some(current_str) = current else {
+        return .None
+    }
+    let .Some(cur_idx) = effort_index(current_str) else {
+        return .None
+    }
+    let .Some(floor_idx) = effort_index(floor) else {
+        return .None
+    }
+    if cur_idx > floor_idx {
+        .Some(EFFORT_LADDER[floor_idx].clone())
+    } else {
+        .None
+    }
+}
+
+/// Frozen byte-stable verbosity directives for levels `1..=4` (`0` = `.None`).
+///
+/// Every directive explicitly preserves technical accuracy, negations, and
+/// safety warnings while tightening prose filler.
+pub fn verbosity_directive(level: u8) -> Option<str> {
+    match level {
+        0u8 => .None
+        1u8 => .Some("Be concise and direct. Omit filler and pleasantries while preserving technical accuracy, negations, and safety warnings.")
+        2u8 => .Some("Keep responses concise and structured. Lead with the answer or action, avoid repeating prompt context, and preserve all technical accuracy, negations, and safety warnings.")
+        3u8 => .Some("Respond tersely with minimal prose. Use short bullets or code only, never pad explanations, and preserve all technical accuracy, negations, and safety warnings.")
+        4u8 => .Some("Maximum brevity: output only the essential result, diff, or command. Zero filler or preamble; preserve exact technical facts, negations, and safety warnings.")
+        _ => .None
+    }
+}
+
+priv fn closing_sentinel(sentinel: str) -> str {
+    if sentinel.starts_with("<") && sentinel.ends_with(">") && sentinel.len() > 2u64 {
+        let inner: view str = sentinel[1u64..sentinel.len()]
+        let out = "</"
+        out.push(inner)
+        out
+    } else {
+        let out = sentinel.clone()
+        out.push("_end")
+        out
+    }
+}
+
+/// Render a sentinel-wrapped steering block for `level` (`.None` when `level == 0` or invalid).
+pub fn render_steering_block(level: u8, sentinel: str) -> Option<str> {
+    let .Some(directive) = verbosity_directive(level) else {
+        return .None
+    }
+    let open = if sentinel.is_empty() {
+        DEFAULT_STEERING_SENTINEL
+    } else {
+        sentinel.clone()
+    }
+    let close = closing_sentinel(open)
+    let out = open
+    out.push("\n")
+    out.push(directive)
+    out.push("\n")
+    out.push(close)
+    .Some(move out)
+}
+
+/// Apply `block` to `existing` system prompt at the tail (never prepending).
+///
+/// If an existing sentinel block is present, replaces it in place. If the
+/// existing sentinel block is byte-identical to `block`, returns
+/// `(existing, false)` without modifying anything.
+pub fn apply_steering_to_prompt(existing: str, block: str, sentinel: str) -> (str, bool) {
+    let open = if sentinel.is_empty() {
+        DEFAULT_STEERING_SENTINEL
+    } else {
+        sentinel.clone()
+    }
+    let close = closing_sentinel(open)
+
+    let found_start: Option<u64> = try {
+        .Some(existing.find(open)?)
+    } catch {
+        NotFound => .None
+    }
+
+    if found_start is .Some(start) {
+        let found_rel_end: Option<u64> = try {
+            let pos = existing.find_from(close, start)?
+            .Some(pos)
+        } catch {
+            NotFound => .None
+        }
+        if found_rel_end is .Some(abs_close) {
+            let end = abs_close + close.len()
+            let cur_block: view str = existing[start..end]
+            if cur_block == block {
+                return (existing.clone(), false)
+            }
+            let prefix: view str = existing[0u64..start]
+            let suffix: view str = existing[end..existing.len()]
+            let updated = prefix.to_owned()
+            updated.push(block)
+            updated.push(suffix)
+            return (move updated, true)
+        }
+    }
+
+    if existing.is_empty() {
+        return (block.clone(), true)
+    }
+
+    let updated = existing.clone()
+    if existing.ends_with("\n\n") {
+        updated.push(block)
+    } else if existing.ends_with("\n") {
+        updated.push("\n")
+        updated.push(block)
+    } else {
+        updated.push("\n\n")
+        updated.push(block)
+    }
+    (move updated, true)
+}
+
+/// Compute the structural output-steering decision for the current turn.
+pub fn decide_output_steering(messages: [StructuralMessage], config: OutputSteeringConfig) -> OutputSteeringDecision {
+    let turn_kind = classify_turn(messages)
+    let effort_floor = resolve_effort_floor(config.effort_floor)
+
+    if !config.enabled {
+        return OutputSteeringDecision {
+            turn_kind: turn_kind
+            verbosity_level: 0u8
+            lower_effort: false
+            effort_floor: move effort_floor
+        }
+    }
+
+    let verbosity_level = if config.verbosity_level > 4u8 { 4u8 } else { config.verbosity_level }
+    let lower_effort = config.effort_routing && turn_kind == .MechanicalContinuation
+
+    OutputSteeringDecision {
+        turn_kind: turn_kind
+        verbosity_level: verbosity_level
+        lower_effort: lower_effort
+        effort_floor: move effort_floor
+    }
+}

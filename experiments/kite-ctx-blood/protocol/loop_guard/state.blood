@@ -1,0 +1,535 @@
+namespace kite_ctx.protocol.loop_guard
+
+/// Rolling cap on recent action entries retained in `SpiralState.recent`.
+pub const RECENT_CAP: u64 = 40u64
+
+priv const MAX_CMD_SNIPPET_CHARS: u64 = 96u64
+
+/// Normalized tool category mirroring Rust `kite_ctx::trace::CanonicalToolKind`.
+@derive(Eq, Show, std.Json)
+pub enum LoopToolKind {
+    Shell
+    Read
+    Edit
+    Write
+    Grep
+    Glob
+    Mcp { server: str }
+    Other { name: str }
+}
+
+/// Normalized representation of a single tool invocation mirroring Rust `NormalizedToolCall`.
+@derive(Eq, Show, std.Json)
+pub struct LoopToolCall {
+    pub name: str
+    pub canonical_kind: LoopToolKind
+    pub args_summary: str
+    pub command: Option<str>
+    pub file_paths: Vec<str>
+    pub output_text: Option<str>
+    pub exit_code: Option<i32>
+    pub is_error: bool
+    pub cwd: Option<str>
+}
+
+/// Create a default empty `LoopToolCall` with the given name and kind.
+pub fn LoopToolCall.new(name: str, kind: LoopToolKind) -> LoopToolCall {
+    LoopToolCall {
+        name: name.clone()
+        canonical_kind: kind.clone()
+        args_summary: ""
+        command: .None
+        file_paths: []
+        output_text: .None
+        exit_code: .None
+        is_error: false
+        cwd: .None
+    }
+}
+
+/// Point-in-time summary metrics derived from `SpiralState`.
+@derive(Show, std.Json)
+pub struct SpiralSnapshot {
+    pub turns: u64
+    pub edit_churn: u64
+    pub distinct_edit_files: u64
+    pub error_outputs: u64
+    pub test_runs: u64
+    pub repeated_fail_sigs: u64
+    pub stagnation: f64
+}
+
+/// Incremental per-segment or whole-turn failure-loop state.
+@derive(Eq, Show)
+pub struct SpiralState {
+    pub turns: u64
+    pub edit_counts: Map<str, u64>
+    pub edit_order: Vec<str>
+    pub error_outputs: u64
+    pub test_runs: u64
+    pub fail_sigs: Map<str, u64>
+    pub repeated_fail_sigs: u64
+    pub recent: Vec<str>
+}
+
+/// Create a default empty `SpiralState`.
+pub fn SpiralState.new() -> SpiralState {
+    SpiralState {
+        turns: 0u64
+        edit_counts: Map.new<str, u64>()
+        edit_order: []
+        error_outputs: 0u64
+        test_runs: 0u64
+        fail_sigs: Map.new<str, u64>()
+        repeated_fail_sigs: 0u64
+        recent: []
+    }
+}
+
+/// Total number of file edit operations recorded in this state.
+pub fn SpiralState.edit_churn(st: SpiralState) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < st.edit_order.len() {
+        let key = st.edit_order[i]
+        if st.edit_counts.get_view_str(key) is .Some(v) {
+            total += v
+        }
+        i += 1u64
+    }
+    total
+}
+
+/// Number of distinct file basenames edited in this state.
+pub fn SpiralState.distinct_edit_files(st: SpiralState) -> u64 {
+    st.edit_counts.len()
+}
+
+/// Fraction of observed failure signatures that are repeats (`0.0` when no failures seen).
+pub fn SpiralState.stagnation(st: SpiralState) -> f64 {
+    let total: u64 = 0u64
+    let keys = st.fail_sigs.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if st.fail_sigs.get_view_str(keys[i]) is .Some(v) {
+            total += v
+        }
+        i += 1u64
+    }
+    if total == 0u64 {
+        0.0
+    } else {
+        st.repeated_fail_sigs.to_f64() / total.to_f64()
+    }
+}
+
+/// Produce a `SpiralSnapshot` of derived metrics.
+pub fn SpiralState.snapshot(st: SpiralState) -> SpiralSnapshot {
+    SpiralSnapshot {
+        turns: st.turns
+        edit_churn: st.edit_churn()
+        distinct_edit_files: st.distinct_edit_files()
+        error_outputs: st.error_outputs
+        test_runs: st.test_runs
+        repeated_fail_sigs: st.repeated_fail_sigs
+        stagnation: st.stagnation()
+    }
+}
+
+/// Record an edit against a path or basename.
+pub fn SpiralState.record_edit(mut st: SpiralState, path_or_name: str) {
+    let .Some(base) = normalize_basename(path_or_name) else {
+        return
+    }
+    let prev: u64 = match st.edit_counts.get_view_str(base) {
+        .Some(v) => v
+        .None => 0u64
+    }
+    if prev == 0u64 {
+        st.edit_order.push(base.clone())
+    }
+    st.edit_counts.insert(move base, prev + 1u64)
+}
+
+/// Record an error output and fold its normalized failure signature if present.
+pub fn SpiralState.record_error(mut st: SpiralState, output_text: Option<str>) -> Option<str> {
+    st.error_outputs += 1u64
+    let sig: Option<str> = match output_text {
+        .Some(t) => failure_signature(t)
+        .None => .None
+    }
+    if sig is .Some(s) {
+        let prev: u64 = match st.fail_sigs.get_view_str(s) {
+            .Some(v) => v
+            .None => 0u64
+        }
+        if prev > 0u64 {
+            st.repeated_fail_sigs += 1u64
+        }
+        st.fail_sigs.insert(s.clone(), prev + 1u64)
+    }
+    sig
+}
+
+/// Append a leakage-safe entry to `recent`, evicting the oldest if over `RECENT_CAP`.
+pub fn SpiralState.push_recent(mut st: SpiralState, move entry: str) {
+    if st.recent.len() >= RECENT_CAP {
+        let overflow = st.recent.len() - RECENT_CAP + 1u64
+        let kept: Vec<str> = []
+        let i = overflow
+        while i < st.recent.len() {
+            kept.push(st.recent[i].clone())
+            i += 1u64
+        }
+        st.recent = kept
+    }
+    st.recent.push(move entry)
+}
+
+/// Fold a normalized tool call into this state.
+/// Content tools (`Read`, `Grep`, `Glob`) NEVER record errors unless `failed == Some(true)`.
+pub fn SpiralState.fold_tool_call(
+    mut st: SpiralState,
+    call: LoopToolCall,
+    failed: Option<bool>,
+    edited_basenames: [str],
+    is_test_run: bool,
+    test_failed: Option<bool>
+) {
+    st.turns += 1u64
+
+    let ei: u64 = 0u64
+    while ei < edited_basenames.len() {
+        st.record_edit(edited_basenames[ei])
+        ei += 1u64
+    }
+
+    if is_test_run {
+        st.test_runs += 1u64
+    }
+
+    let is_content_tool = match call.canonical_kind {
+        .Read | .Grep | .Glob => true
+        _ => false
+    }
+
+    let is_err = if is_content_tool {
+        match failed {
+            .Some(true) => true
+            _ => false
+        }
+    } else {
+        match failed {
+            .Some(flag) => flag
+            .None => {
+                let nonzero_exit = match call.exit_code {
+                    .Some(c) => c != 0
+                    .None => false
+                }
+                let tf = match test_failed {
+                    .Some(true) => true
+                    _ => false
+                }
+                call.is_error || nonzero_exit || tf
+            }
+        }
+    }
+
+    let sig: Option<str> = if is_err {
+        st.record_error(call.output_text)
+    } else {
+        .None
+    }
+
+    let recent_line = format_recent_entry(call, edited_basenames, is_test_run, is_err, sig)
+    st.push_recent(move recent_line)
+}
+
+/// Render a strictly leakage-safe digest of the last `n` actions for judge/nudge prompts.
+pub fn SpiralState.recent_digest(st: SpiralState, n: u64, envelope: Option<f64>) -> str {
+    let lines: Vec<str> = []
+    let env_str = match envelope {
+        .Some(e) => fmt_fixed_1(e)
+        .None => "none"
+    }
+    let stag_str = fmt_fixed_2(st.stagnation())
+    let turns = st.turns
+    let edits = st.edit_churn()
+    let distinct = st.distinct_edit_files()
+    let errors = st.error_outputs
+    let tests = st.test_runs
+    let repeats = st.repeated_fail_sigs
+    lines.push("turns=$turns edits=$edits distinct_files=$distinct errors=$errors tests=$tests repeated_sigs=$repeats stagnation=$stag_str envelope=$env_str")
+
+    let start = if st.recent.len() > n { st.recent.len() - n } else { 0u64 }
+    let i = start
+    while i < st.recent.len() {
+        let item = st.recent[i]
+        lines.push("- $item")
+        i += 1u64
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Normalize a file path (POSIX or Windows) into its basename.
+pub fn normalize_basename(path: str) -> Option<str> {
+    let trimmed = trim_quotes_owned(path.trim())
+    if trimmed.is_empty() {
+        return .None
+    }
+    let normalized = trimmed.replace("\\", "/")
+    let end = normalized.len()
+    while end > 0u64 && normalized.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let trimmed_slash: view str = normalized[0u64..end]
+    let slash_pos = end
+    let i = end
+    while i > 0u64 {
+        if trimmed_slash.byte(i - 1u64) == '/' {
+            slash_pos = i - 1u64
+            break
+        }
+        i -= 1u64
+    }
+    let base_view: view str = if slash_pos < end {
+        trimmed_slash[(slash_pos + 1u64)..end]
+    } else {
+        trimmed_slash
+    }
+    let base = base_view.to_owned().trim()
+    if base.is_empty() || base == "." || base == ".." {
+        .None
+    } else {
+        .Some(base)
+    }
+}
+
+/// Compile a regex pattern returning `Option<regex.Matcher>`.
+pub fn compile_regex_opt(pattern: str) -> Option<regex.Matcher> {
+    try {
+        .Some(regex.Matcher.compile(pattern, .{})?)
+    } catch {
+        regex.Refused { .. } => .None
+    }
+}
+
+/// Replace all non-overlapping matches of `m` in `input` with `replacement`.
+pub fn regex_replace_all(m: regex.Matcher, input: str, replacement: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let pos: u64 = 0u64
+    let n = input.len()
+    while pos <= n {
+        let hit = regex.find_at(m, input, pos)
+        let .Some(span) = hit else {
+            if pos < n {
+                out.push_str(input[pos..n])
+            }
+            break
+        }
+        if span.lo > pos {
+            out.push_str(input[pos..span.lo])
+        }
+        out.push_str(replacement)
+        if span.hi == span.lo {
+            if span.hi >= n {
+                break
+            }
+            let dec = std.text.decode_char(input, span.hi)
+            out.push_str(input[span.hi..(span.hi + dec.len)])
+            pos = span.hi + dec.len
+        } else {
+            pos = span.hi
+        }
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed { .. } => input.clone()
+    }
+}
+
+/// Collapse ASCII whitespace runs into single spaces and trim ends.
+pub fn collapse_whitespace(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let in_ws = true
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            if !in_ws {
+                out.push_byte(' ')
+                in_ws = true
+            }
+        } else {
+            out.push_byte(b)
+            in_ws = false
+        }
+        i += 1u64
+    }
+    let res = try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed { .. } => s.clone()
+    }
+    res.trim()
+}
+
+/// Trim matching leading/trailing single or double quotes.
+pub fn trim_quotes_owned(s: str) -> str {
+    let start: u64 = 0u64
+    let end = s.len()
+    while start < end && (s.byte(start) == '"' || s.byte(start) == '\'') {
+        start += 1u64
+    }
+    while end > start && (s.byte(end - 1u64) == '"' || s.byte(end - 1u64) == '\'') {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+priv fn fmt_fixed_1(v: f64) -> str {
+    let neg = v < 0.0
+    let abs_v = if neg { 0.0 - v } else { v }
+    let scaled = (abs_v * 10.0 + 0.5).to_u64()
+    let whole = scaled / 10u64
+    let frac = scaled % 10u64
+    let prefix = if neg { "-" } else { "" }
+    "$prefix$whole.$frac"
+}
+
+priv fn fmt_fixed_2(v: f64) -> str {
+    let neg = v < 0.0
+    let abs_v = if neg { 0.0 - v } else { v }
+    let scaled = (abs_v * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let prefix = if neg { "-" } else { "" }
+    if frac < 10u64 {
+        "$prefix$whole.0$frac"
+    } else {
+        "$prefix$whole.$frac"
+    }
+}
+
+priv fn format_recent_entry(
+    call: LoopToolCall,
+    edited_basenames: [str],
+    is_test_run: bool,
+    is_err: bool,
+    sig: Option<str>
+) -> str {
+    let parts: Vec<str> = []
+    parts.push(call.name.clone())
+
+    if call.command is .Some(cmd) {
+        let compact = collapse_whitespace(cmd)
+        let snippet = truncate_chars(compact, MAX_CMD_SNIPPET_CHARS)
+        if !snippet.is_empty() {
+            parts.push("cmd=`$snippet`")
+        }
+    } else if !edited_basenames.is_empty() {
+        let joined = std.text.join(edited_basenames.to_vec(), ",")
+        parts.push("files=[$joined]")
+    } else if !call.file_paths.is_empty() {
+        let bases: Vec<str> = []
+        let pi: u64 = 0u64
+        while pi < call.file_paths.len() && bases.len() < 4u64 {
+            if normalize_basename(call.file_paths[pi]) is .Some(b) {
+                bases.push(move b)
+            }
+            pi += 1u64
+        }
+        if !bases.is_empty() {
+            let joined = std.text.join(bases, ",")
+            parts.push("files=[$joined]")
+        }
+    } else if !call.args_summary.is_empty() {
+        let snippet = truncate_chars(call.args_summary, 48u64)
+        parts.push("args=`$snippet`")
+    }
+
+    if is_test_run {
+        parts.push("test")
+    }
+    if is_err {
+        if sig is .Some(s) {
+            parts.push("err#$s")
+        } else {
+            parts.push("err")
+        }
+    } else {
+        parts.push("ok")
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn truncate_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n {
+        if count >= max_chars {
+            let head = s[0u64..at]
+            return "$head..."
+        }
+        let dec = std.text.decode_char(s, at)
+        count += 1u64
+        at += dec.len
+    }
+    s.clone()
+}
+
+priv const ERR_PATTERN: str = "(?i)(?:error\\[E\\d+\\]|\\b(?:error|failed|failure|exception|panic|panicked|traceback|assertion|fatal|syntaxerror|typeerror|referenceerror|importerror|modulenotfounderror|cannot find|undefined|unresolved|segmentation fault)\\b|exited with code [1-9]\\d*|exit code [1-9]\\d*)"
+priv const HEX_ADDR_PATTERN: str = "0x[0-9a-fA-F]+"
+priv const WIN_PATH_PATTERN: str = "[A-Za-z]:\\\\[^\\s:'\"()\\[\\],;]+"
+priv const POSIX_PATH_PATTERN: str = "(?:/[A-Za-z0-9_.\\-@]+)+/?"
+priv const DIGITS_PATTERN: str = "\\d+"
+
+/// Compute a 10-hex-character SHA-256 prefix for the first error line in `text`,
+/// stripping memory addresses (`0x...`), digits, and absolute POSIX/Windows paths so
+/// identical recurring failures hash identically across runs.
+pub fn failure_signature(text: str) -> Option<str> {
+    let .Some(err_m) = compile_regex_opt(ERR_PATTERN) else {
+        return .None
+    }
+    let matched_line: Option<str> = .None
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line = text[start..end].clone()
+        if regex.is_match(err_m, line) {
+            matched_line = .Some(move line)
+            break
+        }
+    }
+    let .Some(line) = matched_line else {
+        return .None
+    }
+
+    let s1 = match compile_regex_opt(HEX_ADDR_PATTERN) {
+        .Some(m) => regex_replace_all(m, line, "<hex>")
+        .None => line
+    }
+    let s2 = match compile_regex_opt(WIN_PATH_PATTERN) {
+        .Some(m) => regex_replace_all(m, s1, "<path>")
+        .None => s1
+    }
+    let s3 = match compile_regex_opt(POSIX_PATH_PATTERN) {
+        .Some(m) => regex_replace_all(m, s2, "<path>")
+        .None => s2
+    }
+    let s4 = match compile_regex_opt(DIGITS_PATTERN) {
+        .Some(m) => regex_replace_all(m, s3, "<n>")
+        .None => s3
+    }
+    let normalized = std.text.ascii_lower_str(collapse_whitespace(s4))
+    if normalized.is_empty() {
+        return .None
+    }
+    let hex = std.enc.hex_32(std.crypto.sha256(normalized))
+    .Some(hex[0u64..10u64].clone())
+}

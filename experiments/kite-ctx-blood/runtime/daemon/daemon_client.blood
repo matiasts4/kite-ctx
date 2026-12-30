@@ -1,0 +1,157 @@
+namespace kite_ctx.runtime.daemon
+
+// Thin JSON-line loopback TCP RPC client for `kite-ctxd`.
+// Cross-platform Windows + Linux via `std.sys.Net` (no POSIX-only UDS).
+
+/// Format a loopback TCP endpoint string (`127.0.0.1:<port>`).
+pub fn format_loopback_endpoint(port: u16) -> str {
+    "127.0.0.1:$port"
+}
+
+/// Parse a loopback TCP endpoint string (`127.0.0.1:PORT`, `tcp://127.0.0.1:PORT`,
+/// `localhost:PORT`, or `[::1]:PORT`) into a `std.sys.SocketAddr`.
+pub fn parse_loopback_endpoint(endpoint: str) -> std.sys.SocketAddr fails { kite_ctx.core.CtxError } {
+    let trimmed = endpoint.trim()
+    let raw = if trimmed.starts_with("tcp://") {
+        trimmed[6u64..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    if raw.is_empty() {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "empty daemon endpoint" }
+    }
+    if raw.starts_with("localhost:") {
+        let port_s = raw[10u64..raw.len()].trim()
+        let port = std.bytes.parse_u64(port_s, 10u8, mut 0u64) catch {
+            _ => fail kite_ctx.core.CtxError.InvalidInput { message: "invalid port in endpoint: $endpoint" }
+        }
+        if port > 65535u64 {
+            fail kite_ctx.core.CtxError.InvalidInput { message: "port out of range in endpoint: $endpoint" }
+        }
+        return std.sys.SocketAddr.localhost(port.to_u16())
+    }
+    std.sys.SocketAddr.parse(raw) catch {
+        Malformed => fail kite_ctx.core.CtxError.InvalidInput { message: "invalid loopback endpoint: $endpoint" }
+    }
+}
+
+priv fn timeout_ms_to_timespec(timeout_ms: u64) -> Option<std.os.Timespec> {
+    if timeout_ms == 0u64 {
+        return .None
+    }
+    let secs = (timeout_ms / 1000u64).to_i64()
+    let nsec = ((timeout_ms % 1000u64) * 1_000_000u64).to_i64()
+    .Some(std.os.Timespec { sec: secs, nsec: nsec })
+}
+
+/// Send one `DaemonRequest` over an already-connected TCP socket and decode its response.
+pub fn send_request_on_fd(fd: std.os.Fd, mut reader: TcpLineReader, req: DaemonRequest) -> DaemonResponse needs { std.sys.Net } fails { kite_ctx.core.CtxError } {
+    let expected_id = req.id
+    let encoded = encode_request_json(req)
+    write_tcp_line(fd, encoded)?
+    let next = reader.next_line(fd)?
+    let .Some(line) = next else {
+        fail kite_ctx.core.CtxError.Io { message: "kite-ctxd closed connection before responding" }
+    }
+    let resp = decode_response_json(line)?
+    if resp.id != expected_id {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "daemon response id mismatch: expected $expected_id, got ${resp.id}" }
+    }
+    resp
+}
+
+/// Send a single framed RPC call to `endpoint` with an explicit request ID.
+pub fn call_with_id(endpoint: str, req_id: u64, method: str, params_json: str, timeout_ms: u64) -> DaemonResponse needs { std.sys.Net } fails { kite_ctx.core.CtxError } {
+    let addr = parse_loopback_endpoint(endpoint)?
+    let fd = std.sys.Net.connect(addr, timeout_ms_to_timespec(timeout_ms)) catch {
+        e => fail kite_ctx.core.CtxError.Io { message: "failed to connect to kite-ctxd at $endpoint: $e" }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let reader = TcpLineReader.new(DEFAULT_MAX_LINE_BYTES)
+    let req = DaemonRequest.new(req_id, method, params_json)
+    send_request_on_fd(fd, mut reader, req)?
+}
+
+/// Send a single framed RPC call to `endpoint` and return the decoded response.
+pub fn call(endpoint: str, method: str, params_json: str, timeout_ms: u64) -> DaemonResponse needs { std.sys.Net } fails { kite_ctx.core.CtxError } {
+    call_with_id(endpoint, 1u64, method, params_json, timeout_ms)?
+}
+
+/// Fail-open RPC probe returning `.None` when no daemon is listening at `endpoint`.
+pub fn call_if_running(endpoint: str, method: str, params_json: str, timeout_ms: u64) -> Option<DaemonResponse> needs { std.sys.Net } {
+    let resp = call(endpoint, method, params_json, timeout_ms) catch {
+        _ => return .None
+    }
+    .Some(move resp)
+}
+
+/// Send a lightweight `ping` health check to `endpoint`.
+pub fn ping(endpoint: str, timeout_ms: u64) -> DaemonResponse needs { std.sys.Net } fails { kite_ctx.core.CtxError } {
+    call(endpoint, METHOD_PING, "{}", timeout_ms)?
+}
+
+priv fn decode_status_response(resp: DaemonResponse) -> DaemonStatusSnapshot fails { kite_ctx.core.CtxError } {
+    if !resp.ok {
+        let msg = match resp.error {
+            .Some(e) => e.clone()
+            .None => "status RPC failed"
+        }
+        fail kite_ctx.core.CtxError.InvalidInput { message: move msg }
+    }
+    let .Some(result_json) = resp.result_json else {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "status RPC returned empty result" }
+    }
+    std.json.decode<DaemonStatusSnapshot>(result_json) catch {
+        std.json.Bad => fail kite_ctx.core.CtxError.Json { message: "failed to decode DaemonStatusSnapshot" }
+    }
+}
+
+/// Query the live `DaemonStatusSnapshot` from `endpoint`.
+pub fn status(endpoint: str, timeout_ms: u64) -> DaemonStatusSnapshot needs { std.sys.Net } fails { kite_ctx.core.CtxError } {
+    let resp = call(endpoint, METHOD_STATUS, "{}", timeout_ms)?
+    decode_status_response(resp)?
+}
+
+/// Fail-open status probe returning `.None` when no daemon is listening at `endpoint`.
+pub fn status_if_running(endpoint: str, timeout_ms: u64) -> Option<DaemonStatusSnapshot> needs { std.sys.Net } {
+    let .Some(resp) = call_if_running(endpoint, METHOD_STATUS, "{}", timeout_ms) else {
+        return .None
+    }
+    let snap = decode_status_response(resp) catch {
+        _ => return .None
+    }
+    .Some(move snap)
+}
+
+/// Invoke the `compress` RPC method against `endpoint`.
+pub fn compress(endpoint: str, text: str, min_bytes: u64, timeout_ms: u64) -> DaemonResponse needs { std.sys.Net } fails { kite_ctx.core.CtxError } {
+    let w = std.json.Writer.with_capacity(text.len() + 64u64)
+    w.begin_object()
+    w.key("text")
+    w.str(text)
+    w.key("min_bytes")
+    w.u64(min_bytes)
+    w.end_object()
+    let params = std.json.Writer.finish(move w)
+    call(endpoint, METHOD_COMPRESS, params, timeout_ms)?
+}
+
+/// Invoke the `graph_explore` RPC method against `endpoint`.
+pub fn graph_explore(endpoint: str, cwd: str, query: str, limit: u64, timeout_ms: u64) -> DaemonResponse needs { std.sys.Net } fails { kite_ctx.core.CtxError } {
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.key("cwd")
+    w.str(cwd)
+    w.key("query")
+    w.str(query)
+    w.key("limit")
+    w.u64(limit)
+    w.end_object()
+    let params = std.json.Writer.finish(move w)
+    call(endpoint, METHOD_GRAPH_EXPLORE, params, timeout_ms)?
+}
+
+/// Request graceful shutdown of the daemon listening at `endpoint`.
+pub fn shutdown(endpoint: str, timeout_ms: u64) -> DaemonResponse needs { std.sys.Net } fails { kite_ctx.core.CtxError } {
+    call(endpoint, METHOD_SHUTDOWN, "{}", timeout_ms)?
+}

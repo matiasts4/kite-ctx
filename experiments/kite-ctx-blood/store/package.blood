@@ -1,0 +1,11 @@
+Package {
+    name: "kite_ctx.store"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "kite_ctx.core" }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

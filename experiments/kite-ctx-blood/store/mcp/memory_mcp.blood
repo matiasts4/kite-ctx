@@ -1,0 +1,1936 @@
+namespace kite_ctx.store.mcp
+
+pub const MEMORY_MCP_PROTOCOL_VERSION: str = "2024-11-05"
+pub const MEMORY_MCP_SERVER_NAME: str = "kite-memory"
+pub const MEMORY_MCP_SERVER_VERSION: str = "0.1.0"
+pub const USER_SELECTED_AMBIGUOUS_REASON: str = "user_selected_after_ambiguous_project"
+
+priv fn mem_err_json(code: str, message: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("error", j_str(code))
+    o.push("message", j_str(message))
+    std.json.ObjectBuilder.finish(move o)
+}
+
+priv fn mem_ok(payload: std.json.Value) -> Result<std.json.Value, std.json.Value> {
+    .Ok(payload.clone())
+}
+
+priv fn mem_invalid(message: str) -> Result<std.json.Value, std.json.Value> {
+    .Err(mem_err_json("invalid_input", message))
+}
+
+priv fn mem_not_found(message: str) -> Result<std.json.Value, std.json.Value> {
+    .Err(mem_err_json("not_found", message))
+}
+
+priv fn mem_internal(message: str) -> Result<std.json.Value, std.json.Value> {
+    .Err(mem_err_json("internal_error", message))
+}
+
+priv fn opt_id_str(args: std.json.Value, keys: [str]) -> Option<str> {
+    for k in keys {
+        if j_get_opt(args, k) is .Some(v) {
+            if j_as_str(v) is .Some(s) {
+                let t = s.trim()
+                if !t.is_empty() {
+                    return .Some(move t)
+                }
+            }
+            if j_as_i64(v) is .Some(n) {
+                return .Some("${n}")
+            }
+        }
+    }
+    .None
+}
+
+priv fn effective_cwd_str(args: std.json.Value, default_cwd: str) -> str {
+    if j_opt_str(args, ["cwd", "directory"]) is .Some(raw) {
+        return move raw
+    }
+    default_cwd.trim()
+}
+
+priv fn resolve_project_key(args: std.json.Value, default_cwd: str) -> Option<str> {
+    if j_opt_str(args, ["project", "expected_project"]) is .Some(explicit) {
+        return .Some(slugify_simple(explicit))
+    }
+    let cwd = effective_cwd_str(args, default_cwd)
+    if cwd.is_empty() {
+        return .None
+    }
+    .Some(derive_repo_key(cwd))
+}
+
+priv fn is_project_known(mut db: bsqlite.Database, project_key: str) -> bool needs { std.sys.Fs } {
+    let sql = "SELECT 1 FROM pm_observations WHERE project_key = ?1 UNION ALL SELECT 1 FROM pm_sessions WHERE project_key = ?1 UNION ALL SELECT 1 FROM pm_prompts WHERE project_key = ?1 LIMIT 1"
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project_key)]
+    let rows_opt: Option<bsqlite.RowSet> = try {
+        .Some(db.query_params(sql, params.view_of())?)
+    } catch {
+        _ => .None
+    }
+    match rows_opt {
+        .Some(rows) => !rows.is_empty()
+        .None => false
+    }
+}
+
+priv fn next_change_seq(mut db: bsqlite.Database) -> i64 needs { std.sys.Clock, std.sys.Fs } {
+    let now = kite_ctx.store.now_unix_secs()
+    let rows_opt: Option<bsqlite.RowSet> = try {
+        .Some(db.query("SELECT value FROM pm_meta WHERE key = 'change_seq' LIMIT 1")?)
+    } catch {
+        _ => .None
+    }
+    let cur: i64 = match rows_opt {
+        .Some(rows) if !rows.is_empty() => {
+            try {
+                std.text.parse_i64(row_str(rows, 0u64, 0u64).trim())?
+            } catch {
+                _ => 0i64
+            }
+        }
+        _ => 0i64
+    }
+    let next = cur + 1i64
+    let sql = "INSERT OR REPLACE INTO pm_meta (key, value, updated_at) VALUES ('change_seq', ?1, ?2)"
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("${next}"), bsqlite.OwnedVal.Int(now)]
+    try {
+        let _ = db.exec_params(sql, params.view_of())?
+    } catch {
+        _ => {}
+    }
+    next
+}
+
+priv fn get_node_id(mut db: bsqlite.Database) -> str needs { std.sys.Fs } {
+    let rows_opt: Option<bsqlite.RowSet> = try {
+        .Some(db.query("SELECT value FROM pm_meta WHERE key = 'node_id' LIMIT 1")?)
+    } catch {
+        _ => .None
+    }
+    match rows_opt {
+        .Some(rows) if !rows.is_empty() => {
+            let v = row_str(rows, 0u64, 0u64)
+            if v.is_empty() { "local" } else { move v }
+        }
+        _ => "local"
+    }
+}
+
+priv fn obs_row_to_json(rows: bsqlite.RowSet, r: u64, full: bool) -> std.json.Value {
+    let id = row_i64(rows, r, 0u64)
+    let sync_id = row_str(rows, r, 1u64)
+    let project_key = row_str(rows, r, 2u64)
+    let scope = row_str(rows, r, 3u64)
+    let obs_type = row_str(rows, r, 4u64)
+    let topic_opt = row_opt_str(rows, r, 5u64)
+    let title = row_str(rows, r, 6u64)
+    let content = row_str(rows, r, 7u64)
+    let summary = row_str(rows, r, 8u64)
+    let source_kind = row_str(rows, r, 9u64)
+    let source_ref = row_str(rows, r, 10u64)
+    let pinned = row_i64(rows, r, 11u64) != 0i64
+    let status = row_str(rows, r, 12u64)
+    let review_after = row_opt_i64(rows, r, 13u64)
+    let revision_count = row_i64(rows, r, 14u64)
+    let created_at = row_i64(rows, r, 15u64)
+    let updated_at = row_i64(rows, r, 16u64)
+
+    let o = std.json.object()
+    o.push("id", j_i64(id))
+    o.push("sync_id", j_str(sync_id))
+    o.push("project_key", j_str(project_key))
+    o.push("type", j_str(obs_type))
+    o.push("topic_key", match topic_opt { .Some(t) => j_str(t), .None => j_null() })
+    o.push("title", j_str(title))
+    o.push("summary", j_str(summary))
+    o.push("pinned", j_bool(pinned))
+    o.push("status", j_str(status))
+    o.push("revisionCount", j_i64(revision_count))
+    o.push("revision_count", j_i64(revision_count))
+    o.push("updated_at", j_i64(updated_at))
+    if full {
+        o.push("scope", j_str(scope))
+        o.push("obs_type", j_str(obs_type))
+        o.push("content", j_str(content))
+        o.push("source_kind", j_str(source_kind))
+        o.push("source_ref", j_str(source_ref))
+        o.push("review_after", match review_after { .Some(ra) => j_i64(ra), .None => j_null() })
+        o.push("created_at", j_i64(created_at))
+    }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+priv fn obs_select_cols() -> str {
+    "id, sync_id, project_key, scope, obs_type, topic_key, title, content, summary, source_kind, source_ref, pinned, status, review_after, revision_count, created_at, updated_at"
+}
+
+priv fn query_opt(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Option<bsqlite.RowSet> needs { std.sys.Fs } {
+    try {
+        .Some(db.query_params(sql, params)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn query_opt_sql(mut db: bsqlite.Database, sql: str) -> Option<bsqlite.RowSet> needs { std.sys.Fs } {
+    try {
+        .Some(db.query(sql)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn fetch_obs_by_id(mut db: bsqlite.Database, id: i64) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let cols = obs_select_cols()
+    let sql = "SELECT ${cols} FROM pm_observations WHERE id = ?1 AND deleted_at IS NULL LIMIT 1"
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let rows = try {
+        db.query_params(sql, params.view_of())?
+    } catch {
+        _ => return .None
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(obs_row_to_json(rows, 0u64, true))
+}
+
+priv fn fetch_obs_project(mut db: bsqlite.Database, id: i64) -> Option<str> needs { std.sys.Fs } {
+    let sql = "SELECT project_key FROM pm_observations WHERE id = ?1 AND deleted_at IS NULL LIMIT 1"
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let rows = try {
+        db.query_params(sql, params.view_of())?
+    } catch {
+        _ => return .None
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(row_str(rows, 0u64, 0u64))
+}
+
+priv fn obs_summary_from_row(rows: bsqlite.RowSet, r: u64, now: i64) -> std.json.Value {
+    let status = row_str(rows, r, 12u64)
+    let review_after = row_opt_i64(rows, r, 13u64)
+    let needs_rev = kite_ctx.core.memory.is_observation_due(status, review_after, now)
+    let o = std.json.object()
+    o.push("id", j_i64(row_i64(rows, r, 0u64)))
+    o.push("sync_id", j_str(row_str(rows, r, 1u64)))
+    o.push("project_key", j_str(row_str(rows, r, 2u64)))
+    o.push("type", j_str(row_str(rows, r, 4u64)))
+    o.push("topic_key", match row_opt_str(rows, r, 5u64) { .Some(t) => j_str(t), .None => j_null() })
+    o.push("title", j_str(row_str(rows, r, 6u64)))
+    o.push("summary", j_str(row_str(rows, r, 8u64)))
+    o.push("pinned", j_bool(row_i64(rows, r, 11u64) != 0i64))
+    o.push("status", j_str(status))
+    o.push("needs_review", j_bool(needs_rev))
+    o.push("revision_count", j_i64(row_i64(rows, r, 14u64)))
+    o.push("updated_at", j_i64(row_i64(rows, r, 16u64)))
+    std.json.ObjectBuilder.finish(move o)
+}
+
+// ---------------------------------------------------------------------------
+// All 24 Memory MCP tool definitions
+// ---------------------------------------------------------------------------
+
+/// Return the complete MCP tool definitions for all 24 unified `mem_*` tools.
+/// Mirrors Rust `kite_ctx::memory_mcp::memory_mcp_tool_definitions`.
+pub fn memory_mcp_tool_definitions() -> Vec<std.json.Value> {
+    let rel_enum = "[\"supersedes\",\"fixes\",\"conflicts_with\",\"compatible\",\"related\",\"scoped\",\"not_conflict\"]"
+    [
+        j_parse_tool("{\"name\":\"mem_current_project\",\"description\":\"Resolve the canonical project key for a working directory (git_remote -> git_root -> dir_basename) with multi-repo ambiguity detection and recovery token issuance.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"cwd\":{\"type\":\"string\"},\"directory\":{\"type\":\"string\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_context\",\"description\":\"Retrieve a bounded project memory context digest (optionally including personal scope) plus recent session summaries.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"include_personal\":{\"type\":\"boolean\"},\"max_chars\":{\"type\":\"integer\"},\"sessions_limit\":{\"type\":\"integer\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_search\",\"description\":\"Search memory observations via FTS5 BM25 with LIKE fallback, scope/type/status filtering, and cross-project support.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"all_projects\":{\"type\":\"boolean\"},\"scope\":{\"type\":\"string\",\"enum\":[\"project\",\"personal\",\"global\"]},\"type\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"include_superseded\":{\"type\":\"boolean\"},\"match_mode\":{\"type\":\"string\",\"enum\":[\"all\",\"any\"]},\"response_format\":{\"type\":\"string\",\"enum\":[\"compact\",\"full\"]},\"limit\":{\"type\":\"integer\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_get_observation\",\"description\":\"Fetch full untruncated observation content, revision history, and relation edges by ID (scoped to project unless all_projects=true).\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\"},\"project\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"all_projects\":{\"type\":\"boolean\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_timeline\",\"description\":\"Return chronological observations immediately before and after a focus observation within its project (scoped to project unless all_projects=true).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"observation_id\":{\"type\":\"integer\"},\"id\":{\"type\":\"integer\"},\"project\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"all_projects\":{\"type\":\"boolean\"},\"before\":{\"type\":\"integer\"},\"after\":{\"type\":\"integer\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_list_projects\",\"description\":\"List all known projects in the unified memory store with observation, pinned, session, and prompt counts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"),
+        j_parse_tool("{\"name\":\"mem_doctor\",\"description\":\"Run read-only diagnostics on SQLite integrity, schema version, FTS5 index parity, pending judgments, overdue reviews, and sync cursor lag.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_save\",\"description\":\"Save or topic_key-upsert a secret-scrubbed, security-scanned memory observation and return any pending relation judgment candidates.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"title\"],\"properties\":{\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"observation\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\",\"enum\":[\"project\",\"personal\",\"global\"]},\"topic_key\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"},\"pinned\":{\"type\":\"boolean\"},\"status\":{\"type\":\"string\"},\"source_kind\":{\"type\":\"string\"},\"source_ref\":{\"type\":\"string\"},\"source_agent\":{\"type\":\"string\"},\"capture_prompt\":{},\"project_choice_reason\":{\"type\":\"string\"},\"recovery_token\":{\"type\":\"string\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_update\",\"description\":\"Update an existing observation in place while archiving the previous revision in version history.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\"},\"project\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"},\"topic_key\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\",\"enum\":[\"project\",\"personal\",\"global\"]},\"status\":{\"type\":\"string\"},\"pinned\":{\"type\":\"boolean\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_pin\",\"description\":\"Pin an observation so it stays prioritized in project context digests.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\"},\"project\":{\"type\":\"string\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_unpin\",\"description\":\"Remove the pinned flag from an observation.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\"},\"project\":{\"type\":\"string\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_suggest_topic_key\",\"description\":\"Suggest a stable topic_key for a new or evolving observation, reusing an existing active topic_key in the project when a close title match exists.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"title\"],\"properties\":{\"type\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_consolidate\",\"description\":\"Preview (default, zero writes) or atomically execute (confirm=true + matching fingerprint) consolidation of 2+ observations into one survivor with supersedes provenance.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"ids_to_delete\",\"new_title\",\"new_content\"],\"properties\":{\"ids_to_delete\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"new_title\":{\"type\":\"string\"},\"new_content\":{\"type\":\"string\"},\"expected_project\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"topic_key\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\",\"enum\":[\"project\",\"personal\",\"global\"]},\"pinned\":{\"type\":\"boolean\"},\"confirm\":{\"type\":\"boolean\"},\"fingerprint\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_judge\",\"description\":\"Record a confirmed relation verdict for a pending judgment (by rel-<hex> judgment_id or numeric ID), propagating supersedes status automatically.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"judgment_id\",\"relation\"],\"properties\":{\"judgment_id\":{\"type\":\"string\"},\"relation\":{\"type\":\"string\",\"enum\":${rel_enum}},\"reason\":{\"type\":\"string\"},\"evidence\":{\"type\":\"string\"},\"confidence\":{\"type\":\"number\"},\"session_id\":{\"type\":\"string\"},\"actor\":{\"type\":\"string\"},\"model_provenance\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_judge_many\",\"description\":\"Batch-judge multiple pending relation verdicts in order. Deprecated over tool-proxy bridges; prefer parallel singular mem_judge calls to avoid upstream HTTP 400 INVALID_ARGUMENT stream aborts.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"verdicts\"],\"properties\":{\"verdicts\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"judgment_id\",\"relation\"],\"properties\":{\"judgment_id\":{\"type\":\"string\"},\"relation\":{\"type\":\"string\",\"enum\":${rel_enum}},\"reason\":{\"type\":\"string\"},\"evidence\":{\"type\":\"string\"},\"confidence\":{\"type\":\"number\"},\"actor\":{\"type\":\"string\"},\"model_provenance\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"}}}},\"project\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_compare\",\"description\":\"Compare two observations in the same project and persist a confirmed relation with provenance, caching not_conflict and propagating supersedes.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"memory_id_a\",\"memory_id_b\",\"relation\"],\"properties\":{\"memory_id_a\":{\"type\":\"integer\"},\"memory_id_b\":{\"type\":\"integer\"},\"relation\":{\"type\":\"string\",\"enum\":${rel_enum}},\"confidence\":{\"type\":\"number\"},\"reasoning\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"actor\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_review\",\"description\":\"List observations due for lifecycle review (action='list') or mark a reviewed observation fresh again (action='mark_reviewed').\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"mark_reviewed\"]},\"project\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"observation_id\":{\"type\":\"integer\"},\"id\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_capture_passive\",\"description\":\"Passively extract deduplicated lesson observations from '## Key Learnings:' / '## Aprendizajes Clave:' sections in text.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"content\"],\"properties\":{\"content\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"},\"project_choice_reason\":{\"type\":\"string\"},\"recovery_token\":{\"type\":\"string\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_save_prompt\",\"description\":\"Persist a deduplicated, secret-scrubbed user or agent prompt for the resolved project and session.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"project_choice_reason\":{\"type\":\"string\"},\"recovery_token\":{\"type\":\"string\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_search_prompts\",\"description\":\"Search persisted prompts using FTS5 with LIKE fallback, optionally filtered by project and session_id.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_session_start\",\"description\":\"Register an active memory session after resolving the repository directory cleanly (fails closed on ambiguous multi-repo directories).\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"session_id\"],\"properties\":{\"session_id\":{\"type\":\"string\"},\"directory\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"agent_id\":{\"type\":\"string\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_session_summary\",\"description\":\"Persist a structured session closeout or pre-compaction summary for the resolved project.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"session_id\"],\"properties\":{\"session_id\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"agent_id\":{\"type\":\"string\"},\"project_choice_reason\":{\"type\":\"string\"},\"recovery_token\":{\"type\":\"string\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_session_end\",\"description\":\"Mark an existing memory session as ended with optional final summary.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"session_id\"],\"properties\":{\"session_id\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"}}}}"),
+        j_parse_tool("{\"name\":\"mem_session_finalize\",\"description\":\"Finalize an existing memory session with its immutable closeout summary.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"session_id\"],\"properties\":{\"session_id\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}}}}"),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Core write helpers
+// ---------------------------------------------------------------------------
+
+priv fn save_obs_internal(
+    mut db: bsqlite.Database,
+    project_key: str,
+    scope: str,
+    obs_type: str,
+    topic_key: Option<str>,
+    raw_title: str,
+    raw_content: str,
+    source_kind: str,
+    source_ref: str,
+    source_agent: Option<str>,
+    session_id: Option<str>,
+    pinned: bool,
+    status_opt: Option<str>,
+) -> Result<(std.json.Value, bool, Vec<i64>, Vec<std.json.Value>), std.json.Value> needs { std.sys.Clock, std.sys.Fs } {
+    let title_scan = kite_ctx.core.memory.scan_and_sanitize_memory_text(kite_ctx.core.memory.strip_private_tags(raw_title))
+    if title_scan.blocked {
+        return .Err(mem_err_json("invalid_input", "observation title blocked by memory security guard"))
+    }
+    let content_scan = kite_ctx.core.memory.scan_and_sanitize_memory_text(kite_ctx.core.memory.strip_private_tags(raw_content))
+    if content_scan.blocked {
+        return .Err(mem_err_json("invalid_input", "observation content blocked by memory security guard"))
+    }
+
+    let title = title_scan.sanitized_text.trim()
+    let content = content_scan.sanitized_text.trim()
+    let norm_scope = kite_ctx.core.memory.normalize_scope(scope)
+    let norm_type = kite_ctx.core.memory.normalize_obs_type(obs_type)
+    let norm_status = kite_ctx.core.memory.normalize_observation_status(status_opt)
+    let summary = kite_ctx.core.memory.build_summary(content)
+    let content_hash = kite_ctx.core.memory.compute_content_hash(title, content)
+    let now = kite_ctx.store.now_unix_secs()
+    let seq = next_change_seq(mut db)
+    let review_after = now + kite_ctx.core.memory.default_decay_secs(norm_type)
+    let pinned_int = if pinned { 1i64 } else { 0i64 }
+
+    // Topic-key upsert check
+    if topic_key is .Some(tk) {
+        let tk_trim = tk.trim()
+        if !tk_trim.is_empty() {
+            let find_sql = "SELECT id, revision_count, title, content FROM pm_observations WHERE project_key = ?1 AND topic_key = ?2 AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1"
+            let find_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project_key), bsqlite.OwnedVal.text(tk_trim)]
+            let found_opt: Option<bsqlite.RowSet> = try {
+                .Some(db.query_params(find_sql, find_params.view_of())?)
+            } catch {
+                _ => .None
+            }
+            if found_opt is .Some(rows) {
+                if !rows.is_empty() {
+                    let old_id = row_i64(rows, 0u64, 0u64)
+                    let old_rev = row_i64(rows, 0u64, 1u64)
+                    let old_title = row_str(rows, 0u64, 2u64)
+                    let old_content = row_str(rows, 0u64, 3u64)
+                    let ver_sql = "INSERT INTO pm_observation_versions (observation_id, revision, title, content, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)"
+                    let ver_params: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.Int(old_id),
+                        bsqlite.OwnedVal.Int(old_rev),
+                        bsqlite.OwnedVal.text(old_title),
+                        bsqlite.OwnedVal.text(old_content),
+                        bsqlite.OwnedVal.Int(now),
+                    ]
+                    try {
+                        let _ = db.exec_params(ver_sql, ver_params.view_of())?
+                    } catch {
+                        _ => {}
+                    }
+                    let new_rev = old_rev + 1i64
+                    let upd_sql = "UPDATE pm_observations SET scope = ?1, obs_type = ?2, title = ?3, content = ?4, summary = ?5, status = ?6, pinned = ?7, review_after = ?8, revision_count = ?9, updated_seq = ?10, content_hash = ?11, updated_at = ?12 WHERE id = ?13"
+                    let upd_params: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.text(norm_scope),
+                        bsqlite.OwnedVal.text(norm_type),
+                        bsqlite.OwnedVal.text(title),
+                        bsqlite.OwnedVal.text(content),
+                        bsqlite.OwnedVal.text(summary),
+                        bsqlite.OwnedVal.text(norm_status),
+                        bsqlite.OwnedVal.Int(pinned_int),
+                        bsqlite.OwnedVal.Int(review_after),
+                        bsqlite.OwnedVal.Int(new_rev),
+                        bsqlite.OwnedVal.Int(seq),
+                        bsqlite.OwnedVal.text(content_hash),
+                        bsqlite.OwnedVal.Int(now),
+                        bsqlite.OwnedVal.Int(old_id),
+                    ]
+                    try {
+                        let _ = db.exec_params(upd_sql, upd_params.view_of())?
+                    } catch {
+                        e => return .Err(mem_err_json("internal_error", bsqlite.error_text(e)))
+                    }
+                    let obs_json = match fetch_obs_by_id(mut db, old_id) {
+                        .Some(j) => j
+                        .None => j_null()
+                    }
+                    return .Ok((obs_json, false, [], []))
+                }
+            }
+        }
+    }
+
+    let sync_id = kite_ctx.core.memory.next_sync_id(project_key, topic_key, title, now, seq.to_u64())
+    let topic_val = match topic_key {
+        .Some(t) if !t.trim().is_empty() => bsqlite.OwnedVal.text(t.trim())
+        _ => bsqlite.OwnedVal.Null
+    }
+    let agent_val = match source_agent {
+        .Some(a) => bsqlite.OwnedVal.text(a)
+        .None => bsqlite.OwnedVal.Null
+    }
+    let sess_val = match session_id {
+        .Some(s) => bsqlite.OwnedVal.text(s)
+        .None => bsqlite.OwnedVal.Null
+    }
+    let ins_sql = "INSERT INTO pm_observations (sync_id, project_key, scope, obs_type, topic_key, title, content, summary, source_kind, source_ref, source_agent, session_id, pinned, status, review_after, revision_count, origin_node, updated_seq, content_hash, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, 'local', ?16, ?17, ?18, ?18)"
+    let ins_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(sync_id),
+        bsqlite.OwnedVal.text(project_key),
+        bsqlite.OwnedVal.text(norm_scope),
+        bsqlite.OwnedVal.text(norm_type),
+        topic_val,
+        bsqlite.OwnedVal.text(title),
+        bsqlite.OwnedVal.text(content),
+        bsqlite.OwnedVal.text(summary),
+        bsqlite.OwnedVal.text(source_kind),
+        bsqlite.OwnedVal.text(source_ref),
+        agent_val,
+        sess_val,
+        bsqlite.OwnedVal.Int(pinned_int),
+        bsqlite.OwnedVal.text(norm_status),
+        bsqlite.OwnedVal.Int(review_after),
+        bsqlite.OwnedVal.Int(seq),
+        bsqlite.OwnedVal.text(content_hash),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    try {
+        let _ = db.exec_params(ins_sql, ins_params.view_of())?
+    } catch {
+        e => return .Err(mem_err_json("internal_error", bsqlite.error_text(e)))
+    }
+
+    let id_sql = "SELECT id FROM pm_observations WHERE sync_id = ?1 LIMIT 1"
+    let id_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(sync_id)]
+    let id_rows = try {
+        db.query_params(id_sql, id_params.view_of())?
+    } catch {
+        e => return .Err(mem_err_json("internal_error", bsqlite.error_text(e)))
+    }
+    if id_rows.is_empty() {
+        return .Err(mem_err_json("internal_error", "failed to read inserted observation id"))
+    }
+    let new_id = row_i64(id_rows, 0u64, 0u64)
+
+    // Detect overlapping active observations in the same project for pending judgment proposals
+    let related_ids: Vec<i64> = []
+    let pending: Vec<std.json.Value> = []
+    let title_tokens = kite_ctx.core.memory.tokenize_fts_query(title)
+    if !title_tokens.is_empty() {
+        let lower_tokens: Vec<str> = []
+        let ti: u64 = 0u64
+        while ti < title_tokens.len() {
+            lower_tokens.push(std.text.ascii_lower_str(title_tokens[ti]))
+            ti += 1u64
+        }
+        let cand_sql = "SELECT id, title, summary FROM pm_observations WHERE project_key = ?1 AND id != ?2 AND status = 'active' AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 30"
+        let cand_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(project_key),
+            bsqlite.OwnedVal.Int(new_id),
+        ]
+        if query_opt(mut db, cand_sql, cand_params.view_of()) is .Some(crows) {
+            let ci: u64 = 0u64
+            let proposed: u64 = 0u64
+            while ci < crows.len() && proposed < 3u64 {
+                let target_id = row_i64(crows, ci, 0u64)
+                let target_title = row_str(crows, ci, 1u64)
+                let target_summary = row_str(crows, ci, 2u64)
+                let target_lower = std.text.ascii_lower_str(target_title)
+                let overlaps = false
+                let lj: u64 = 0u64
+                while lj < lower_tokens.len() {
+                    if target_lower.contains(lower_tokens[lj]) {
+                        overlaps = true
+                        break
+                    }
+                    lj += 1u64
+                }
+                if overlaps {
+                    proposed += 1u64
+                    related_ids.push(target_id)
+                    let rel_seq = next_change_seq(mut db)
+                    let rel_sync_id = kite_ctx.core.memory.next_relation_sync_id(new_id, target_id, "related", now, rel_seq.to_u64())
+                    let rel_sql = "INSERT OR IGNORE INTO pm_relations (source_id, target_id, relation, reason, evidence, confidence, judgment_status, sync_id, marked_by_actor, updated_seq, created_at, updated_at) VALUES (?1, ?2, 'related', 'lexical overlap on save', '', 0.6, 'proposed', ?3, 'system', ?4, ?5, ?5)"
+                    let rel_params: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.Int(new_id),
+                        bsqlite.OwnedVal.Int(target_id),
+                        bsqlite.OwnedVal.text(rel_sync_id),
+                        bsqlite.OwnedVal.Int(rel_seq),
+                        bsqlite.OwnedVal.Int(now),
+                    ]
+                    try {
+                        let _ = db.exec_params(rel_sql, rel_params.view_of())?
+                    } catch {
+                        _ => {}
+                    }
+                    let pj = std.json.object()
+                    pj.push("judgment_id", j_str(rel_sync_id))
+                    pj.push("sync_id", j_str(rel_sync_id))
+                    pj.push("source_id", j_i64(new_id))
+                    pj.push("target_id", j_i64(target_id))
+                    pj.push("relation", j_str("related"))
+                    pj.push("reason", j_str("lexical overlap on save"))
+                    pj.push("evidence", j_str(""))
+                    pj.push("confidence", j_f64(0.6))
+                    pj.push("judgment_status", j_str("proposed"))
+                    pj.push("source_title", j_str(title))
+                    pj.push("target_title", j_str(target_title))
+                    pj.push("target_summary", j_str(target_summary))
+                    pending.push(std.json.ObjectBuilder.finish(move pj))
+                }
+                ci += 1u64
+            }
+        }
+    }
+
+    let obs_json = match fetch_obs_by_id(mut db, new_id) {
+        .Some(j) => j
+        .None => j_null()
+    }
+    .Ok((obs_json, true, move related_ids, move pending))
+}
+
+priv fn save_prompt_internal(
+    mut db: bsqlite.Database,
+    project_key: str,
+    session_id: Option<str>,
+    role: str,
+    raw_content: str,
+) -> Result<std.json.Value, std.json.Value> needs { std.sys.Clock, std.sys.Fs } {
+    let clean = kite_ctx.core.memory.redact_sensitive_memory_text(kite_ctx.core.memory.strip_private_tags(raw_content)).trim()
+    let hash = kite_ctx.core.sha256_hex(clean)
+    let now = kite_ctx.store.now_unix_secs()
+
+    let dup_sql = "SELECT id, sync_id, project_key, session_id, role, content, content_hash, origin_node, created_at FROM pm_prompts WHERE project_key = ?1 AND content_hash = ?2 LIMIT 1"
+    let dup_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project_key), bsqlite.OwnedVal.text(hash)]
+    let dup_opt: Option<bsqlite.RowSet> = try {
+        .Some(db.query_params(dup_sql, dup_params.view_of())?)
+    } catch {
+        _ => .None
+    }
+    if dup_opt is .Some(drows) {
+        if !drows.is_empty() {
+            let p = std.json.object()
+            p.push("id", j_i64(row_i64(drows, 0u64, 0u64)))
+            p.push("sync_id", j_str(row_str(drows, 0u64, 1u64)))
+            p.push("project_key", j_str(row_str(drows, 0u64, 2u64)))
+            p.push("session_id", match row_opt_str(drows, 0u64, 3u64) { .Some(s) => j_str(s), .None => j_null() })
+            p.push("role", j_str(row_str(drows, 0u64, 4u64)))
+            p.push("content", j_str(row_str(drows, 0u64, 5u64)))
+            p.push("content_hash", j_str(row_str(drows, 0u64, 6u64)))
+            p.push("origin_node", j_str(row_str(drows, 0u64, 7u64)))
+            p.push("created_at", j_i64(row_i64(drows, 0u64, 8u64)))
+            return .Ok(std.json.ObjectBuilder.finish(move p))
+        }
+    }
+
+    let seq = next_change_seq(mut db)
+    let sync_id = kite_ctx.core.memory.next_prompt_sync_id(project_key, hash, now, seq.to_u64())
+    let sess_val = match session_id {
+        .Some(s) => bsqlite.OwnedVal.text(s)
+        .None => bsqlite.OwnedVal.Null
+    }
+    let ins_sql = "INSERT INTO pm_prompts (sync_id, project_key, session_id, role, content, content_hash, origin_node, updated_seq, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'local', ?7, ?8)"
+    let ins_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(sync_id),
+        bsqlite.OwnedVal.text(project_key),
+        sess_val,
+        bsqlite.OwnedVal.text(role),
+        bsqlite.OwnedVal.text(clean),
+        bsqlite.OwnedVal.text(hash),
+        bsqlite.OwnedVal.Int(seq),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    try {
+        let _ = db.exec_params(ins_sql, ins_params.view_of())?
+    } catch {
+        e => return .Err(mem_err_json("internal_error", bsqlite.error_text(e)))
+    }
+    let p = std.json.object()
+    p.push("sync_id", j_str(sync_id))
+    p.push("project_key", j_str(project_key))
+    p.push("session_id", match session_id { .Some(s) => j_str(s), .None => j_null() })
+    p.push("role", j_str(role))
+    p.push("content", j_str(clean))
+    p.push("content_hash", j_str(hash))
+    p.push("origin_node", j_str("local"))
+    p.push("created_at", j_i64(now))
+    .Ok(std.json.ObjectBuilder.finish(move p))
+}
+
+priv fn judge_single_relation(mut db: bsqlite.Database, args: std.json.Value, default_project: Option<str>, default_actor: Option<str>) -> Result<std.json.Value, std.json.Value> needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(jid) = opt_id_str(args, ["judgment_id", "id"]) else {
+        return mem_invalid("missing required 'judgment_id'")
+    }
+    let .Some(raw_rel) = j_opt_str(args, ["relation"]) else {
+        return mem_invalid("missing required string 'relation'")
+    }
+    let rel = try {
+        kite_ctx.core.memory.validate_relation_kind(raw_rel)?
+    } catch {
+        e => return mem_invalid("${e}")
+    }
+    let reason = match j_opt_str(args, ["reason"]) { .Some(r) => r, .None => "" }
+    let evidence = match j_opt_str(args, ["evidence"]) { .Some(ev) => ev, .None => "" }
+    let conf = match j_opt_f64(args, ["confidence"]) { .Some(c) => c, .None => 0.9 }
+    let actor = match j_opt_str(args, ["actor", "session_id"]) {
+        .Some(a) => a
+        .None => match default_actor { .Some(da) => da.clone(), .None => "agent" }
+    }
+    let model_prov = match j_opt_str(args, ["model_provenance", "model"]) {
+        .Some(m) => bsqlite.OwnedVal.text(m)
+        .None => bsqlite.OwnedVal.Null
+    }
+    let expected_project: Option<str> = match j_opt_str(args, ["project", "expected_project"]) {
+        .Some(p) => .Some(slugify_simple(p))
+        .None => default_project.clone()
+    }
+
+    let find_rows = try {
+        let num_opt: Option<i64> = try { .Some(std.text.parse_i64(jid)?) } catch { _ => .None }
+        match num_opt {
+            .Some(num_id) => {
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(num_id)]
+                db.query_params("SELECT id, source_id, target_id, sync_id FROM pm_relations WHERE id = ?1 LIMIT 1", p.view_of())?
+            }
+            .None => {
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(jid)]
+                db.query_params("SELECT id, source_id, target_id, sync_id FROM pm_relations WHERE sync_id = ?1 LIMIT 1", p.view_of())?
+            }
+        }
+    } catch {
+        e => return mem_internal(bsqlite.error_text(e))
+    }
+    if find_rows.is_empty() {
+        return mem_not_found("pending judgment '${jid}' not found")
+    }
+    let rel_id = row_i64(find_rows, 0u64, 0u64)
+    let source_id = row_i64(find_rows, 0u64, 1u64)
+    let target_id = row_i64(find_rows, 0u64, 2u64)
+    let sync_id = row_str(find_rows, 0u64, 3u64)
+
+    if expected_project is .Some(exp) {
+        if fetch_obs_project(mut db, source_id) is .Some(pk) {
+            if pk != exp {
+                return mem_invalid("judgment '${jid}' belongs to project '${pk}', not '${exp}'")
+            }
+        }
+    }
+
+    let now = kite_ctx.store.now_unix_secs()
+    let seq = next_change_seq(mut db)
+    let upd_sql = "UPDATE pm_relations SET relation = ?1, reason = ?2, evidence = ?3, confidence = ?4, judgment_status = 'confirmed', marked_by_actor = ?5, model_provenance = ?6, updated_seq = ?7, updated_at = ?8 WHERE id = ?9"
+    let upd_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(rel),
+        bsqlite.OwnedVal.text(reason),
+        bsqlite.OwnedVal.text(evidence),
+        bsqlite.OwnedVal.Real(conf),
+        bsqlite.OwnedVal.text(actor),
+        model_prov,
+        bsqlite.OwnedVal.Int(seq),
+        bsqlite.OwnedVal.Int(now),
+        bsqlite.OwnedVal.Int(rel_id),
+    ]
+    try {
+        let _ = db.exec_params(upd_sql, upd_params.view_of())?
+    } catch {
+        e => return mem_internal(bsqlite.error_text(e))
+    }
+
+    let target_superseded = false
+    if rel == "supersedes" {
+        let sup_sql = "UPDATE pm_observations SET status = 'superseded', updated_at = ?1, updated_seq = ?2 WHERE id = ?3"
+        let sup_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(seq), bsqlite.OwnedVal.Int(target_id)]
+        try {
+            let _ = db.exec_params(sup_sql, sup_params.view_of())?
+            target_superseded = true
+        } catch {
+            _ => {}
+        }
+    }
+
+    let out = std.json.object()
+    out.push("judgment_id", j_str(jid))
+    out.push("sync_id", j_str(sync_id))
+    out.push("applied", j_bool(true))
+    out.push("relation", j_str(rel))
+    out.push("source_id", j_i64(source_id))
+    out.push("target_id", j_i64(target_id))
+    out.push("target_superseded", j_bool(target_superseded))
+    out.push("message", j_str("judgment applied"))
+    mem_ok(std.json.ObjectBuilder.finish(move out))
+}
+
+priv fn verify_session_owner(mut db: bsqlite.Database, session_id: str, expected_project: str) -> Result<(), std.json.Value> needs { std.sys.Fs } {
+    let sql = "SELECT project_key FROM pm_sessions WHERE session_id = ?1 LIMIT 1"
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id)]
+    let rows_opt: Option<bsqlite.RowSet> = try {
+        .Some(db.query_params(sql, params.view_of())?)
+    } catch {
+        _ => .None
+    }
+    if rows_opt is .Some(rows) {
+        if !rows.is_empty() {
+            let owner = row_str(rows, 0u64, 0u64)
+            if owner != expected_project {
+                return .Err(mem_err_json("invalid_input", "session '${session_id}' belongs to project '${owner}', not '${expected_project}'"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn session_row_to_json(rows: bsqlite.RowSet, r: u64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("session_id", j_str(row_str(rows, r, 0u64)))
+    o.push("project_key", j_str(row_str(rows, r, 1u64)))
+    o.push("agent_id", match row_opt_str(rows, r, 2u64) { .Some(a) => j_str(a), .None => j_null() })
+    o.push("title", j_str(row_str(rows, r, 3u64)))
+    o.push("summary", j_str(row_str(rows, r, 4u64)))
+    o.push("status", j_str(row_str(rows, r, 5u64)))
+    o.push("origin_node", j_str(row_str(rows, r, 6u64)))
+    o.push("started_at", j_i64(row_i64(rows, r, 7u64)))
+    o.push("ended_at", j_i64(row_i64(rows, r, 8u64)))
+    std.json.ObjectBuilder.finish(move o)
+}
+
+priv fn fetch_session_json(mut db: bsqlite.Database, session_id: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let sql = "SELECT session_id, project_key, agent_id, title, summary, status, origin_node, started_at, ended_at FROM pm_sessions WHERE session_id = ?1 LIMIT 1"
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id)]
+    let rows = try {
+        db.query_params(sql, params.view_of())?
+    } catch {
+        _ => return .None
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(session_row_to_json(rows, 0u64))
+}
+
+priv fn extract_passive_bullets(content: str) -> Vec<str> {
+    let bullets: Vec<str> = []
+    let in_section = false
+    let lines = content.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        let lower = std.text.ascii_lower_str(trimmed)
+        if lower.starts_with("## key learnings") || lower.starts_with("## aprendizajes clave") {
+            in_section = true
+            continue
+        }
+        if in_section && lower.starts_with("## ") {
+            in_section = false
+            continue
+        }
+        if in_section {
+            if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+                let item = trimmed[2u64..trimmed.len()].trim()
+                if !item.is_empty() {
+                    bullets.push(move item)
+                }
+            }
+        }
+    }
+    move bullets
+}
+
+// ---------------------------------------------------------------------------
+// Tool call dispatcher (all 24 mem_* tools)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_memory_tool_call(
+    mut db: bsqlite.Database,
+    default_cwd: str,
+    name: str,
+    args: std.json.Value,
+) -> Option<Result<std.json.Value, std.json.Value>> needs { std.sys.Clock, std.sys.Fs } {
+    let now = kite_ctx.store.now_unix_secs()
+
+    let res: Result<std.json.Value, std.json.Value> = match name {
+        "mem_current_project" => {
+            let cwd = effective_cwd_str(args, default_cwd)
+            if cwd.is_empty() {
+                let o = std.json.object()
+                o.push("project", j_null())
+                o.push("project_source", j_str("none"))
+                o.push("project_path", j_null())
+                o.push("cwd", j_str(""))
+                o.push("available_projects", j_list([]))
+                o.push("recovery_token", j_null())
+                o.push("known_in_db", j_bool(false))
+                mem_ok(std.json.ObjectBuilder.finish(move o))
+            } else {
+                let pk = derive_repo_key(cwd)
+                let known = is_project_known(mut db, pk)
+                let o = std.json.object()
+                o.push("project", j_str(pk))
+                o.push("project_source", j_str("dir_basename"))
+                o.push("project_path", j_str(cwd))
+                o.push("cwd", j_str(cwd))
+                o.push("available_projects", j_list([]))
+                o.push("recovery_token", j_null())
+                o.push("known_in_db", j_bool(known))
+                mem_ok(std.json.ObjectBuilder.finish(move o))
+            }
+        }
+        "mem_context" => {
+            let include_personal = match j_opt_bool(args, ["include_personal"]) { .Some(b) => b, .None => false }
+            let max_chars = match j_opt_u64(args, ["max_chars"]) { .Some(n) => n, .None => 4000u64 }
+            let sessions_limit = match j_opt_u64(args, ["sessions_limit"]) { .Some(n) => n, .None => 5u64 }
+            let project = match resolve_project_key(args, default_cwd) { .Some(p) => p, .None => "" }
+            if project.is_empty() && !include_personal {
+                return .Some(mem_invalid("project could not be resolved; pass 'project' or a valid 'cwd'"))
+            }
+            let sql = if include_personal && !project.is_empty() {
+                "SELECT id, obs_type, title, summary, pinned, status, review_after FROM pm_observations WHERE (project_key = ?1 OR scope = 'personal') AND status IN ('active','needs_review') AND deleted_at IS NULL ORDER BY pinned DESC, updated_at DESC LIMIT 40"
+            } else if include_personal {
+                "SELECT id, obs_type, title, summary, pinned, status, review_after FROM pm_observations WHERE scope = 'personal' AND status IN ('active','needs_review') AND deleted_at IS NULL ORDER BY pinned DESC, updated_at DESC LIMIT 40"
+            } else {
+                "SELECT id, obs_type, title, summary, pinned, status, review_after FROM pm_observations WHERE project_key = ?1 AND status IN ('active','needs_review') AND deleted_at IS NULL ORDER BY pinned DESC, updated_at DESC LIMIT 40"
+            }
+            let rows_opt: Option<bsqlite.RowSet> = try {
+                if !project.is_empty() {
+                    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project)]
+                    .Some(db.query_params(sql, p.view_of())?)
+                } else {
+                    .Some(db.query(sql)?)
+                }
+            } catch {
+                e => return .Some(mem_internal(bsqlite.error_text(e)))
+            }
+            let lines: Vec<str> = []
+            let entry_count: u64 = 0u64
+            let needs_rev_count: u64 = 0u64
+            let chars_used: u64 = 0u64
+            if rows_opt is .Some(rows) {
+                let i: u64 = 0u64
+                while i < rows.len() {
+                    let oid = row_i64(rows, i, 0u64)
+                    let otype = row_str(rows, i, 1u64)
+                    let otitle = row_str(rows, i, 2u64)
+                    let osum = row_str(rows, i, 3u64)
+                    let opinned = row_i64(rows, i, 4u64) != 0i64
+                    let ostatus = row_str(rows, i, 5u64)
+                    let ora = row_opt_i64(rows, i, 6u64)
+                    if kite_ctx.core.memory.is_observation_due(ostatus, ora, now) {
+                        needs_rev_count += 1u64
+                    }
+                    let pin_tag = if opinned { "[pinned] " } else { "" }
+                    let entry = "- ${pin_tag}[${otype}] **${otitle}** (#${oid}): ${osum}"
+                    if chars_used + entry.len() > max_chars && entry_count > 0u64 {
+                        break
+                    }
+                    chars_used += entry.len() + 1u64
+                    lines.push(move entry)
+                    entry_count += 1u64
+                    i += 1u64
+                }
+            }
+            let md = std.text.join(lines, "\n")
+            let recent_sessions: Vec<std.json.Value> = []
+            if !project.is_empty() {
+                let ssql = "SELECT session_id, project_key, agent_id, title, summary, status, origin_node, started_at, ended_at FROM pm_sessions WHERE project_key = ?1 ORDER BY ended_at DESC LIMIT ?2"
+                let sparams: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project), bsqlite.OwnedVal.Int(sessions_limit.to_i64())]
+                let srows_opt: Option<bsqlite.RowSet> = try {
+                    .Some(db.query_params(ssql, sparams.view_of())?)
+                } catch {
+                    _ => .None
+                }
+                if srows_opt is .Some(srows) {
+                    let si: u64 = 0u64
+                    while si < srows.len() {
+                        recent_sessions.push(session_row_to_json(srows, si))
+                        si += 1u64
+                    }
+                }
+            }
+            let o = std.json.object()
+            o.push("project", j_str(project))
+            o.push("markdown", j_str(md))
+            o.push("entry_count", j_u64(entry_count))
+            o.push("needs_review_count", j_u64(needs_rev_count))
+            o.push("char_count", j_u64(md.len()))
+            o.push("recent_sessions", j_list(recent_sessions))
+            mem_ok(std.json.ObjectBuilder.finish(move o))
+        }
+        "mem_search" => {
+            let all_projects = match j_opt_bool(args, ["all_projects"]) { .Some(b) => b, .None => false }
+            let scope_opt = j_opt_str(args, ["scope"])
+            let project_opt = if all_projects {
+                j_opt_str(args, ["project"])
+            } else {
+                resolve_project_key(args, default_cwd)
+            }
+            let query_opt = j_opt_str(args, ["query"])
+            let type_opt = j_opt_str(args, ["type", "obs_type"])
+            let status_opt = j_opt_str(args, ["status"])
+            let match_mode = match j_opt_str(args, ["match_mode"]) { .Some(m) => m, .None => "all" }
+            let include_sup = match j_opt_bool(args, ["include_superseded"]) { .Some(b) => b, .None => false }
+            let limit = match j_opt_u64(args, ["limit"]) { .Some(l) => if l > 500u64 { 500u64 } else { l }, .None => 20u64 }
+            let response_format = match j_opt_str(args, ["response_format"]) { .Some(f) => f, .None => "compact" }
+            let is_full = std.text.eq_ignore_ascii_case(response_format, "full")
+
+            let cols = obs_select_cols()
+            let wheres: Vec<str> = ["o.deleted_at IS NULL"]
+            let params: Vec<bsqlite.OwnedVal> = []
+            let pidx: u64 = 1u64
+
+            if project_opt is .Some(pk) {
+                wheres.push("o.project_key = ?${pidx}")
+                params.push(bsqlite.OwnedVal.text(pk))
+                pidx += 1u64
+            }
+            if scope_opt is .Some(sc) {
+                wheres.push("o.scope = ?${pidx}")
+                params.push(bsqlite.OwnedVal.text(kite_ctx.core.memory.normalize_scope(sc)))
+                pidx += 1u64
+            }
+            if type_opt is .Some(tp) {
+                wheres.push("o.obs_type = ?${pidx}")
+                params.push(bsqlite.OwnedVal.text(kite_ctx.core.memory.normalize_obs_type(tp)))
+                pidx += 1u64
+            }
+            if status_opt is .Some(st) {
+                wheres.push("o.status = ?${pidx}")
+                params.push(bsqlite.OwnedVal.text(st))
+                pidx += 1u64
+            } else if !include_sup {
+                wheres.push("o.status != 'superseded'")
+            }
+
+            let rows_res: Result<bsqlite.RowSet, str> = match query_opt {
+                .Some(q) => {
+                    let fts_opt = kite_ctx.core.memory.build_fts_match_query_with_mode(q, match_mode)
+                    let fts_tried: Option<bsqlite.RowSet> = if fts_opt is .Some(fts_q) {
+                        let fwheres = wheres.clone()
+                        let fparams = params.clone()
+                        fwheres.push("pm_observations_fts MATCH ?${pidx}")
+                        fparams.push(bsqlite.OwnedVal.text(fts_q))
+                        let lp = pidx + 1u64
+                        fparams.push(bsqlite.OwnedVal.Int(limit.to_i64()))
+                        let wsql = std.text.join(fwheres, " AND ")
+                        let fsql = "SELECT o.id, o.sync_id, o.project_key, o.scope, o.obs_type, o.topic_key, o.title, o.content, o.summary, o.source_kind, o.source_ref, o.pinned, o.status, o.review_after, o.revision_count, o.created_at, o.updated_at FROM pm_observations_fts f JOIN pm_observations o ON o.id = f.rowid WHERE ${wsql} ORDER BY bm25(pm_observations_fts), o.pinned DESC, o.updated_at DESC LIMIT ?${lp}"
+                        try {
+                            .Some(db.query_params(fsql, fparams.view_of())?)
+                        } catch {
+                            _ => .None
+                        }
+                    } else {
+                        .None
+                    }
+                    match fts_tried {
+                        .Some(r) => .Ok(r)
+                        .None => {
+                            let esc = kite_ctx.core.memory.escape_like(q)
+                            let pattern = "%${esc}%"
+                            wheres.push("(o.title LIKE ?${pidx} ESCAPE '\\' OR o.content LIKE ?${pidx} ESCAPE '\\')")
+                            params.push(bsqlite.OwnedVal.text(pattern))
+                            let lp = pidx + 1u64
+                            params.push(bsqlite.OwnedVal.Int(limit.to_i64()))
+                            let wsql = std.text.join(wheres, " AND ")
+                            let lsql = "SELECT o.id, o.sync_id, o.project_key, o.scope, o.obs_type, o.topic_key, o.title, o.content, o.summary, o.source_kind, o.source_ref, o.pinned, o.status, o.review_after, o.revision_count, o.created_at, o.updated_at FROM pm_observations o WHERE ${wsql} ORDER BY o.pinned DESC, o.updated_at DESC LIMIT ?${lp}"
+                            try {
+                                .Ok(db.query_params(lsql, params.view_of())?)
+                            } catch {
+                                e => .Err(bsqlite.error_text(e))
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    params.push(bsqlite.OwnedVal.Int(limit.to_i64()))
+                    let wsql = std.text.join(wheres, " AND ")
+                    let sql = "SELECT o.id, o.sync_id, o.project_key, o.scope, o.obs_type, o.topic_key, o.title, o.content, o.summary, o.source_kind, o.source_ref, o.pinned, o.status, o.review_after, o.revision_count, o.created_at, o.updated_at FROM pm_observations o WHERE ${wsql} ORDER BY o.pinned DESC, o.updated_at DESC LIMIT ?${pidx}"
+                    try {
+                        .Ok(db.query_params(sql, params.view_of())?)
+                    } catch {
+                        e => .Err(bsqlite.error_text(e))
+                    }
+                }
+            }
+            let rows = match rows_res {
+                .Ok(r) => r
+                .Err(msg) => return .Some(mem_internal(msg))
+            }
+            let items: Vec<std.json.Value> = []
+            let i: u64 = 0u64
+            while i < rows.len() {
+                if is_full {
+                    items.push(obs_row_to_json(rows, i, true))
+                } else {
+                    items.push(obs_summary_from_row(rows, i, now))
+                }
+                i += 1u64
+            }
+            let count = items.len()
+            let o = std.json.object()
+            o.push("project", match project_opt { .Some(p) => j_str(p), .None => j_null() })
+            o.push("all_projects", j_bool(all_projects))
+            o.push("count", j_u64(count))
+            o.push("response_format", j_str(response_format))
+            o.push("results", j_list(items))
+            mem_ok(std.json.ObjectBuilder.finish(move o))
+        }
+        "mem_get_observation" => {
+            let .Some(id) = j_opt_i64(args, ["id", "observation_id"]) else {
+                return .Some(mem_invalid("missing required integer 'id'"))
+            }
+            let all_projects = match j_opt_bool(args, ["all_projects"]) { .Some(b) => b, .None => false }
+            let expected_project: Option<str> = if all_projects {
+                j_opt_str(args, ["project", "expected_project"])
+            } else {
+                let .Some(p) = resolve_project_key(args, default_cwd) else {
+                    return .Some(mem_invalid("project or cwd is required unless all_projects=true"))
+                }
+                .Some(move p)
+            }
+            let .Some(owner) = fetch_obs_project(mut db, id) else {
+                return .Some(mem_not_found("observation ${id} not found"))
+            }
+            if expected_project is .Some(exp) {
+                if owner != exp {
+                    return .Some(mem_invalid("observation ${id} belongs to project '${owner}', not '${exp}'"))
+                }
+            }
+            let .Some(obs_json) = fetch_obs_by_id(mut db, id) else {
+                return .Some(mem_not_found("observation ${id} not found"))
+            }
+            let versions: Vec<std.json.Value> = []
+            let vp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+            if query_opt(mut db, "SELECT id, revision, title, content, updated_at FROM pm_observation_versions WHERE observation_id = ?1 ORDER BY revision DESC", vp.view_of()) is .Some(vrows) {
+                let vi: u64 = 0u64
+                while vi < vrows.len() {
+                    let v = std.json.object()
+                    v.push("id", j_i64(row_i64(vrows, vi, 0u64)))
+                    v.push("revision", j_i64(row_i64(vrows, vi, 1u64)))
+                    v.push("title", j_str(row_str(vrows, vi, 2u64)))
+                    v.push("content", j_str(row_str(vrows, vi, 3u64)))
+                    v.push("updated_at", j_i64(row_i64(vrows, vi, 4u64)))
+                    versions.push(std.json.ObjectBuilder.finish(move v))
+                    vi += 1u64
+                }
+            }
+            let relations: Vec<std.json.Value> = []
+            let rp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+            if query_opt(mut db, "SELECT id, source_id, target_id, relation, reason, evidence, confidence, judgment_status FROM pm_relations WHERE source_id = ?1 OR target_id = ?1 ORDER BY updated_at DESC", rp.view_of()) is .Some(rrows) {
+                let ri: u64 = 0u64
+                while ri < rrows.len() {
+                    let r = std.json.object()
+                    r.push("id", j_i64(row_i64(rrows, ri, 0u64)))
+                    r.push("source_id", j_i64(row_i64(rrows, ri, 1u64)))
+                    r.push("target_id", j_i64(row_i64(rrows, ri, 2u64)))
+                    r.push("relation", j_str(row_str(rrows, ri, 3u64)))
+                    r.push("reason", j_str(row_str(rrows, ri, 4u64)))
+                    r.push("evidence", j_str(row_str(rrows, ri, 5u64)))
+                    r.push("confidence", j_f64(row_f64(rrows, ri, 6u64)))
+                    r.push("judgment_status", j_str(row_str(rrows, ri, 7u64)))
+                    relations.push(std.json.ObjectBuilder.finish(move r))
+                    ri += 1u64
+                }
+            }
+            let out = std.json.object()
+            out.push("observation", obs_json)
+            out.push("versions", j_list(versions))
+            out.push("relations", j_list(relations))
+            mem_ok(std.json.ObjectBuilder.finish(move out))
+        }
+        "mem_timeline" => {
+            let .Some(obs_id) = j_opt_i64(args, ["observation_id", "id"]) else {
+                return .Some(mem_invalid("missing required integer 'observation_id'"))
+            }
+            let all_projects = match j_opt_bool(args, ["all_projects"]) { .Some(b) => b, .None => false }
+            let expected_project: Option<str> = if all_projects {
+                j_opt_str(args, ["project", "expected_project"])
+            } else {
+                let .Some(p) = resolve_project_key(args, default_cwd) else {
+                    return .Some(mem_invalid("project or cwd is required unless all_projects=true"))
+                }
+                .Some(move p)
+            }
+            let before_n = match j_opt_u64(args, ["before"]) { .Some(n) => n, .None => 5u64 }
+            let after_n = match j_opt_u64(args, ["after"]) { .Some(n) => n, .None => 5u64 }
+            let .Some(owner) = fetch_obs_project(mut db, obs_id) else {
+                return .Some(mem_not_found("observation ${obs_id} not found"))
+            }
+            if expected_project is .Some(exp) {
+                if owner != exp {
+                    return .Some(mem_invalid("observation ${obs_id} belongs to project '${owner}', not '${exp}'"))
+                }
+            }
+            let cols = obs_select_cols()
+            let focus_rows = try {
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(obs_id)]
+                db.query_params("SELECT ${cols} FROM pm_observations WHERE id = ?1 LIMIT 1", p.view_of())?
+            } catch {
+                e => return .Some(mem_internal(bsqlite.error_text(e)))
+            }
+            let focus_json = obs_summary_from_row(focus_rows, 0u64, now)
+
+            let before_items: Vec<std.json.Value> = []
+            let bp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(owner), bsqlite.OwnedVal.Int(obs_id), bsqlite.OwnedVal.Int(before_n.to_i64())]
+            if query_opt(mut db, "SELECT ${cols} FROM pm_observations WHERE project_key = ?1 AND id < ?2 AND deleted_at IS NULL ORDER BY id DESC LIMIT ?3", bp.view_of()) is .Some(brows) {
+                let bi = brows.len()
+                while bi > 0u64 {
+                    bi -= 1u64
+                    before_items.push(obs_summary_from_row(brows, bi, now))
+                }
+            }
+
+            let after_items: Vec<std.json.Value> = []
+            let ap: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(owner), bsqlite.OwnedVal.Int(obs_id), bsqlite.OwnedVal.Int(after_n.to_i64())]
+            if query_opt(mut db, "SELECT ${cols} FROM pm_observations WHERE project_key = ?1 AND id > ?2 AND deleted_at IS NULL ORDER BY id ASC LIMIT ?3", ap.view_of()) is .Some(arows) {
+                let ai: u64 = 0u64
+                while ai < arows.len() {
+                    after_items.push(obs_summary_from_row(arows, ai, now))
+                    ai += 1u64
+                }
+            }
+
+            let tot_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(owner)]
+            let total: i64 = match query_opt(mut db, "SELECT COUNT(*) FROM pm_observations WHERE project_key = ?1 AND deleted_at IS NULL", tot_p.view_of()) {
+                .Some(tr) if !tr.is_empty() => row_i64(tr, 0u64, 0u64)
+                _ => 0i64
+            }
+
+            let out = std.json.object()
+            out.push("project_key", j_str(owner))
+            out.push("focus", focus_json)
+            out.push("before", j_list(before_items))
+            out.push("after", j_list(after_items))
+            out.push("total_in_project", j_i64(total))
+            mem_ok(std.json.ObjectBuilder.finish(move out))
+        }
+        "mem_list_projects" => {
+            let sql = "SELECT project_key, COUNT(*), SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), SUM(CASE WHEN pinned != 0 THEN 1 ELSE 0 END), MAX(updated_at) FROM pm_observations WHERE deleted_at IS NULL GROUP BY project_key ORDER BY MAX(updated_at) DESC"
+            let rows = try {
+                db.query(sql)?
+            } catch {
+                e => return .Some(mem_internal(bsqlite.error_text(e)))
+            }
+            let projects: Vec<std.json.Value> = []
+            let i: u64 = 0u64
+            while i < rows.len() {
+                let pk = row_str(rows, i, 0u64)
+                let sess_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(pk)]
+                let sess_count: i64 = match query_opt(mut db, "SELECT COUNT(*) FROM pm_sessions WHERE project_key = ?1", sess_p.view_of()) {
+                    .Some(sr) if !sr.is_empty() => row_i64(sr, 0u64, 0u64)
+                    _ => 0i64
+                }
+                let prm_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(pk)]
+                let prm_count: i64 = match query_opt(mut db, "SELECT COUNT(*) FROM pm_prompts WHERE project_key = ?1", prm_p.view_of()) {
+                    .Some(pr) if !pr.is_empty() => row_i64(pr, 0u64, 0u64)
+                    _ => 0i64
+                }
+                let p = std.json.object()
+                p.push("project_key", j_str(pk))
+                p.push("observation_count", j_i64(row_i64(rows, i, 1u64)))
+                p.push("active_count", j_i64(row_i64(rows, i, 2u64)))
+                p.push("pinned_count", j_i64(row_i64(rows, i, 3u64)))
+                p.push("session_count", j_i64(sess_count))
+                p.push("prompt_count", j_i64(prm_count))
+                p.push("last_updated_at", j_i64(row_i64(rows, i, 4u64)))
+                projects.push(std.json.ObjectBuilder.finish(move p))
+                i += 1u64
+            }
+            let count = projects.len()
+            let out = std.json.object()
+            out.push("count", j_u64(count))
+            out.push("projects", j_list(projects))
+            mem_ok(std.json.ObjectBuilder.finish(move out))
+        }
+        "mem_doctor" => {
+            let proj_opt = resolve_project_key(args, default_cwd)
+            let obs_count = match query_opt_sql(mut db, "SELECT COUNT(*) FROM pm_observations") {
+                .Some(r) => row_i64(r, 0u64, 0u64)
+                .None => 0i64
+            }
+            let fts_obs_count = match query_opt_sql(mut db, "SELECT COUNT(*) FROM pm_observations_fts") {
+                .Some(r) => row_i64(r, 0u64, 0u64)
+                .None => 0i64
+            }
+            let prm_count = match query_opt_sql(mut db, "SELECT COUNT(*) FROM pm_prompts") {
+                .Some(r) => row_i64(r, 0u64, 0u64)
+                .None => 0i64
+            }
+            let fts_prm_count = match query_opt_sql(mut db, "SELECT COUNT(*) FROM pm_prompts_fts") {
+                .Some(r) => row_i64(r, 0u64, 0u64)
+                .None => 0i64
+            }
+            let pending_count = match query_opt_sql(mut db, "SELECT COUNT(*) FROM pm_relations WHERE judgment_status = 'proposed'") {
+                .Some(r) => row_i64(r, 0u64, 0u64)
+                .None => 0i64
+            }
+            let overdue_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now)]
+            let overdue_count = match query_opt(mut db, "SELECT COUNT(*) FROM pm_observations WHERE deleted_at IS NULL AND (status = 'needs_review' OR (status = 'active' AND review_after IS NOT NULL AND review_after <= ?1))", overdue_params.view_of()) {
+                .Some(r) => row_i64(r, 0u64, 0u64)
+                .None => 0i64
+            }
+            let obs_fts_ok = obs_count == fts_obs_count
+            let prm_fts_ok = prm_count == fts_prm_count
+            let healthy = obs_fts_ok && prm_fts_ok
+            let checks: Vec<std.json.Value> = []
+            let c1 = std.json.object()
+            c1.push("name", j_str("obs_fts_parity"))
+            c1.push("status", j_str(if obs_fts_ok { "ok" } else { "error" }))
+            c1.push("detail", j_str("${obs_count}/${fts_obs_count}"))
+            checks.push(std.json.ObjectBuilder.finish(move c1))
+            let c2 = std.json.object()
+            c2.push("name", j_str("prompt_fts_parity"))
+            c2.push("status", j_str(if prm_fts_ok { "ok" } else { "error" }))
+            c2.push("detail", j_str("${prm_count}/${fts_prm_count}"))
+            checks.push(std.json.ObjectBuilder.finish(move c2))
+
+            let out = std.json.object()
+            out.push("healthy", j_bool(healthy))
+            out.push("schema_version", j_i64(kite_ctx.store.CURRENT_SCHEMA_VERSION))
+            out.push("node_id", j_str(get_node_id(mut db)))
+            out.push("project_key", match proj_opt { .Some(p) => j_str(p), .None => j_null() })
+            out.push("observation_count", j_i64(obs_count))
+            out.push("fts_observation_count", j_i64(fts_obs_count))
+            out.push("prompt_count", j_i64(prm_count))
+            out.push("fts_prompt_count", j_i64(fts_prm_count))
+            out.push("pending_judgment_count", j_i64(pending_count))
+            out.push("overdue_review_count", j_i64(overdue_count))
+            out.push("sync_cursor_lag", j_i64(0i64))
+            out.push("checks", j_list(checks))
+            mem_ok(std.json.ObjectBuilder.finish(move out))
+        }
+        "mem_save" => {
+            let scope = match j_opt_str(args, ["scope"]) { .Some(s) => s, .None => "project" }
+            let project_key = match resolve_project_key(args, default_cwd) {
+                .Some(p) => p
+                .None => if std.text.eq_ignore_ascii_case(scope, "personal") { "personal" } else {
+                    return .Some(mem_invalid("project or cwd is required"))
+                }
+            }
+            let title = match j_opt_str(args, ["title"]) { .Some(t) => t, .None => "" }
+            let content = match j_opt_str(args, ["content", "observation"]) { .Some(c) => c, .None => "" }
+            if title.is_empty() && content.is_empty() {
+                return .Some(mem_invalid("mem_save requires at least 'title' or 'content'"))
+            }
+            let obs_type = match j_opt_str(args, ["type", "obs_type"]) { .Some(t) => t, .None => "discovery" }
+            let topic_key = j_opt_str(args, ["topic_key"])
+            let source_kind = match j_opt_str(args, ["source_kind"]) { .Some(s) => s, .None => "mcp" }
+            let source_ref = match j_opt_str(args, ["source_ref"]) { .Some(s) => s, .None => "memory_mcp" }
+            let source_agent = j_opt_str(args, ["source_agent"])
+            let session_id = j_opt_str(args, ["session_id"])
+            let pinned = match j_opt_bool(args, ["pinned"]) { .Some(b) => b, .None => false }
+            let status_opt = j_opt_str(args, ["status"])
+
+            if j_opt_str(args, ["capture_prompt"]) is .Some(ptxt) {
+                let _ = save_prompt_internal(mut db, project_key, session_id, "user", ptxt)
+            }
+
+            match save_obs_internal(mut db, project_key, scope, obs_type, topic_key, title, content, source_kind, source_ref, source_agent, session_id, pinned, status_opt) {
+                .Ok(tuple) => {
+                    let obs_json = tuple.0
+                    let created = tuple.1
+                    let rel_ids = tuple.2
+                    let pending = tuple.3
+                    let judgment_req = !pending.is_empty()
+                    let rel_vals: Vec<std.json.Value> = []
+                    for rid in rel_ids {
+                        rel_vals.push(j_i64(rid))
+                    }
+                    let out = std.json.object()
+                    out.push("observation", obs_json)
+                    out.push("created", j_bool(created))
+                    out.push("project", j_str(project_key))
+                    out.push("candidate_related_ids", j_list(rel_vals))
+                    out.push("judgment_required", j_bool(judgment_req))
+                    out.push("candidates", j_list(pending.clone()))
+                    out.push("pending_judgments", j_list(pending))
+                    mem_ok(std.json.ObjectBuilder.finish(move out))
+                }
+                .Err(e) => .Err(e)
+            }
+        }
+        "mem_update" => {
+            let .Some(id) = j_opt_i64(args, ["id", "observation_id"]) else {
+                return .Some(mem_invalid("missing required integer 'id'"))
+            }
+            let cur_rows = try {
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+                db.query_params("SELECT project_key, scope, obs_type, topic_key, title, content, status, pinned, revision_count FROM pm_observations WHERE id = ?1 AND deleted_at IS NULL LIMIT 1", p.view_of())?
+            } catch {
+                e => return .Some(mem_internal(bsqlite.error_text(e)))
+            }
+            if cur_rows.is_empty() {
+                return .Some(mem_not_found("observation ${id} not found"))
+            }
+            let owner = row_str(cur_rows, 0u64, 0u64)
+            if j_opt_str(args, ["project", "expected_project"]) is .Some(exp) {
+                let exp_slug = slugify_simple(exp)
+                if owner != exp_slug {
+                    return .Some(mem_invalid("observation ${id} belongs to project '${owner}', not '${exp_slug}'"))
+                }
+            }
+            let old_title = row_str(cur_rows, 0u64, 4u64)
+            let old_content = row_str(cur_rows, 0u64, 5u64)
+            let old_rev = row_i64(cur_rows, 0u64, 8u64)
+
+            let vp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.Int(old_rev), bsqlite.OwnedVal.text(old_title), bsqlite.OwnedVal.text(old_content), bsqlite.OwnedVal.Int(now)]
+            try { let _ = db.exec_params("INSERT INTO pm_observation_versions (observation_id, revision, title, content, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)", vp.view_of())? } catch { _ => {} }
+
+            let new_scope = match j_opt_str(args, ["scope"]) { .Some(s) => kite_ctx.core.memory.normalize_scope(s), .None => row_str(cur_rows, 0u64, 1u64) }
+            let new_type = match j_opt_str(args, ["type", "obs_type"]) { .Some(t) => kite_ctx.core.memory.normalize_obs_type(t), .None => row_str(cur_rows, 0u64, 2u64) }
+            let new_topic = match j_opt_str(args, ["topic_key"]) {
+                .Some(tk) => bsqlite.OwnedVal.text(tk)
+                .None => match row_opt_str(cur_rows, 0u64, 3u64) { .Some(t) => bsqlite.OwnedVal.text(t), .None => bsqlite.OwnedVal.Null }
+            }
+            let new_title = match j_opt_str(args, ["title"]) { .Some(t) => kite_ctx.core.memory.redact_sensitive_memory_text(t), .None => old_title }
+            let new_content = match j_opt_str(args, ["content", "observation"]) { .Some(c) => kite_ctx.core.memory.redact_sensitive_memory_text(c), .None => old_content }
+            let new_status = match j_opt_str(args, ["status"]) { .Some(s) => kite_ctx.core.memory.normalize_observation_status(.Some(s)), .None => row_str(cur_rows, 0u64, 6u64) }
+            let new_pinned = match j_opt_bool(args, ["pinned"]) { .Some(b) => if b { 1i64 } else { 0i64 }, .None => row_i64(cur_rows, 0u64, 7u64) }
+            let new_summary = kite_ctx.core.memory.build_summary(new_content)
+            let new_hash = kite_ctx.core.memory.compute_content_hash(new_title, new_content)
+            let new_rev = old_rev + 1i64
+            let seq = next_change_seq(mut db)
+
+            let up: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(new_scope),
+                bsqlite.OwnedVal.text(new_type),
+                new_topic,
+                bsqlite.OwnedVal.text(new_title),
+                bsqlite.OwnedVal.text(new_content),
+                bsqlite.OwnedVal.text(new_summary),
+                bsqlite.OwnedVal.text(new_status),
+                bsqlite.OwnedVal.Int(new_pinned),
+                bsqlite.OwnedVal.Int(new_rev),
+                bsqlite.OwnedVal.Int(seq),
+                bsqlite.OwnedVal.text(new_hash),
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.Int(id),
+            ]
+            try {
+                let _ = db.exec_params("UPDATE pm_observations SET scope = ?1, obs_type = ?2, topic_key = ?3, title = ?4, content = ?5, summary = ?6, status = ?7, pinned = ?8, revision_count = ?9, updated_seq = ?10, content_hash = ?11, updated_at = ?12 WHERE id = ?13", up.view_of())?
+            } catch {
+                e => return .Some(mem_internal(bsqlite.error_text(e)))
+            }
+            let obs_json = match fetch_obs_by_id(mut db, id) { .Some(j) => j, .None => j_null() }
+            let out = std.json.object()
+            out.push("observation", obs_json)
+            mem_ok(std.json.ObjectBuilder.finish(move out))
+        }
+        "mem_pin" | "mem_unpin" => {
+            let .Some(id) = j_opt_i64(args, ["id", "observation_id"]) else {
+                return .Some(mem_invalid("missing required integer 'id'"))
+            }
+            let pin_val = name == "mem_pin"
+            let .Some(owner) = fetch_obs_project(mut db, id) else {
+                return .Some(mem_not_found("observation ${id} not found"))
+            }
+            if j_opt_str(args, ["project"]) is .Some(exp) {
+                let exp_slug = slugify_simple(exp)
+                if owner != exp_slug {
+                    return .Some(mem_invalid("observation ${id} belongs to project '${owner}', not '${exp_slug}'"))
+                }
+            }
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(if pin_val { 1i64 } else { 0i64 }), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(id)]
+            try {
+                let _ = db.exec_params("UPDATE pm_observations SET pinned = ?1, updated_at = ?2 WHERE id = ?3", p.view_of())?
+            } catch {
+                e => return .Some(mem_internal(bsqlite.error_text(e)))
+            }
+            let out = std.json.object()
+            out.push("id", j_i64(id))
+            out.push("pinned", j_bool(pin_val))
+            mem_ok(std.json.ObjectBuilder.finish(move out))
+        }
+        "mem_suggest_topic_key" => {
+            let .Some(title) = j_opt_str(args, ["title"]) else {
+                return .Some(mem_invalid("missing required string 'title'"))
+            }
+            let obs_type = match j_opt_str(args, ["type", "obs_type"]) { .Some(t) => kite_ctx.core.memory.normalize_obs_type(t), .None => "discovery" }
+            let project = match resolve_project_key(args, default_cwd) { .Some(p) => p, .None => "" }
+            let slug = slugify_simple(title)
+            let suggested = "${obs_type}/${slug}"
+            if !project.is_empty() {
+                if kite_ctx.core.memory.build_fts_match_query_with_mode(title, "all") is .Some(fq) {
+                    let qp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(fq), bsqlite.OwnedVal.text(project)]
+                    if query_opt(mut db, "SELECT o.topic_key FROM pm_observations_fts f JOIN pm_observations o ON o.id = f.rowid WHERE pm_observations_fts MATCH ?1 AND o.project_key = ?2 AND o.topic_key IS NOT NULL AND o.status = 'active' AND o.deleted_at IS NULL LIMIT 1", qp.view_of()) is .Some(rows) {
+                        if !rows.is_empty() {
+                            if row_opt_str(rows, 0u64, 0u64) is .Some(existing) {
+                                if !existing.is_empty() {
+                                    suggested = existing
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let out = std.json.object()
+            out.push("project", j_str(project))
+            out.push("type", j_str(obs_type))
+            out.push("topic_key", j_str(suggested))
+            mem_ok(std.json.ObjectBuilder.finish(move out))
+        }
+        "mem_consolidate" => {
+            let .Some(ids_val) = j_get_opt(args, "ids_to_delete") else {
+                return .Some(mem_invalid("missing required integer array 'ids_to_delete'"))
+            }
+            let raw_ids = j_list_items(ids_val)
+            let source_ids: Vec<i64> = []
+            for item in raw_ids {
+                if j_as_i64(item) is .Some(id) {
+                    source_ids.push(id)
+                }
+            }
+            if source_ids.len() < 2u64 {
+                return .Some(mem_invalid("mem_consolidate requires at least 2 distinct ids in 'ids_to_delete'"))
+            }
+            let .Some(new_title) = j_opt_str(args, ["new_title", "title"]) else {
+                return .Some(mem_invalid("missing required string 'new_title'"))
+            }
+            let .Some(new_content) = j_opt_str(args, ["new_content", "content"]) else {
+                return .Some(mem_invalid("missing required string 'new_content'"))
+            }
+            let .Some(project_key) = resolve_project_key(args, default_cwd) else {
+                return .Some(mem_invalid("missing 'expected_project' (and could not resolve from cwd)"))
+            }
+            let source_titles: Vec<str> = []
+            let fp_parts: Vec<str> = []
+            let i: u64 = 0u64
+            while i < source_ids.len() {
+                let sid = source_ids[i]
+                let qp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(sid)]
+                let rows = try {
+                    db.query_params("SELECT project_key, title, revision_count FROM pm_observations WHERE id = ?1 AND deleted_at IS NULL LIMIT 1", qp.view_of())?
+                } catch {
+                    e => return .Some(mem_internal(bsqlite.error_text(e)))
+                }
+                if rows.is_empty() {
+                    return .Some(mem_not_found("observation ${sid} not found"))
+                }
+                let owner = row_str(rows, 0u64, 0u64)
+                if owner != project_key {
+                    return .Some(mem_invalid("observation ${sid} belongs to project '${owner}', not '${project_key}'"))
+                }
+                let stitle = row_str(rows, 0u64, 1u64)
+                let srev = row_i64(rows, 0u64, 2u64)
+                source_titles.push(move stitle)
+                fp_parts.push("${sid}:${srev}")
+                i += 1u64
+            }
+            let fp_joined = std.text.join(fp_parts, ",")
+            let fp = kite_ctx.core.sha256_hex("${project_key}|${fp_joined}")
+            let confirm = match j_opt_bool(args, ["confirm"]) { .Some(b) => b, .None => false }
+            let supplied_fp = j_opt_str(args, ["fingerprint"])
+
+            if !confirm {
+                let out = std.json.object()
+                out.push("applied", j_bool(false))
+                out.push("drift_detected", j_bool(false))
+                out.push("fingerprint", j_str(fp))
+                out.push("source_titles", j_str_list(source_titles.view_of()))
+                out.push("preview_content", j_str(new_content))
+                out.push("message", j_str("preview only; pass confirm=true with matching fingerprint to commit"))
+                return .Some(mem_ok(std.json.ObjectBuilder.finish(move out)))
+            }
+            match supplied_fp {
+                .Some(sfp) if sfp == fp => {}
+                _ => {
+                    let out = std.json.object()
+                    out.push("applied", j_bool(false))
+                    out.push("drift_detected", j_bool(true))
+                    out.push("fingerprint", j_str(fp))
+                    out.push("message", j_str("fingerprint mismatch or missing; re-run preview"))
+                    return .Some(mem_ok(std.json.ObjectBuilder.finish(move out)))
+                }
+            }
+
+            let scope = match j_opt_str(args, ["scope"]) { .Some(s) => s, .None => "project" }
+            let obs_type = match j_opt_str(args, ["type", "obs_type"]) { .Some(t) => t, .None => "architecture" }
+            let topic_key = j_opt_str(args, ["topic_key"])
+            let pinned = match j_opt_bool(args, ["pinned"]) { .Some(b) => b, .None => false }
+            let session_id = j_opt_str(args, ["session_id"])
+
+            let survivor_res = save_obs_internal(mut db, project_key, scope, obs_type, topic_key, new_title, new_content, "consolidation", "mem_consolidate", .None, session_id, pinned, .Some("active"))
+            let .Ok(surv_tuple) = survivor_res else {
+                let .Err(e) = survivor_res else {
+                    return .Some(mem_internal("consolidation failed"))
+                }
+                return .Some(.Err(e))
+            }
+            let survivor_json = surv_tuple.0
+            let survivor_id = match j_opt_i64(survivor_json, ["id"]) { .Some(id) => id, .None => 0i64 }
+            let seq = next_change_seq(mut db)
+            let j: u64 = 0u64
+            while j < source_ids.len() {
+                let sid = source_ids[j]
+                let sup_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(seq), bsqlite.OwnedVal.Int(sid)]
+                try { let _ = db.exec_params("UPDATE pm_observations SET status = 'superseded', updated_at = ?1, updated_seq = ?2 WHERE id = ?3", sup_p.view_of())? } catch { _ => {} }
+                let rel_sync = kite_ctx.core.memory.next_relation_sync_id(survivor_id, sid, "supersedes", now, seq.to_u64() + j)
+                let rel_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(survivor_id), bsqlite.OwnedVal.Int(sid), bsqlite.OwnedVal.text(rel_sync), bsqlite.OwnedVal.Int(seq), bsqlite.OwnedVal.Int(now)]
+                try { let _ = db.exec_params("INSERT OR REPLACE INTO pm_relations (source_id, target_id, relation, reason, evidence, confidence, judgment_status, sync_id, marked_by_actor, updated_seq, created_at, updated_at) VALUES (?1, ?2, 'supersedes', 'consolidation', '', 1.0, 'confirmed', ?3, 'agent', ?4, ?5, ?5)", rel_p.view_of())? } catch { _ => {} }
+                j += 1u64
+            }
+            let out = std.json.object()
+            out.push("applied", j_bool(true))
+            out.push("drift_detected", j_bool(false))
+            out.push("fingerprint", j_str(fp))
+            out.push("survivorId", j_i64(survivor_id))
+            out.push("survivor_id", j_i64(survivor_id))
+            out.push("survivor", survivor_json)
+            out.push("message", j_str("consolidated cleanly"))
+            mem_ok(std.json.ObjectBuilder.finish(move out))
+        }
+        "mem_judge" => judge_single_relation(mut db, args, .None, .None)
+        "mem_judge_many" => {
+            let .Some(verdicts_val) = j_get_opt(args, "verdicts") else {
+                return .Some(mem_invalid("missing required array 'verdicts'"))
+            }
+            let verdicts = j_list_items(verdicts_val)
+            let def_proj = j_opt_str(args, ["project", "expected_project"])
+            let def_actor = j_opt_str(args, ["actor", "session_id"])
+            let results: Vec<std.json.Value> = []
+            let i: u64 = 0u64
+            while i < verdicts.len() {
+                match judge_single_relation(mut db, verdicts[i], def_proj, def_actor) {
+                    .Ok(r) => results.push(move r)
+                    .Err(e) => return .Some(.Err(e))
+                }
+                i += 1u64
+            }
+            let count = results.len()
+            let out = std.json.object()
+            out.push("count", j_u64(count))
+            out.push("results", j_list(results))
+            mem_ok(std.json.ObjectBuilder.finish(move out))
+        }
+        "mem_compare" => {
+            let .Some(id_a) = j_opt_i64(args, ["memory_id_a", "id_a"]) else {
+                return .Some(mem_invalid("missing required integer 'memory_id_a'"))
+            }
+            let .Some(id_b) = j_opt_i64(args, ["memory_id_b", "id_b"]) else {
+                return .Some(mem_invalid("missing required integer 'memory_id_b'"))
+            }
+            let .Some(raw_rel) = j_opt_str(args, ["relation"]) else {
+                return .Some(mem_invalid("missing required string 'relation'"))
+            }
+            let rel = try {
+                kite_ctx.core.memory.validate_relation_kind(raw_rel)?
+            } catch {
+                e => return .Some(mem_invalid("${e}"))
+            }
+            let .Some(owner_a) = fetch_obs_project(mut db, id_a) else {
+                return .Some(mem_not_found("observation ${id_a} not found"))
+            }
+            let .Some(owner_b) = fetch_obs_project(mut db, id_b) else {
+                return .Some(mem_not_found("observation ${id_b} not found"))
+            }
+            if owner_a != owner_b {
+                return .Some(mem_invalid("observations belong to different projects ('${owner_a}' vs '${owner_b}')"))
+            }
+            let conf = match j_opt_f64(args, ["confidence"]) { .Some(c) => c, .None => 0.9 }
+            let reasoning = match j_opt_str(args, ["reasoning", "reason"]) { .Some(r) => r, .None => "" }
+            let actor = match j_opt_str(args, ["actor"]) { .Some(a) => a, .None => "agent" }
+            let model_prov = match j_opt_str(args, ["model", "model_provenance"]) {
+                .Some(m) => bsqlite.OwnedVal.text(m)
+                .None => bsqlite.OwnedVal.Null
+            }
+            let seq = next_change_seq(mut db)
+            let sync_id = kite_ctx.core.memory.next_relation_sync_id(id_a, id_b, rel, now, seq.to_u64())
+            let sql = "INSERT OR REPLACE INTO pm_relations (source_id, target_id, relation, reason, evidence, confidence, judgment_status, sync_id, marked_by_actor, model_provenance, updated_seq, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, '', ?5, 'confirmed', ?6, ?7, ?8, ?9, ?10, ?10)"
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(id_a),
+                bsqlite.OwnedVal.Int(id_b),
+                bsqlite.OwnedVal.text(rel),
+                bsqlite.OwnedVal.text(reasoning),
+                bsqlite.OwnedVal.Real(conf),
+                bsqlite.OwnedVal.text(sync_id),
+                bsqlite.OwnedVal.text(actor),
+                model_prov,
+                bsqlite.OwnedVal.Int(seq),
+                bsqlite.OwnedVal.Int(now),
+            ]
+            try {
+                let _ = db.exec_params(sql, params.view_of())?
+            } catch {
+                e => return .Some(mem_internal(bsqlite.error_text(e)))
+            }
+            let target_superseded = false
+            if rel == "supersedes" {
+                let sp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(seq), bsqlite.OwnedVal.Int(id_b)]
+                try { let _ = db.exec_params("UPDATE pm_observations SET status = 'superseded', updated_at = ?1, updated_seq = ?2 WHERE id = ?3", sp.view_of())? } catch { _ => {} }
+                target_superseded = true
+            }
+            let out = std.json.object()
+            out.push("sync_id", j_str(sync_id))
+            out.push("relation", j_str(rel))
+            out.push("cached_not_conflict", j_bool(rel == "not_conflict"))
+            out.push("target_superseded", j_bool(target_superseded))
+            mem_ok(std.json.ObjectBuilder.finish(move out))
+        }
+        "mem_review" => {
+            let action = match j_opt_str(args, ["action"]) { .Some(a) => std.text.ascii_lower_str(a), .None => "list" }
+            if action == "list" {
+                let .Some(project) = resolve_project_key(args, default_cwd) else {
+                    return .Some(mem_invalid("mem_review action='list' requires 'project' or a valid 'cwd'"))
+                }
+                let limit = match j_opt_u64(args, ["limit"]) { .Some(l) => l, .None => 20u64 }
+                let cols = obs_select_cols()
+                let rp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(limit.to_i64())]
+                let rows = try {
+                    db.query_params("SELECT ${cols} FROM pm_observations WHERE project_key = ?1 AND deleted_at IS NULL AND (status = 'needs_review' OR (status = 'active' AND review_after IS NOT NULL AND review_after <= ?2)) ORDER BY updated_at ASC LIMIT ?3", rp.view_of())?
+                } catch {
+                    e => return .Some(mem_internal(bsqlite.error_text(e)))
+                }
+                let items: Vec<std.json.Value> = []
+                let i: u64 = 0u64
+                while i < rows.len() {
+                    items.push(obs_summary_from_row(rows, i, now))
+                    i += 1u64
+                }
+                let count = items.len()
+                let out = std.json.object()
+                out.push("action", j_str("list"))
+                out.push("project", j_str(project))
+                out.push("count", j_u64(count))
+                out.push("items", j_list(items))
+                mem_ok(std.json.ObjectBuilder.finish(move out))
+            } else if action == "mark_reviewed" {
+                let .Some(obs_id) = j_opt_i64(args, ["observation_id", "id"]) else {
+                    return .Some(mem_invalid("mem_review action='mark_reviewed' requires 'observation_id'"))
+                }
+                let .Some(owner) = fetch_obs_project(mut db, obs_id) else {
+                    return .Some(mem_not_found("observation ${obs_id} not found"))
+                }
+                if j_opt_str(args, ["project"]) is .Some(exp) {
+                    let exp_slug = slugify_simple(exp)
+                    if owner != exp_slug {
+                        return .Some(mem_invalid("observation ${obs_id} belongs to project '${owner}', not '${exp_slug}'"))
+                    }
+                }
+                let next_rev = now + (90i64 * kite_ctx.core.memory.DAY_SECS)
+                let up: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(next_rev), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(obs_id)]
+                try {
+                    let _ = db.exec_params("UPDATE pm_observations SET status = 'active', review_after = ?1, updated_at = ?2 WHERE id = ?3", up.view_of())?
+                } catch {
+                    e => return .Some(mem_internal(bsqlite.error_text(e)))
+                }
+                let out = std.json.object()
+                out.push("action", j_str("mark_reviewed"))
+                out.push("observation_id", j_i64(obs_id))
+                out.push("reviewed", j_bool(true))
+                mem_ok(std.json.ObjectBuilder.finish(move out))
+            } else {
+                mem_invalid("unknown mem_review action '${action}' (expected 'list' or 'mark_reviewed')")
+            }
+        }
+        "mem_capture_passive" => {
+            let .Some(content) = j_opt_str(args, ["content"]) else {
+                return .Some(mem_invalid("missing required string 'content'"))
+            }
+            let .Some(project) = resolve_project_key(args, default_cwd) else {
+                return .Some(mem_invalid("project or cwd is required"))
+            }
+            let source = match j_opt_str(args, ["source"]) { .Some(s) => s, .None => "memory_mcp" }
+            let session_id = j_opt_str(args, ["session_id"])
+            let bullets = extract_passive_bullets(content)
+            let saved_count: u64 = 0u64
+            let dedup_count: u64 = 0u64
+            let blocked_count: u64 = 0u64
+            let saved_ids: Vec<std.json.Value> = []
+
+            for b in bullets {
+                let title = kite_ctx.core.memory.clip_chars_with_ellipsis(b, 80u64)
+                let hash = kite_ctx.core.memory.compute_content_hash(title, b)
+                let dp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project), bsqlite.OwnedVal.text(hash)]
+                let dup_opt: Option<bsqlite.RowSet> = try {
+                    .Some(db.query_params("SELECT id FROM pm_observations WHERE project_key = ?1 AND content_hash = ?2 AND deleted_at IS NULL LIMIT 1", dp.view_of())?)
+                } catch {
+                    _ => .None
+                }
+                if dup_opt is .Some(drows) {
+                    if !drows.is_empty() {
+                        dedup_count += 1u64
+                        continue
+                    }
+                }
+                match save_obs_internal(mut db, project, "project", "lesson", .None, title, b, "passive", source, .None, session_id, false, .Some("active")) {
+                    .Ok(tuple) => {
+                        saved_count += 1u64
+                        if j_opt_i64(tuple.0, ["id"]) is .Some(nid) {
+                            saved_ids.push(j_i64(nid))
+                        }
+                    }
+                    .Err(_) => {
+                        blocked_count += 1u64
+                    }
+                }
+            }
+            let rep = std.json.object()
+            rep.push("extracted", j_u64(bullets.len()))
+            rep.push("saved", j_u64(saved_count))
+            rep.push("deduplicated", j_u64(dedup_count))
+            rep.push("skipped_blocked", j_u64(blocked_count))
+            rep.push("saved_ids", j_list(saved_ids))
+            let out = std.json.object()
+            out.push("project", j_str(project))
+            out.push("report", std.json.ObjectBuilder.finish(move rep))
+            mem_ok(std.json.ObjectBuilder.finish(move out))
+        }
+        "mem_save_prompt" => {
+            let .Some(content) = j_opt_str(args, ["content", "prompt"]) else {
+                return .Some(mem_invalid("missing required string 'content'"))
+            }
+            let .Some(project) = resolve_project_key(args, default_cwd) else {
+                return .Some(mem_invalid("project or cwd is required"))
+            }
+            let session_id = j_opt_str(args, ["session_id"])
+            let role = match j_opt_str(args, ["role"]) { .Some(r) => r, .None => "user" }
+            match save_prompt_internal(mut db, project, session_id, role, content) {
+                .Ok(pjson) => {
+                    let out = std.json.object()
+                    out.push("prompt", pjson)
+                    mem_ok(std.json.ObjectBuilder.finish(move out))
+                }
+                .Err(e) => .Err(e)
+            }
+        }
+        "mem_search_prompts" => {
+            let proj_opt = resolve_project_key(args, default_cwd)
+            let query_opt = j_opt_str(args, ["query"])
+            let sess_opt = j_opt_str(args, ["session_id"])
+            let limit = match j_opt_u64(args, ["limit"]) { .Some(l) => l, .None => 20u64 }
+            let wheres: Vec<str> = ["1=1"]
+            let params: Vec<bsqlite.OwnedVal> = []
+            let pidx: u64 = 1u64
+            if proj_opt is .Some(pk) {
+                wheres.push("p.project_key = ?${pidx}")
+                params.push(bsqlite.OwnedVal.text(pk))
+                pidx += 1u64
+            }
+            if sess_opt is .Some(sid) {
+                wheres.push("p.session_id = ?${pidx}")
+                params.push(bsqlite.OwnedVal.text(sid))
+                pidx += 1u64
+            }
+            let rows_res: Result<bsqlite.RowSet, str> = match query_opt {
+                .Some(q) => {
+                    let esc = kite_ctx.core.memory.escape_like(q)
+                    let pattern = "%${esc}%"
+                    wheres.push("p.content LIKE ?${pidx} ESCAPE '\\'")
+                    params.push(bsqlite.OwnedVal.text(pattern))
+                    let lp = pidx + 1u64
+                    params.push(bsqlite.OwnedVal.Int(limit.to_i64()))
+                    let wsql = std.text.join(wheres, " AND ")
+                    try {
+                        .Ok(db.query_params("SELECT p.id, p.sync_id, p.project_key, p.session_id, p.role, p.content, p.content_hash, p.origin_node, p.created_at FROM pm_prompts p WHERE ${wsql} ORDER BY p.created_at DESC LIMIT ?${lp}", params.view_of())?)
+                    } catch {
+                        e => .Err(bsqlite.error_text(e))
+                    }
+                }
+                .None => {
+                    params.push(bsqlite.OwnedVal.Int(limit.to_i64()))
+                    let wsql = std.text.join(wheres, " AND ")
+                    try {
+                        .Ok(db.query_params("SELECT p.id, p.sync_id, p.project_key, p.session_id, p.role, p.content, p.content_hash, p.origin_node, p.created_at FROM pm_prompts p WHERE ${wsql} ORDER BY p.created_at DESC LIMIT ?${pidx}", params.view_of())?)
+                    } catch {
+                        e => .Err(bsqlite.error_text(e))
+                    }
+                }
+            }
+            let rows = match rows_res { .Ok(r) => r, .Err(m) => return .Some(mem_internal(m)) }
+            let items: Vec<std.json.Value> = []
+            let i: u64 = 0u64
+            while i < rows.len() {
+                let p = std.json.object()
+                p.push("id", j_i64(row_i64(rows, i, 0u64)))
+                p.push("sync_id", j_str(row_str(rows, i, 1u64)))
+                p.push("project_key", j_str(row_str(rows, i, 2u64)))
+                p.push("session_id", match row_opt_str(rows, i, 3u64) { .Some(s) => j_str(s), .None => j_null() })
+                p.push("role", j_str(row_str(rows, i, 4u64)))
+                p.push("content", j_str(row_str(rows, i, 5u64)))
+                p.push("content_hash", j_str(row_str(rows, i, 6u64)))
+                p.push("origin_node", j_str(row_str(rows, i, 7u64)))
+                p.push("created_at", j_i64(row_i64(rows, i, 8u64)))
+                items.push(std.json.ObjectBuilder.finish(move p))
+                i += 1u64
+            }
+            let count = items.len()
+            let out = std.json.object()
+            out.push("project", match proj_opt { .Some(p) => j_str(p), .None => j_null() })
+            out.push("count", j_u64(count))
+            out.push("prompts", j_list(items))
+            mem_ok(std.json.ObjectBuilder.finish(move out))
+        }
+        "mem_session_start" => {
+            let .Some(session_id) = j_opt_str(args, ["session_id"]) else {
+                return .Some(mem_invalid("missing required string 'session_id'"))
+            }
+            let cwd = effective_cwd_str(args, default_cwd)
+            if cwd.is_empty() {
+                return .Some(mem_invalid("mem_session_start requires 'directory' or 'cwd'"))
+            }
+            let project = derive_repo_key(cwd)
+            let title = match j_opt_str(args, ["title"]) { .Some(t) => t, .None => "Session ${session_id}" }
+            let agent_val = match j_opt_str(args, ["agent_id"]) { .Some(a) => bsqlite.OwnedVal.text(a), .None => bsqlite.OwnedVal.Null }
+            let seq = next_change_seq(mut db)
+            let sp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id), bsqlite.OwnedVal.text(project), agent_val, bsqlite.OwnedVal.text(title), bsqlite.OwnedVal.Int(seq), bsqlite.OwnedVal.Int(now)]
+            try {
+                let _ = db.exec_params("INSERT OR REPLACE INTO pm_sessions (session_id, project_key, agent_id, title, summary, status, origin_node, updated_seq, started_at, ended_at) VALUES (?1, ?2, ?3, ?4, '', 'active', 'local', ?5, ?6, ?6)", sp.view_of())?
+            } catch {
+                e => return .Some(mem_internal(bsqlite.error_text(e)))
+            }
+            let sjson = match fetch_session_json(mut db, session_id) { .Some(j) => j, .None => j_null() }
+            let out = std.json.object()
+            out.push("session", sjson)
+            out.push("project_source", j_str("dir_basename"))
+            mem_ok(std.json.ObjectBuilder.finish(move out))
+        }
+        "mem_session_summary" => {
+            let .Some(session_id) = j_opt_str(args, ["session_id"]) else {
+                return .Some(mem_invalid("missing required string 'session_id'"))
+            }
+            let .Some(content) = j_opt_str(args, ["content", "summary"]) else {
+                return .Some(mem_invalid("missing required string 'content'"))
+            }
+            let .Some(project) = resolve_project_key(args, default_cwd) else {
+                return .Some(mem_invalid("project or cwd is required"))
+            }
+            let title = match j_opt_str(args, ["title"]) { .Some(t) => t, .None => "Session Summary" }
+            let agent_val = match j_opt_str(args, ["agent_id"]) { .Some(a) => bsqlite.OwnedVal.text(a), .None => bsqlite.OwnedVal.Null }
+            let clean = kite_ctx.core.memory.redact_sensitive_memory_text(content)
+            let seq = next_change_seq(mut db)
+            let sp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id), bsqlite.OwnedVal.text(project), agent_val, bsqlite.OwnedVal.text(title), bsqlite.OwnedVal.text(clean), bsqlite.OwnedVal.Int(seq), bsqlite.OwnedVal.Int(now)]
+            try {
+                let _ = db.exec_params("INSERT OR REPLACE INTO pm_sessions (session_id, project_key, agent_id, title, summary, status, origin_node, updated_seq, started_at, ended_at) VALUES (?1, ?2, ?3, ?4, ?5, 'active', 'local', ?6, ?7, ?7)", sp.view_of())?
+            } catch {
+                e => return .Some(mem_internal(bsqlite.error_text(e)))
+            }
+            let sjson = match fetch_session_json(mut db, session_id) { .Some(j) => j, .None => j_null() }
+            let out = std.json.object()
+            out.push("session", sjson)
+            mem_ok(std.json.ObjectBuilder.finish(move out))
+        }
+        "mem_session_end" | "mem_session_finalize" => {
+            let .Some(session_id) = j_opt_str(args, ["session_id"]) else {
+                return .Some(mem_invalid("missing required string 'session_id'"))
+            }
+            if j_opt_str(args, ["project"]) is .Some(exp) {
+                if verify_session_owner(mut db, session_id, slugify_simple(exp)) is .Err(e) {
+                    return .Some(.Err(e))
+                }
+            }
+            let .Some(existing) = fetch_session_json(mut db, session_id) else {
+                return .Some(mem_not_found("session '${session_id}' not found"))
+            }
+            let new_status = if name == "mem_session_finalize" { "finalized" } else { "ended" }
+            let new_title = match j_opt_str(args, ["title"]) { .Some(t) => t, .None => match j_opt_str(existing, ["title"]) { .Some(et) => et, .None => "Session" } }
+            let new_summary = match j_opt_str(args, ["summary", "content"]) { .Some(s) => kite_ctx.core.memory.redact_sensitive_memory_text(s), .None => match j_opt_str(existing, ["summary"]) { .Some(es) => es, .None => "" } }
+            let seq = next_change_seq(mut db)
+            let up: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(new_title), bsqlite.OwnedVal.text(new_summary), bsqlite.OwnedVal.text(new_status), bsqlite.OwnedVal.Int(seq), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(session_id)]
+            try {
+                let _ = db.exec_params("UPDATE pm_sessions SET title = ?1, summary = ?2, status = ?3, updated_seq = ?4, ended_at = ?5 WHERE session_id = ?6", up.view_of())?
+            } catch {
+                e => return .Some(mem_internal(bsqlite.error_text(e)))
+            }
+            let sjson = match fetch_session_json(mut db, session_id) { .Some(j) => j, .None => j_null() }
+            let out = std.json.object()
+            out.push("session", sjson)
+            mem_ok(std.json.ObjectBuilder.finish(move out))
+        }
+        _ => return .None
+    }
+
+    .Some(res)
+}
+
+/// Dispatch a single JSON-RPC 2.0 MCP request for `kite-memory` directly against `bsqlite.Database`.
+/// Returns `.None` for notifications that do not expect a response.
+/// Mirrors Rust `kite_ctx::memory_mcp::handle_memory_mcp_request`.
+pub fn handle_memory_mcp_request(
+    mut db: bsqlite.Database,
+    default_cwd: str,
+    req: std.json.Value,
+) -> Option<std.json.Value> needs { std.sys.Clock, std.sys.Fs } {
+    if !j_is_object(req) {
+        return .Some(jsonrpc_error(j_null(), -32600i64, "Invalid Request: expected JSON object"))
+    }
+    let id_opt = j_get_opt(req, "id")
+    let .Some(method) = j_opt_str(req, ["method"]) else {
+        return match id_opt {
+            .Some(id) if !j_is_null(id) => .Some(jsonrpc_error(id, -32600i64, "Invalid Request: missing string 'method'"))
+            _ => .None
+        }
+    }
+    if method == "notifications/initialized" || method.starts_with("notifications/") {
+        return .None
+    }
+    let .Some(id) = id_opt else {
+        return .None
+    }
+    if j_is_null(id) {
+        return .None
+    }
+    let params = match j_get_opt(req, "params") {
+        .Some(p) => p
+        .None => {
+            let o = std.json.object()
+            std.json.ObjectBuilder.finish(move o)
+        }
+    }
+
+    match method {
+        "initialize" => {
+            let tools_cap = std.json.object()
+            tools_cap.push("listChanged", j_bool(false))
+            let caps = std.json.object()
+            caps.push("tools", std.json.ObjectBuilder.finish(move tools_cap))
+            let info = std.json.object()
+            info.push("name", j_str(MEMORY_MCP_SERVER_NAME))
+            info.push("version", j_str(MEMORY_MCP_SERVER_VERSION))
+            let res = std.json.object()
+            res.push("protocolVersion", j_str(MEMORY_MCP_PROTOCOL_VERSION))
+            res.push("capabilities", std.json.ObjectBuilder.finish(move caps))
+            res.push("serverInfo", std.json.ObjectBuilder.finish(move info))
+            .Some(jsonrpc_ok(id, std.json.ObjectBuilder.finish(move res)))
+        }
+        "ping" => {
+            let empty = std.json.object()
+            .Some(jsonrpc_ok(id, std.json.ObjectBuilder.finish(move empty)))
+        }
+        "tools/list" => {
+            let res = std.json.object()
+            res.push("tools", j_list(memory_mcp_tool_definitions()))
+            .Some(jsonrpc_ok(id, std.json.ObjectBuilder.finish(move res)))
+        }
+        "tools/call" => {
+            let .Some(tool_name) = j_opt_str(params, ["name"]) else {
+                return .Some(jsonrpc_error(id, -32602i64, "Invalid params: missing tool 'name'"))
+            }
+            let args = match j_get_opt(params, "arguments") {
+                .Some(a) => a
+                .None => {
+                    let o = std.json.object()
+                    std.json.ObjectBuilder.finish(move o)
+                }
+            }
+            if !j_is_object(args) {
+                return .Some(jsonrpc_error(id, -32602i64, "Invalid params: 'arguments' must be a JSON object"))
+            }
+            match dispatch_memory_tool_call(mut db, default_cwd, tool_name, args) {
+                .Some(r) => match r {
+                    .Ok(payload) => .Some(jsonrpc_ok(id, mcp_structured_result(payload, false)))
+                    .Err(err_payload) => .Some(jsonrpc_ok(id, mcp_structured_result(err_payload, true)))
+                }
+                .None => .Some(jsonrpc_error(id, -32602i64, "Unknown tool: ${tool_name}"))
+            }
+        }
+        other => .Some(jsonrpc_error(id, -32601i64, "Method not found: ${other}"))
+    }
+}

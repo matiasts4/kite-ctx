@@ -1,0 +1,257 @@
+namespace kite_ctx.runtime.daemon
+
+test "daemon_request_response_roundtrip" {
+    let req = DaemonRequest.new(42u64, METHOD_COMPRESS, "{\"text\":\"hello\",\"min_bytes\":128}")
+    let enc_req = encode_request_json(req)
+    let dec_req = decode_request_json(enc_req)?
+    assert dec_req.id == 42u64
+    assert dec_req.protocol_version == DAEMON_PROTOCOL_VERSION
+    assert dec_req.method == METHOD_COMPRESS
+    assert dec_req.params_json.contains("hello")
+
+    let resp = DaemonResponse.ok(42u64, 150u64, "{\"pong\":true}")
+    let enc_resp = encode_response_json(resp)
+    let dec_resp = decode_response_json(enc_resp)?
+    assert dec_resp.id == 42u64
+    assert dec_resp.ok
+    assert dec_resp.elapsed_us == 150u64
+    assert dec_resp.result_json is .Some(_)
+    assert dec_resp.error is .None
+
+    let err_resp = DaemonResponse.err(7u64, 5u64, "boom")
+    let dec_err = decode_response_json(encode_response_json(err_resp))?
+    assert dec_err.id == 7u64
+    assert !dec_err.ok
+    assert dec_err.error == .Some("boom")
+}
+
+test "daemon_state_dispatch_all_methods" {
+    provide { std.sys.Clock.Live, std.sys.SystemProcess } {
+    let state = DaemonServerState.new("127.0.0.1:0", 2u64)
+
+    let ping_r = state.dispatch(DaemonRequest.new(1u64, METHOD_PING, "{}"))
+    assert ping_r.ok
+    assert ping_r.result_json is .Some(pj) && pj.contains("\"pong\":true")
+
+    let status_r = state.dispatch(DaemonRequest.new(2u64, METHOD_STATUS, "{}"))
+    assert status_r.ok
+    let .Some(sj) = status_r.result_json else {
+        std.test.fail_msg("status missing result_json")
+        return
+    }
+    let snap = std.json.decode<DaemonStatusSnapshot>(sj)?
+    assert snap.requests_served == 2u64
+    assert snap.protocol_version == DAEMON_PROTOCOL_VERSION
+
+    let w1 = state.dispatch(DaemonRequest.new(3u64, METHOD_WATCH_ROOT, "{\"cwd\":\"/repo-a\"}"))
+    assert w1.ok
+    let w2 = state.dispatch(DaemonRequest.new(4u64, METHOD_WATCH_ROOT, "{\"cwd\":\"/repo-b\"}"))
+    assert w2.ok
+    let w3 = state.dispatch(DaemonRequest.new(5u64, METHOD_WATCH_ROOT, "{\"cwd\":\"/repo-c\"}"))
+    assert w3.ok
+    assert state.watched_roots.len() == 2u64
+
+    let big = std.bytes.Bytes.with_capacity(4096u64)
+    let i: u64 = 0u64
+    while i < 80u64 {
+        big.push_str("line number $i with extra trailing spaces and repeated content   \n\n\n")
+        i += 1u64
+    }
+    let big_s = std.bytes.Bytes.into_str(move big)?
+    let w = std.json.Writer.with_capacity(big_s.len() + 64u64)
+    w.begin_object()
+    w.key("text")
+    w.str(big_s)
+    w.key("min_bytes")
+    w.u64(256u64)
+    w.end_object()
+    let comp_r = state.dispatch(DaemonRequest.new(6u64, METHOD_COMPRESS, std.json.Writer.finish(move w)))
+    assert comp_r.ok
+    let .Some(cj) = comp_r.result_json else {
+        std.test.fail_msg("compress missing result_json")
+        return
+    }
+    assert cj.contains("<<ccr:")
+
+    let exp_r = state.dispatch(DaemonRequest.new(7u64, METHOD_GRAPH_EXPLORE, "{\"cwd\":\"/repo-a\",\"query\":\"main\",\"limit\":4}"))
+    assert exp_r.ok
+    let .Some(ej) = exp_r.result_json else {
+        std.test.fail_msg("graph_explore missing result_json")
+        return
+    }
+    assert ej.contains("\"query\":\"main\"")
+
+    let bad_exp = state.dispatch(DaemonRequest.new(8u64, METHOD_GRAPH_EXPLORE, "{\"cwd\":\"\"}"))
+    assert !bad_exp.ok
+
+    let unknown = state.dispatch(DaemonRequest.new(9u64, "nope_method", "{}"))
+    assert !unknown.ok
+
+    assert state.running
+    let shut_r = state.dispatch(DaemonRequest.new(10u64, METHOD_SHUTDOWN, "{}"))
+    assert shut_r.ok
+    assert !state.running
+    }
+}
+
+test "daemon_tcp_loopback_roundtrip" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemProcess } {
+    let (listener, port) = bind_loopback(0u16)?
+    defer std.sys.Net.close_quiet(move listener)
+    let endpoint = format_loopback_endpoint(port)
+    let addr = parse_loopback_endpoint(endpoint)?
+    assert port > 0u16
+
+    let state = DaemonServerState.new(endpoint.clone(), 4u64)
+
+    // Connect client, queue pipelined JSON lines, half-close write end so single-thread server finishes cleanly.
+    let client_fd = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move client_fd)
+    let req1 = encode_request_json(DaemonRequest.new(101u64, METHOD_PING, "{}"))
+    let req2 = encode_request_json(DaemonRequest.new(102u64, METHOD_STATUS, "{}"))
+    let req3 = encode_request_json(DaemonRequest.new(103u64, METHOD_GRAPH_EXPLORE, "{\"cwd\":\".\",\"query\":\"daemon\",\"limit\":3}"))
+    let req4 = encode_request_json(DaemonRequest.new(104u64, METHOD_SHUTDOWN, "{}"))
+    write_tcp_line(client_fd, req1)?
+    write_tcp_line(client_fd, req2)?
+    write_tcp_line(client_fd, req3)?
+    write_tcp_line(client_fd, req4)?
+    std.sys.Net.shutdown_write(client_fd)?
+
+    let served = serve_one_connection(mut state, listener)?
+    assert served
+    assert !state.running
+    assert state.requests_served == 4u64
+
+    let reader = TcpLineReader.new(DEFAULT_MAX_LINE_BYTES)
+    let .Some(l1) = reader.next_line(client_fd)? else {
+        std.test.fail_msg("missing ping response")
+        return
+    }
+    let r1 = decode_response_json(l1)?
+    assert r1.id == 101u64 && r1.ok
+
+    let .Some(l2) = reader.next_line(client_fd)? else {
+        std.test.fail_msg("missing status response")
+        return
+    }
+    let r2 = decode_response_json(l2)?
+    assert r2.id == 102u64 && r2.ok
+
+    let .Some(l3) = reader.next_line(client_fd)? else {
+        std.test.fail_msg("missing graph_explore response")
+        return
+    }
+    let r3 = decode_response_json(l3)?
+    assert r3.id == 103u64 && r3.ok
+
+    let .Some(l4) = reader.next_line(client_fd)? else {
+        std.test.fail_msg("missing shutdown response")
+        return
+    }
+    let r4 = decode_response_json(l4)?
+    assert r4.id == 104u64 && r4.ok
+    }
+}
+
+test "mcp_proxy_stateless_compression_and_guards" {
+    assert DEFAULT_MCP_MIN_BYTES == 1024u64
+
+    // Small response passes through untouched.
+    let small = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}"
+    assert compress_mcp_jsonrpc_line(small, "demo", DEFAULT_MCP_MIN_BYTES, "s1", "a", "p", "m") == small
+
+    // isError response passes through untouched even when large.
+    let big = std.bytes.Bytes.with_capacity(4096u64)
+    let i: u64 = 0u64
+    while i < 80u64 {
+        big.push_str("stdout payload line $i with repetitive text to trigger anchoring   \n\n")
+        i += 1u64
+    }
+    let big_text = std.bytes.Bytes.into_str(move big)?
+    let w_err = std.json.Writer.with_capacity(big_text.len() + 128u64)
+    w_err.begin_object()
+    w_err.key("jsonrpc")
+    w_err.str("2.0")
+    w_err.key("id")
+    w_err.u64(2u64)
+    w_err.key("result")
+    w_err.begin_object()
+    w_err.key("isError")
+    w_err.bool(true)
+    w_err.key("content")
+    w_err.begin_array()
+    w_err.begin_object()
+    w_err.key("type")
+    w_err.str("text")
+    w_err.key("text")
+    w_err.str(big_text)
+    w_err.end_object()
+    w_err.end_array()
+    w_err.end_object()
+    w_err.end_object()
+    let err_line = std.json.Writer.finish(move w_err)
+    assert compress_mcp_jsonrpc_line(err_line, "demo", 256u64, "s1", "a", "p", "m") == err_line
+
+    // Non-error oversized response compresses with CCR anchor marker.
+    let w_ok = std.json.Writer.with_capacity(big_text.len() + 128u64)
+    w_ok.begin_object()
+    w_ok.key("jsonrpc")
+    w_ok.str("2.0")
+    w_ok.key("id")
+    w_ok.u64(3u64)
+    w_ok.key("result")
+    w_ok.begin_object()
+    w_ok.key("content")
+    w_ok.begin_array()
+    w_ok.begin_object()
+    w_ok.key("type")
+    w_ok.str("text")
+    w_ok.key("text")
+    w_ok.str(big_text)
+    w_ok.end_object()
+    w_ok.end_array()
+    w_ok.end_object()
+    w_ok.end_object()
+    let ok_line = std.json.Writer.finish(move w_ok)
+    let out_line = compress_mcp_jsonrpc_line(ok_line, "playwright", 256u64, "s1", "a", "p", "m")
+    assert out_line.len() < ok_line.len()
+    assert out_line.contains("<<ccr:")
+    assert out_line.contains("mcp:playwright")
+}
+
+test "mcp_proxy_stateful_image_dedup_and_redaction" {
+    let state = McpProxySessionState.with_context(.Some("kite"), .Some("hunter"))
+    assert state.resolved_repo_key() == "kite"
+    assert state.resolved_role() == "hunter"
+
+    state.observe_request_line("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\",\"params\":{}}")
+    assert state.take_tools_list_id("n:10")
+
+    state.observe_request_line("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"action\":\"network\",\"tab_id\":\"t1\",\"url\":\"https://example.com\",\"mode\":\"diff\",\"fresh\":true}}}")
+    let net_resp = "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"GET /api\\nAuthorization: secret-token-123\\nCookie: sid=abc\\nok\"}]}}"
+    let redacted = compress_mcp_jsonrpc_line_stateful(mut state, net_resp, "browser", DEFAULT_MCP_MIN_BYTES, "s1", "a", "p", "m")
+    assert !redacted.contains("secret-token-123")
+    assert !redacted.contains("sid=abc")
+    assert redacted.contains("[REDACTED]")
+
+    // Duplicate base64 image in same (session_id, tab_id) is replaced on second turn.
+    let img_req1 = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"action\":\"shot\",\"tab_id\":\"t1\"}}}"
+    let img_req2 = "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"action\":\"shot\",\"tab_id\":\"t1\"}}}"
+    let img_req3 = "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"browser\",\"arguments\":{\"action\":\"shot\",\"tab_id\":\"t2\"}}}"
+    state.observe_request_line(img_req1)
+    state.observe_request_line(img_req2)
+    state.observe_request_line(img_req3)
+
+    let img_res1 = "{\"jsonrpc\":\"2.0\",\"id\":20,\"result\":{\"content\":[{\"type\":\"image\",\"data\":\"AAAA_SAME_IMAGE_PAYLOAD_BBBB\"}]}}"
+    let img_res2 = "{\"jsonrpc\":\"2.0\",\"id\":21,\"result\":{\"content\":[{\"type\":\"image\",\"data\":\"AAAA_SAME_IMAGE_PAYLOAD_BBBB\"}]}}"
+    let img_res3 = "{\"jsonrpc\":\"2.0\",\"id\":22,\"result\":{\"content\":[{\"type\":\"image\",\"data\":\"AAAA_SAME_IMAGE_PAYLOAD_BBBB\"}]}}"
+
+    let out1 = compress_mcp_jsonrpc_line_stateful(mut state, img_res1, "browser", DEFAULT_MCP_MIN_BYTES, "s1", "a", "p", "m")
+    assert out1 == img_res1
+    let out2 = compress_mcp_jsonrpc_line_stateful(mut state, img_res2, "browser", DEFAULT_MCP_MIN_BYTES, "s1", "a", "p", "m")
+    assert out2.contains("Screenshot unchanged since turn #")
+    assert out2.contains("tab:t1")
+    // Different tab gets its own bucket, so first shot on t2 is preserved.
+    let out3 = compress_mcp_jsonrpc_line_stateful(mut state, img_res3, "browser", DEFAULT_MCP_MIN_BYTES, "s1", "a", "p", "m")
+    assert out3 == img_res3
+}

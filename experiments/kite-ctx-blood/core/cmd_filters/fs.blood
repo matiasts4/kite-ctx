@@ -1,0 +1,230 @@
+namespace kite_ctx.core.cmd_filters
+
+priv const MAX_SEARCH_LINES_DIRECT: u64 = 80u64
+priv const MAX_SEARCH_BYTES_DIRECT: u64 = 6000u64
+priv const MAX_SEARCH_OUTPUT_ROWS: u64 = 60u64
+priv const MAX_SEARCH_OUTPUT_CHARS: u64 = 5500u64
+
+priv struct SearchGroup {
+    pub path: str
+    pub rows: Vec<str>
+}
+
+/// Filter `grep` / `rg` output without CCR spillover.
+/// Mirrors Rust `kite_ctx::cmd_filters::fs::filter_search`.
+pub fn filter_search(output: str) -> Option<(str, str)> {
+    filter_search_with_ccr(output, .None)
+}
+
+/// Filter `grep` / `rg` output with fair per-file allocation and optional CCR marker.
+/// Mirrors Rust `kite_ctx::cmd_filters::fs::filter_search_with_ccr`.
+pub fn filter_search_with_ccr(output: str, ccr_hash: Option<str>) -> Option<(str, str)> {
+    let all_lines = split_lines_owned(output)
+    let non_empty: Vec<str> = []
+    let i: u64 = 0u64
+    while i < all_lines.len() {
+        if !all_lines[i].trim_view().is_empty() {
+            non_empty.push(all_lines[i].clone())
+        }
+        i += 1u64
+    }
+
+    if non_empty.len() <= MAX_SEARCH_LINES_DIRECT && output.len() <= MAX_SEARCH_BYTES_DIRECT {
+        let folded = compact_lossless_basic(output, .Grep)
+        return .Some(("search", folded))
+    }
+
+    let groups: Vec<SearchGroup> = []
+    let index_by_file = Map.new<str, u64>()
+    let total_matches: u64 = 0u64
+
+    let li: u64 = 0u64
+    while li < non_empty.len() {
+        let line = non_empty[li]
+        if split_grep_row(line) is .Some((path, rest)) {
+            total_matches += 1u64
+            let path_owned = path.to_owned()
+            let rest_owned = rest.to_owned()
+            match index_by_file.get_view_str(path_owned) {
+                .Some(idx_view) => {
+                    let idx = idx_view.clone()
+                    groups[idx].rows.push(move rest_owned)
+                }
+                .None => {
+                    let idx = groups.len()
+                    index_by_file.insert(path_owned.clone(), idx)
+                    let rows: Vec<str> = []
+                    rows.push(move rest_owned)
+                    groups.push(SearchGroup { path: move path_owned, rows: move rows })
+                }
+            }
+        }
+        li += 1u64
+    }
+
+    // Handle `git grep -l` / `rg --files` path lists cleanly when no `file:line:` rows exist.
+    if groups.is_empty() {
+        let paths_folded = compact_lossless_basic(output, .Paths)
+        let lines = split_lines_owned(paths_folded)
+        if lines.len() <= MAX_SEARCH_LINES_DIRECT && paths_folded.len() <= MAX_SEARCH_BYTES_DIRECT {
+            return .Some(("search", paths_folded))
+        }
+        let kept: Vec<str> = []
+        let k: u64 = 0u64
+        while k < lines.len() && k < 60u64 {
+            kept.push(lines[k].clone())
+            k += 1u64
+        }
+        let omitted = if lines.len() > kept.len() { lines.len() - kept.len() } else { 0u64 }
+        let out = std.text.join(kept, "\n")
+        if ccr_hash is .Some(hash) {
+            out.push("\n... (+$omitted lines omitted — run `kite ctx retrieve $hash --search <term>` or `--lines N-M`) <<ccr:$hash>>")
+        } else {
+            out.push("\n... (+$omitted lines omitted)")
+        }
+        return .Some(("search", out))
+    }
+
+    let total_files = groups.len()
+    let per_file_cap: u64 = if total_files <= 3u64 {
+        18u64
+    } else if total_files <= 12u64 {
+        5u64
+    } else {
+        3u64
+    }
+
+    let taken_per_file: Vec<u64> = []
+    let z: u64 = 0u64
+    while z < total_files {
+        taken_per_file.push(0u64)
+        z += 1u64
+    }
+
+    // Pass 1: allocate at least 1-2 lines per distinct file so later files are never starved.
+    let selected_rows: u64 = 0u64
+    let initial_seed: u64 = if total_files <= 20u64 { 2u64 } else { 1u64 }
+    let gi: u64 = 0u64
+    while gi < total_files && selected_rows < MAX_SEARCH_OUTPUT_ROWS {
+        let row_len = groups[gi].rows.len()
+        let take_n = row_len
+        if initial_seed < take_n {
+            take_n = initial_seed
+        }
+        if per_file_cap < take_n {
+            take_n = per_file_cap
+        }
+        taken_per_file[gi] = take_n
+        selected_rows += take_n
+        gi += 1u64
+    }
+
+    // Pass 2: top up per-file slots until the row budget is reached.
+    let gj: u64 = 0u64
+    while gj < total_files && selected_rows < MAX_SEARCH_OUTPUT_ROWS {
+        let row_len = groups[gj].rows.len()
+        let target = if per_file_cap < row_len { per_file_cap } else { row_len }
+        let cur = taken_per_file[gj]
+        if cur < target {
+            let add = target - cur
+            let remaining = MAX_SEARCH_OUTPUT_ROWS - selected_rows
+            if remaining < add {
+                add = remaining
+            }
+            taken_per_file[gj] = cur + add
+            selected_rows += add
+        }
+        gj += 1u64
+    }
+
+    let body: Vec<str> = []
+    let body_chars: u64 = 0u64
+    let shown_files: u64 = 0u64
+    let shown_matches: u64 = 0u64
+
+    let gk: u64 = 0u64
+    while gk < total_files {
+        let count = taken_per_file[gk]
+        if count == 0u64 {
+            gk += 1u64
+            continue
+        }
+        let path = groups[gk].path
+        let total_in_file = groups[gk].rows.len()
+        let header_line = if total_in_file > count {
+            "$path ($total_in_file matches, showing $count):"
+        } else {
+            path.clone()
+        }
+        if body_chars + header_line.len() > MAX_SEARCH_OUTPUT_CHARS && shown_files > 0u64 {
+            break
+        }
+        body_chars += header_line.len() + 1u64
+        body.push(header_line)
+        shown_files += 1u64
+
+        let r: u64 = 0u64
+        while r < count {
+            let row = groups[gk].rows[r]
+            if body_chars + row.len() + 2u64 > MAX_SEARCH_OUTPUT_CHARS {
+                break
+            }
+            body_chars += row.len() + 2u64
+            body.push("  $row")
+            shown_matches += 1u64
+            r += 1u64
+        }
+        gk += 1u64
+    }
+
+    let omitted_files = if total_files > shown_files { total_files - shown_files } else { 0u64 }
+    let omitted_matches = if total_matches > shown_matches { total_matches - shown_matches } else { 0u64 }
+    let preview_body = std.text.join(body, "\n")
+    let result = "[search: $total_matches matches across $total_files files — showing $shown_matches]\n$preview_body"
+    if omitted_files > 0u64 || shown_matches < total_matches {
+        if ccr_hash is .Some(hash) {
+            result.push("\n... (+$omitted_matches matches / +$omitted_files files omitted — run `kite ctx retrieve $hash --search <term>` for full matches) <<ccr:$hash>>")
+        } else {
+            result.push("\n... (+$omitted_matches matches / +$omitted_files files omitted)")
+        }
+    }
+    .Some(("search", result))
+}
+
+/// Split a `file:line:text` row, supporting Windows drive prefixes like `C:\src\a.rs:12:fn main()`.
+priv fn split_grep_row(line: view str) -> Option<(view str, view str)> {
+    let n = line.len()
+    let start_scan: u64 = if n >= 2u64 && is_ascii_alpha(line.byte(0u64)) && line.byte(1u64) == ':' {
+        2u64
+    } else {
+        0u64
+    }
+    let first_colon = std.bytes.find_byte(line, start_scan, n, ':')
+    if first_colon == n || first_colon == 0u64 {
+        return .None
+    }
+    let after_start = first_colon + 1u64
+    if after_start >= n {
+        return .None
+    }
+    let second_colon = std.bytes.find_byte(line, after_start, n, ':')
+    if second_colon == n {
+        return .None
+    }
+    let line_num: view str = line[after_start..second_colon]
+    if !all_ascii_digits(line_num) {
+        return .None
+    }
+    .Some((line[0u64..first_colon], line[after_start..n]))
+}
+
+/// Filter `ls` / `dir` / `tree` / `find` directory listings.
+/// Mirrors Rust `kite_ctx::cmd_filters::fs::filter_listing`.
+pub fn filter_listing(output: str) -> Option<(str, str)> {
+    let folded = compact_lossless_basic(output, .Paths)
+    if folded.len() < output.len() {
+        return .Some(("listing", folded))
+    }
+    let clean = compact_lossless_basic(output, .Text)
+    .Some(("listing", clean))
+}

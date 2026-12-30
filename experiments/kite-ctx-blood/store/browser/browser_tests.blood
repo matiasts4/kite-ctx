@@ -1,0 +1,612 @@
+namespace kite_ctx.store.browser
+
+priv fn abs_diff(a: f64, b: f64) -> f64 {
+    if a > b { a - b } else { b - a }
+}
+
+priv fn mk_snap_input(session: str, tab_id: str, url: str, raw_text: str) -> BrowserSnapshotInput {
+    BrowserSnapshotInput {
+        session_id: session.clone()
+        tab_id: tab_id.clone()
+        url: url.clone()
+        title: .Some("App")
+        raw_text: raw_text.clone()
+        nodes: .None
+        mode: .Auto
+        fresh: false
+        agent: "Orion"
+        provider: "google"
+        model: "gemini-4"
+    }
+}
+
+priv fn mk_step(idx: u64, action: str, name: str, param: Option<str>, val: Option<str>) -> BrowserActionStep {
+    BrowserActionStep {
+        step_index: idx
+        action: action.clone()
+        primary_locator: LocatorSpec {
+            role: "textbox"
+            name: name.clone()
+            landmark: .Some("main")
+            stable_key: .Some("k${idx}")
+            css_fallback: .None
+        }
+        fallback_locators: []
+        value_or_param: val.clone()
+        param_slot: param.clone()
+        default_value: .None
+        expected_landmark_hash: .Some("lm-main")
+    }
+}
+
+priv fn open_db_or_fail() -> bsqlite.Database needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    kite_ctx.store.open_memory_ctx_db() catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+}
+
+// ---------- browser_cache tests ----------
+
+test "canonicalizes_routes_and_ignores_volatile_ids_in_ax_hashes" {
+    let r1 = canonicalize_route("https://App.Example.COM:443/users/list/?b=2&utm_source=x&t=12345&a=1#sec")
+    std.r#test.assert_eq("canonical route", r1, "https://app.example.com/users/list?a=1&b=2")
+
+    let r2 = canonicalize_route("http://localhost:5173/dashboard/")
+    let r3 = canonicalize_route("http://localhost:5173/dashboard?t=999999")
+    std.r#test.assert_eq("trailing slash vs cachebust", r2, r3)
+
+    let snap_a = "RootWebArea \"Workspace\"\n  main\n    button \"Save :r1a:\" [@e1]\n    textbox \"Project mui-12345\" [@e2] value=\"kite\"\n"
+    let snap_b = "RootWebArea \"Workspace\"\n  main\n    button \"Save :r9z:\" [@e42]\n    textbox \"Project mui-99999\" [@e43] value=\"kite\"\n"
+    let nodes_a = parse_ax_snapshot_text(snap_a)
+    let nodes_b = parse_ax_snapshot_text(snap_b)
+    assert nodes_a.len() == 4u64
+    assert nodes_b.len() == 4u64
+    std.r#test.assert_eq("stable key ignores volatile id", nodes_a[2u64].stable_key, nodes_b[2u64].stable_key)
+    let ha = compute_ax_hashes(nodes_a.view_of())
+    let hb = compute_ax_hashes(nodes_b.view_of())
+    std.r#test.assert_eq("full hash matches", ha.0, hb.0)
+    std.r#test.assert_eq("structure hash matches", ha.1, hb.1)
+}
+
+test "returns_unchanged_stub_then_semantic_delta_then_breakeven_full_and_invalidates" {
+    provide { std.sys.Host, kite_ctx.core.PureHashCcrSink } {
+    let db = open_db_or_fail() catch {
+        e => {
+            std.r#test.fail_msg("open db failed")
+            return
+        }
+    }
+    defer bsqlite.Database.close(move db)
+
+    let base_buf = std.bytes.Bytes.with_capacity(1024u64)
+    base_buf.push_str("RootWebArea \"Dashboard\"\n  main\n    heading \"Projects\"\n")
+    let i: u64 = 0u64
+    while i < 18u64 {
+        let ref_n = i + 1u64
+        base_buf.push_str("    button \"Action ${i}\" [@e${ref_n}]\n")
+        i += 1u64
+    }
+    let base = std.bytes.Bytes.into_str(move base_buf) catch { Malformed => "" }
+
+    let r1 = ingest_snapshot(mut db, mk_snap_input("s1", "tab-1", "http://localhost:5173/projects", base)) catch {
+        _ => { std.r#test.fail_msg("r1 failed"); return }
+    }
+    assert r1.outcome == .Full
+    assert r1.ccr_hash is .Some(_)
+
+    // Identical re-snapshot returns compact UnchangedStub
+    let r2 = ingest_snapshot(mut db, mk_snap_input("s1", "tab-1", "http://localhost:5173/projects", base)) catch {
+        _ => { std.r#test.fail_msg("r2 failed"); return }
+    }
+    assert r2.outcome == .UnchangedStub
+    assert r2.delivered_tokens <= 28u64
+    assert r2.tokens_saved > 0u64
+
+    // Mutate 1 button -> semantic delta
+    let mutated = base.replace("button \"Action 3\" [@e4]", "button \"Action 3\" [@e4] [disabled]")
+    let r3 = ingest_snapshot(mut db, mk_snap_input("s1", "tab-1", "http://localhost:5173/projects", mutated)) catch {
+        _ => { std.r#test.fail_msg("r3 failed"); return }
+    }
+    assert r3.outcome == .SemanticDelta
+    assert r3.text.contains("~ button \"Action 3\"")
+    assert r3.delivered_tokens < r3.raw_tokens
+
+    // Massive rewrite (>45%) -> break-even full fallback
+    let rw_buf = std.bytes.Bytes.with_capacity(1024u64)
+    rw_buf.push_str("RootWebArea \"Billing\"\n  main\n")
+    let j: u64 = 0u64
+    while j < 20u64 {
+        let ref_j = j + 100u64
+        rw_buf.push_str("    link \"Invoice #${j}\" [@e${ref_j}]\n")
+        j += 1u64
+    }
+    let rewritten = std.bytes.Bytes.into_str(move rw_buf) catch { Malformed => "" }
+    let r4 = ingest_snapshot(mut db, mk_snap_input("s1", "tab-1", "http://localhost:5173/projects", rewritten)) catch {
+        _ => { std.r#test.fail_msg("r4 failed"); return }
+    }
+    assert r4.outcome == .Full
+
+    // Invalidate tab -> next snapshot is NOT an UnchangedStub
+    let inv = invalidate_tab(mut db, "s1", "tab-1") catch {
+        _ => { std.r#test.fail_msg("invalidate failed"); return }
+    }
+    assert inv >= 1i64
+    let r5 = ingest_snapshot(mut db, mk_snap_input("s1", "tab-1", "http://localhost:5173/projects", rewritten)) catch {
+        _ => { std.r#test.fail_msg("r5 failed"); return }
+    }
+    assert r5.outcome == .Full
+    }
+}
+
+test "factors_origin_chrome_across_routes_and_redacts_secrets" {
+    provide { std.sys.Host, kite_ctx.core.PureHashCcrSink } {
+    let db = open_db_or_fail() catch {
+        _ => { std.r#test.fail_msg("open db failed"); return }
+    }
+    defer bsqlite.Database.close(move db)
+
+    let route_a = "RootWebArea \"Home\"\n  banner \"Top Bar\"\n    link \"Kite\" [@e1]\n    button \"Notifications (1)\" [@e2]\n  navigation \"Sidebar\"\n    link \"Overview\" [@e3]\n    link \"Settings\" [@e4]\n    link \"Billing\" [@e5]\n  main\n    heading \"Home Page\"\n    textbox \"Password\" [@e6] value=\"super-secret-pw\"\n    textbox \"Token\" [@e7] value=\"Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig_1234567890\"\n"
+    let r1 = ingest_snapshot(mut db, mk_snap_input("s2", "tab-1", "http://localhost:5173/home", route_a)) catch {
+        _ => { std.r#test.fail_msg("r1 failed"); return }
+    }
+    assert r1.outcome == .Full
+    assert !r1.text.contains("super-secret-pw")
+    assert !r1.text.contains("eyJhbGciOiJIUzI1NiJ9")
+    assert r1.text.contains("[REDACTED]")
+
+    let route_b = "RootWebArea \"Settings\"\n  banner \"Top Bar\"\n    link \"Kite\" [@e1]\n    button \"Notifications (1)\" [@e2]\n  navigation \"Sidebar\"\n    link \"Overview\" [@e3]\n    link \"Settings\" [@e4]\n    link \"Billing\" [@e5]\n  main\n    heading \"Settings Page\"\n    button \"Save Changes\" [@e8]\n"
+    let r2 = ingest_snapshot(mut db, mk_snap_input("s2", "tab-1", "http://localhost:5173/settings", route_b)) catch {
+        _ => { std.r#test.fail_msg("r2 failed"); return }
+    }
+    assert r2.outcome == .ChromeStrippedFull
+    assert r2.text.contains("[chrome:banner:")
+    assert r2.text.contains("[chrome:navigation:")
+    assert r2.text.contains("unchanged")
+    assert r2.delivered_tokens < r2.raw_tokens
+    }
+}
+
+test "factors_unlabeled_sidebar_handles_overlay_and_cross_tab" {
+    provide { std.sys.Host, kite_ctx.core.PureHashCcrSink } {
+    let db = open_db_or_fail() catch {
+        _ => { std.r#test.fail_msg("open db failed"); return }
+    }
+    defer bsqlite.Database.close(move db)
+
+    let sb_buf = std.bytes.Bytes.with_capacity(512u64)
+    let i: u64 = 1u64
+    while i <= 14u64 {
+        sb_buf.push_str("  link \"Nav ${i}\" [@e${i}]\n")
+        i += 1u64
+    }
+    let sidebar = std.bytes.Bytes.into_str(move sb_buf) catch { Malformed => "" }
+
+    let fa_buf = std.bytes.Bytes.with_capacity(2048u64)
+    fa_buf.push_str("RootWebArea \"Create Deal\"\n${sidebar}  main\n    heading \"New Deal\"\n")
+    let j: u64 = 15u64
+    while j <= 80u64 {
+        fa_buf.push_str("    button \"Field ${j}\" [@e${j}]\n")
+        j += 1u64
+    }
+    let form_a = std.bytes.Bytes.into_str(move fa_buf) catch { Malformed => "" }
+
+    let r1 = ingest_snapshot(mut db, mk_snap_input("s-crm", "tab-1", "http://localhost:3005/deals/create", form_a)) catch {
+        _ => { std.r#test.fail_msg("r1 failed"); return }
+    }
+    assert r1.outcome == .Full
+
+    // Shifted @eN refs on another route still collapse the unlabeled sidebar
+    let sh_buf = std.bytes.Bytes.with_capacity(512u64)
+    let k: u64 = 1u64
+    while k <= 14u64 {
+        let shifted = k + 20u64
+        sh_buf.push_str("  link \"Nav ${k}\" [@e${shifted}]\n")
+        k += 1u64
+    }
+    let shifted_sb = std.bytes.Bytes.into_str(move sh_buf) catch { Malformed => "" }
+    let form_b = "RootWebArea \"Deals\"\n${shifted_sb}  main\n    heading \"All Deals\"\n    button \"Export\" [@e99]\n"
+    let rb = ingest_snapshot(mut db, mk_snap_input("s-crm", "tab-1", "http://localhost:3005/deals", form_b)) catch {
+        _ => { std.r#test.fail_msg("rb failed"); return }
+    }
+    assert rb.outcome == .ChromeStrippedFull
+    assert rb.text.contains("[chrome:unlabeled_nav:0:")
+
+    // Overlay open fast path
+    let ov_buf = std.bytes.Bytes.with_capacity(1024u64)
+    ov_buf.push_str("RootWebArea \"Create Deal\"\n  main\n")
+    let f: u64 = 15u64
+    while f <= 38u64 {
+        ov_buf.push_str("    button \"Field ${f}\" [@e${f}]\n")
+        f += 1u64
+    }
+    ov_buf.push_str("  listbox \"Account\"\n")
+    let opt: u64 = 1u64
+    while opt <= 12u64 {
+        let ref_o = 200u64 + opt
+        ov_buf.push_str("    option \"Account Corp ${opt}\" [@e${ref_o}]\n")
+        opt += 1u64
+    }
+    let ov_text = std.bytes.Bytes.into_str(move ov_buf) catch { Malformed => "" }
+    let r_open = ingest_snapshot(mut db, mk_snap_input("s-crm", "tab-1", "http://localhost:3005/deals/create", ov_text)) catch {
+        _ => { std.r#test.fail_msg("r_open failed"); return }
+    }
+    assert r_open.outcome == .SemanticDelta
+    assert r_open.text.contains("Overlay opened over #1")
+    assert r_open.text.contains("Account Corp 12")
+
+    // Exact restoration back to route_a hits base ring Restored stub
+    let r_restored = ingest_snapshot(mut db, mk_snap_input("s-crm", "tab-1", "http://localhost:3005/deals/create", form_a)) catch {
+        _ => { std.r#test.fail_msg("r_restored failed"); return }
+    }
+    assert r_restored.outcome == .UnchangedStub
+    assert r_restored.text.contains("[Restored #1")
+
+    // Cross-tab fallback in same session reuses tab-1's route snapshot
+    let r_tab2 = ingest_snapshot(mut db, mk_snap_input("s-crm", "tab-2", "http://localhost:3005/deals/create", form_a)) catch {
+        _ => { std.r#test.fail_msg("r_tab2 failed"); return }
+    }
+    assert r_tab2.outcome == .UnchangedStub
+    }
+}
+
+// ---------- browser_recipes tests ----------
+
+test "recipe_upsert_resolve_structural_gating_and_param_substitution" {
+    provide { std.sys.Host } {
+    let db = open_db_or_fail() catch {
+        _ => { std.r#test.fail_msg("open db failed"); return }
+    }
+    defer bsqlite.Database.close(move db)
+
+    let recipe = BrowserRecipe {
+        origin: "http://localhost:5173"
+        route_pattern: "http://localhost:5173/projects/:id/settings"
+        structure_hash: "struct-v1"
+        landmark_keys: ["k1", "k2", "k3", "k4", "k5"]
+        intent: "update project name"
+        steps: [
+            mk_step(0u64, "fill", "Project Name", .Some("project_name"), .Some("{{project_name}}")),
+            mk_step(1u64, "click", "Save", .None, .None),
+        ]
+        success_count: 1u64
+    }
+    let saved = upsert_recipe(mut db, move recipe) catch {
+        _ => { std.r#test.fail_msg("upsert failed"); return }
+    }
+    assert !saved.recipe_key.is_empty()
+
+    let hit = resolve_recipe(mut db, "http://localhost:5173", "http://localhost:5173/projects/42/settings", "update project name", "struct-v1", []) catch {
+        _ => { std.r#test.fail_msg("resolve failed"); return }
+    }
+    let found_steps: Vec<BrowserActionStep> = match hit {
+        .Hit { recipe: found, similarity: sim } => {
+            assert abs_diff(sim, 1.0) < 0.0001
+            found.steps
+        }
+        _ => {
+            std.r#test.fail_msg("expected Hit")
+            return
+        }
+    }
+
+    // 4/5 = 0.80 Jaccard similarity still hits
+    let partial = resolve_recipe(mut db, "http://localhost:5173", "http://localhost:5173/projects/99/settings", "update project name", "struct-v2", ["k1", "k2", "k3", "k4"]) catch {
+        _ => { std.r#test.fail_msg("partial resolve failed"); return }
+    }
+    assert (partial is .Hit { .. })
+
+    // Low similarity triggers StructureMismatch
+    let mismatch = resolve_recipe(mut db, "http://localhost:5173", "http://localhost:5173/projects/99/settings", "update project name", "struct-broken", ["k1", "other"]) catch {
+        _ => { std.r#test.fail_msg("mismatch resolve failed"); return }
+    }
+    assert (mismatch is .StructureMismatch { .. })
+
+    let args: Map<str, str> = Map.new<str, str>()
+    args.insert("project_name", "Kite v2")
+    let resolved_steps = substitute_params(found_steps.view_of(), args) catch {
+        _ => { std.r#test.fail_msg("substitute failed"); return }
+    }
+    assert resolved_steps[0u64].value_or_param == .Some("Kite v2")
+
+    let list = list_recipes_for_origin(mut db, "http://localhost:5173") catch {
+        _ => { std.r#test.fail_msg("list failed"); return }
+    }
+    assert list.len() == 1u64
+    }
+}
+
+test "recipe_quarantines_after_two_failures_and_self_heals" {
+    provide { std.sys.Host } {
+    let db = open_db_or_fail() catch {
+        _ => { std.r#test.fail_msg("open db failed"); return }
+    }
+    defer bsqlite.Database.close(move db)
+
+    let saved = upsert_recipe(mut db, BrowserRecipe {
+        recipe_key: "r-checkout"
+        origin: "http://localhost:5173"
+        route_pattern: "http://localhost:5173/cart"
+        structure_hash: "s1"
+        landmark_keys: ["a"]
+        intent: "submit cart"
+        steps: [mk_step(0u64, "click", "Checkout", .None, .None)]
+        success_count: 2u64
+    }) catch {
+        _ => { std.r#test.fail_msg("upsert failed"); return }
+    }
+
+    let q1 = record_recipe_failure(mut db, saved.recipe_key) catch {
+        _ => { std.r#test.fail_msg("fail1 failed"); return }
+    }
+    assert !q1
+    let q2 = record_recipe_failure(mut db, saved.recipe_key) catch {
+        _ => { std.r#test.fail_msg("fail2 failed"); return }
+    }
+    assert q2
+
+    let res = resolve_recipe(mut db, "http://localhost:5173", "http://localhost:5173/cart", "submit cart", "s1", ["a"]) catch {
+        _ => { std.r#test.fail_msg("resolve failed"); return }
+    }
+    assert (res is .Quarantined { .. })
+
+    let healed = patch_step_and_heal(
+        mut db,
+        saved.recipe_key,
+        0u64,
+        LocatorSpec {
+            role: "button"
+            name: "Proceed to Checkout"
+            landmark: .Some("main")
+            stable_key: .Some("k-new")
+            css_fallback: .None
+        },
+        .Some("s2"),
+        .None,
+    ) catch {
+        _ => { std.r#test.fail_msg("heal failed"); return }
+    }
+    assert !healed.quarantined
+    assert healed.consecutive_failures == 0u64
+    assert healed.steps[0u64].fallback_locators.len() == 1u64
+    std.r#test.assert_eq("old primary demoted to fallback", healed.steps[0u64].fallback_locators[0u64].name, "Checkout")
+    }
+}
+
+test "recipe_refuses_raw_secrets_and_supports_defaults" {
+    provide { std.sys.Host } {
+    let db = open_db_or_fail() catch {
+        _ => { std.r#test.fail_msg("open db failed"); return }
+    }
+    defer bsqlite.Database.close(move db)
+
+    let bad_rejected = false
+    let _ = upsert_recipe(mut db, BrowserRecipe {
+        origin: "http://localhost:5173"
+        route_pattern: "http://localhost:5173/login"
+        structure_hash: "s-login"
+        landmark_keys: ["pw"]
+        intent: "login"
+        steps: [mk_step(0u64, "fill", "Password", .None, .Some("hunter2"))]
+    }) catch {
+        _ => {
+            bad_rejected = true
+            BrowserRecipe { origin: "", route_pattern: "", structure_hash: "", intent: "" }
+        }
+    }
+    assert bad_rejected
+
+    let _ = upsert_recipe(mut db, BrowserRecipe {
+        origin: "http://localhost:5173"
+        route_pattern: "http://localhost:5173/login"
+        structure_hash: "s-login"
+        landmark_keys: ["pw"]
+        intent: "login"
+        steps: [mk_step(0u64, "fill", "Password", .Some("password"), .Some("{{password}}"))]
+    }) catch {
+        _ => { std.r#test.fail_msg("placeholder password should be allowed"); return }
+    }
+
+    let note_step = BrowserActionStep {
+        step_index: 0u64
+        action: "fill"
+        primary_locator: LocatorSpec { role: "textbox", name: "Note", landmark: .Some("main") }
+        value_or_param: .Some("{{note}}")
+        param_slot: .Some("note")
+        default_value: .Some("Default Note")
+    }
+    let saved_note = upsert_recipe(mut db, BrowserRecipe {
+        origin: "http://localhost:5173"
+        route_pattern: "http://localhost:5173/notes"
+        structure_hash: "s-notes"
+        landmark_keys: ["main"]
+        intent: "add note"
+        steps: [note_step, mk_step(1u64, "click", "Save", .None, .None)]
+        success_count: 1u64
+    }) catch {
+        _ => { std.r#test.fail_msg("note upsert failed"); return }
+    }
+
+    let summaries = list_matching_recipes(mut db, "http://localhost:5173", "http://localhost:5173/notes") catch {
+        _ => { std.r#test.fail_msg("list matching failed"); return }
+    }
+    assert summaries.len() == 1u64
+    std.r#test.assert_eq("param slot listed", summaries[0u64].param_slots[0u64], "note")
+
+    let empty_params: Map<str, str> = Map.new<str, str>()
+    let with_default = substitute_params(saved_note.steps.view_of(), empty_params) catch {
+        _ => { std.r#test.fail_msg("default substitute failed"); return }
+    }
+    assert with_default[0u64].value_or_param == .Some("Default Note")
+    }
+}
+
+// ---------- browser_cost tests ----------
+
+test "records_browser_cost_runs_and_recalculates_on_custom_pricing" {
+    provide { std.sys.Host } {
+    let db = open_db_or_fail() catch {
+        _ => { std.r#test.fail_msg("open db failed"); return }
+    }
+    defer bsqlite.Database.close(move db)
+
+    let _ = record_cost_op(mut db, BrowserCostOpInput {
+        session_id: "run-1"
+        thread_id: .Some("t-1")
+        agent: "browser"
+        provider: "google"
+        model: "gemini-2.5-flash"
+        origin: "http://localhost:5173"
+        op_kind: "snapshot"
+        raw_tokens: 5000u64
+        delivered_tokens: 1000u64
+        is_chrome_strip: true
+    }) catch {
+        _ => { std.r#test.fail_msg("record op 1 failed"); return }
+    }
+
+    let _ = record_cost_op(mut db, BrowserCostOpInput {
+        session_id: "run-1"
+        thread_id: .Some("t-1")
+        agent: "browser"
+        provider: "google"
+        model: "gemini-2.5-flash"
+        origin: "http://localhost:5173"
+        op_kind: "screenshot_dedup"
+        raw_tokens: 0u64
+        delivered_tokens: 15u64
+        is_screenshot: true
+        is_screenshot_dedup: true
+    }) catch {
+        _ => { std.r#test.fail_msg("record op 2 failed"); return }
+    }
+
+    let summary = cost_summary(mut db, .Some("run-1"), 10u64) catch {
+        _ => { std.r#test.fail_msg("summary failed"); return }
+    }
+    assert summary.session.runs == 1u64
+    assert summary.session.action_count == 2u64
+    assert summary.session.raw_tokens == 5768u64
+    assert summary.session.delivered_tokens == 1015u64
+    assert summary.session.tokens_saved == 4753u64
+    assert summary.session.screenshot_count == 1u64
+    assert summary.session.screenshot_dedup_hits == 1u64
+    assert summary.session.chrome_strips == 1u64
+
+    let expected_baseline = 5768.0 * (0.30 / 1000000.0)
+    let expected_actual = 1015.0 * (0.30 / 1000000.0)
+    assert abs_diff(summary.session.baseline_usd, expected_baseline) < 0.000000001
+    assert abs_diff(summary.session.actual_usd, expected_actual) < 0.000000001
+    assert summary.session.cost_reduction_pct > 80.0
+
+    let _ = upsert_pricing(mut db, ModelPricingRow {
+        model_pattern: "flash"
+        input_usd_per_1m: 1.20
+        cached_input_usd_per_1m: 0.25
+        output_usd_per_1m: 5.0
+        image_tokens_per_shot: 2000u64
+    }) catch {
+        _ => { std.r#test.fail_msg("upsert pricing failed"); return }
+    }
+
+    let repriced = cost_summary(mut db, .Some("run-1"), 10u64) catch {
+        _ => { std.r#test.fail_msg("repriced summary failed"); return }
+    }
+    assert abs_diff(repriced.session.baseline_usd, expected_baseline * 4.0) < 0.000000001
+    assert abs_diff(repriced.session.actual_usd, expected_actual * 4.0) < 0.000000001
+
+    reset_cost_runs(mut db) catch {
+        _ => { std.r#test.fail_msg("reset failed"); return }
+    }
+    let after_reset = cost_summary(mut db, .None, 10u64) catch {
+        _ => { std.r#test.fail_msg("after_reset failed"); return }
+    }
+    assert after_reset.lifetime.runs == 0u64
+    let found_flash = false
+    for p in after_reset.pricing {
+        if p.model_pattern == "flash" {
+            assert abs_diff(p.input_usd_per_1m, 1.20) < 0.0001
+            assert p.image_tokens_per_shot == 2000u64
+            found_flash = true
+            break
+        }
+    }
+    assert found_flash
+    }
+}
+
+test "model_pricing_boundary_matching_and_origin_prefix_filter" {
+    provide { std.sys.Host } {
+    let db = open_db_or_fail() catch {
+        _ => { std.r#test.fail_msg("open db failed"); return }
+    }
+    defer bsqlite.Database.close(move db)
+
+    let unknown_gemini = resolve_pricing_for_model(mut db, "gemini-9-experimental") catch {
+        _ => { std.r#test.fail_msg("resolve unknown failed"); return }
+    }
+    std.r#test.assert_eq("gemini does not match mini", unknown_gemini.model_pattern, "default")
+
+    let mini = resolve_pricing_for_model(mut db, "gpt-4o-mini") catch {
+        _ => { std.r#test.fail_msg("resolve mini failed"); return }
+    }
+    std.r#test.assert_eq("gpt-4o-mini matches mini", mini.model_pattern, "mini")
+
+    let custom_rows: Vec<ModelPricingRow> = [
+        ModelPricingRow {
+            model_pattern: "mini"
+            input_usd_per_1m: 0.40
+            cached_input_usd_per_1m: 0.10
+            output_usd_per_1m: 1.60
+            image_tokens_per_shot: 1024u64
+        },
+        ModelPricingRow {
+            model_pattern: "gpt-4o-mini"
+            input_usd_per_1m: 0.15
+            cached_input_usd_per_1m: 0.075
+            output_usd_per_1m: 0.60
+            image_tokens_per_shot: 1024u64
+        },
+    ]
+    let comp = resolve_pricing_from_rows(custom_rows.view_of(), "gpt-4o-mini-2025")
+    std.r#test.assert_eq("composite beats bare tier", comp.model_pattern, "gpt-4o-mini")
+
+    let _ = upsert_pricing(mut db, ModelPricingRow {
+        model_pattern: "claude-opus-5-5"
+        input_usd_per_1m: 15.0
+        cached_input_usd_per_1m: 0.75
+        output_usd_per_1m: 75.0
+        image_tokens_per_shot: 1600u64
+        cache_write_5m_usd_per_1m: 18.75
+        cache_write_1h_usd_per_1m: 30.0
+    }) catch {
+        _ => { std.r#test.fail_msg("upsert opus failed"); return }
+    }
+    let opus = resolve_pricing_for_model(mut db, "anthropic/claude-opus-5-5:fast") catch {
+        _ => { std.r#test.fail_msg("resolve opus failed"); return }
+    }
+    assert abs_diff(opus.cache_write_5m_usd_per_1m, 18.75) < 0.0001
+    assert abs_diff(opus.cache_write_1h_usd_per_1m, 30.0) < 0.0001
+
+    let _ = record_cost_op(mut db, BrowserCostOpInput {
+        session_id: "web-1"
+        origin: "http://localhost:5173"
+        raw_tokens: 1000u64
+        delivered_tokens: 200u64
+    }) catch {
+        _ => { std.r#test.fail_msg("web op failed"); return }
+    }
+    let _ = record_cost_op(mut db, BrowserCostOpInput {
+        session_id: "and-1"
+        origin: "android://emulator-5554"
+        raw_tokens: 2000u64
+        delivered_tokens: 500u64
+    }) catch {
+        _ => { std.r#test.fail_msg("android op failed"); return }
+    }
+    let and_sum = cost_summary_for_origin_prefix(mut db, "android://", .None, 10u64) catch {
+        _ => { std.r#test.fail_msg("android summary failed"); return }
+    }
+    assert and_sum.lifetime.runs == 1u64
+    assert and_sum.lifetime.raw_tokens == 2000u64
+    }
+}

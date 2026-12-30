@@ -1,0 +1,849 @@
+namespace kite_ctx.store.memory
+
+// --- Internal relation row mappers & queries ---
+
+priv fn map_relation_row(rows: bsqlite.RowSet, r: u64) -> kite_ctx.core.memory.MemoryRelation {
+    kite_ctx.core.memory.MemoryRelation {
+        id: cell_i64(rows, r, 0u64)
+        source_id: cell_i64(rows, r, 1u64)
+        target_id: cell_i64(rows, r, 2u64)
+        relation: cell_str(rows, r, 3u64)
+        reason: cell_str(rows, r, 4u64)
+        evidence: cell_str(rows, r, 5u64)
+        confidence: cell_f64(rows, r, 6u64)
+        judgment_status: cell_str(rows, r, 7u64)
+        created_at: cell_i64(rows, r, 8u64)
+        updated_at: cell_i64(rows, r, 9u64)
+        source_title: cell_opt_str(rows, r, 10u64)
+        target_title: cell_opt_str(rows, r, 11u64)
+    }
+}
+
+priv fn map_pending_judgment_row(rows: bsqlite.RowSet, r: u64) -> kite_ctx.core.memory.PendingJudgment {
+    let id = cell_i64(rows, r, 0u64)
+    let raw_sync = cell_str(rows, r, 1u64)
+    let sync_id = if raw_sync.is_empty() {
+        let hex = kite_ctx.core.sha256_hex("rel-fallback|${id}")
+        let prefix: view str = hex[0u64..16u64]
+        "rel-${prefix}"
+    } else {
+        move raw_sync
+    }
+    kite_ctx.core.memory.PendingJudgment {
+        id: id
+        sync_id: move sync_id
+        source_id: cell_i64(rows, r, 2u64)
+        target_id: cell_i64(rows, r, 3u64)
+        relation: cell_str(rows, r, 4u64)
+        reason: cell_str(rows, r, 5u64)
+        evidence: cell_str(rows, r, 6u64)
+        confidence: cell_f64(rows, r, 7u64)
+        judgment_status: cell_str(rows, r, 8u64)
+        source_title: cell_opt_str(rows, r, 9u64)
+        target_title: cell_opt_str(rows, r, 10u64)
+        target_summary: cell_opt_str(rows, r, 11u64)
+        created_at: cell_i64(rows, r, 12u64)
+        updated_at: cell_i64(rows, r, 13u64)
+    }
+}
+
+priv fn query_relation_by_id(
+    mut db: bsqlite.Database,
+    id: i64,
+) -> Option<kite_ctx.core.memory.MemoryRelation> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let rows = sql_query_params(
+        mut db,
+        "SELECT r.id, r.source_id, r.target_id, r.relation, r.reason, r.evidence, r.confidence, r.judgment_status, r.created_at, r.updated_at, s.title, t.title FROM pm_relations r LEFT JOIN pm_observations s ON s.id = r.source_id LEFT JOIN pm_observations t ON t.id = r.target_id WHERE r.id = ?1",
+        params.view_of(),
+    )?
+    if rows.rows.is_empty() {
+        .None
+    } else {
+        .Some(map_relation_row(rows, 0u64))
+    }
+}
+
+priv fn query_relation_by_triple(
+    mut db: bsqlite.Database,
+    source_id: i64,
+    target_id: i64,
+    relation: str,
+) -> Option<kite_ctx.core.memory.MemoryRelation> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(source_id),
+        bsqlite.OwnedVal.Int(target_id),
+        bsqlite.OwnedVal.text(relation),
+    ]
+    let rows = sql_query_params(
+        mut db,
+        "SELECT r.id, r.source_id, r.target_id, r.relation, r.reason, r.evidence, r.confidence, r.judgment_status, r.created_at, r.updated_at, s.title, t.title FROM pm_relations r LEFT JOIN pm_observations s ON s.id = r.source_id LEFT JOIN pm_observations t ON t.id = r.target_id WHERE r.source_id = ?1 AND r.target_id = ?2 AND r.relation = ?3",
+        params.view_of(),
+    )?
+    if rows.rows.is_empty() {
+        .None
+    } else {
+        .Some(map_relation_row(rows, 0u64))
+    }
+}
+
+priv fn query_pending_judgments_for_obs(
+    mut db: bsqlite.Database,
+    obs_id: i64,
+) -> Vec<kite_ctx.core.memory.PendingJudgment> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(obs_id)]
+    let rows = sql_query_params(
+        mut db,
+        "SELECT r.id, COALESCE(r.sync_id, ''), r.source_id, r.target_id, r.relation, r.reason, r.evidence, r.confidence, r.judgment_status, s.title, t.title, t.summary, r.created_at, r.updated_at FROM pm_relations r LEFT JOIN pm_observations s ON s.id = r.source_id LEFT JOIN pm_observations t ON t.id = r.target_id WHERE r.judgment_status = 'proposed' AND (r.source_id = ?1 OR r.target_id = ?1) ORDER BY r.updated_at DESC, r.id DESC",
+        params.view_of(),
+    )?
+    let out: Vec<kite_ctx.core.memory.PendingJudgment> = []
+    let r: u64 = 0u64
+    while r < rows.rows.len() {
+        out.push(map_pending_judgment_row(rows, r))
+        r += 1u64
+    }
+    move out
+}
+
+priv fn lookup_relation_id_and_sync_id(
+    mut db: bsqlite.Database,
+    judgment_id: str,
+) -> Option<(i64, Option<str>)> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let s_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(judgment_id)]
+    let by_sync = sql_query_params(
+        mut db,
+        "SELECT id, sync_id FROM pm_relations WHERE sync_id = ?1",
+        s_params.view_of(),
+    )?
+    if !by_sync.rows.is_empty() {
+        return .Some((cell_i64(by_sync, 0u64, 0u64), cell_opt_str(by_sync, 0u64, 1u64)))
+    }
+    let parsed_id: Option<i64> = try {
+        let n = std.num.parse_i64(judgment_id)?
+        .Some(n)
+    } catch {
+        _ => .None
+    }
+    if parsed_id is .Some(num_id) {
+        let i_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(num_id)]
+        let by_id = sql_query_params(
+            mut db,
+            "SELECT id, sync_id FROM pm_relations WHERE id = ?1",
+            i_params.view_of(),
+        )?
+        if !by_id.rows.is_empty() {
+            return .Some((cell_i64(by_id, 0u64, 0u64), cell_opt_str(by_id, 0u64, 1u64)))
+        }
+    }
+    .None
+}
+
+priv fn update_relation_handling_unique(
+    mut db: bsqlite.Database,
+    relation_id: i64,
+    source_id: i64,
+    target_id: i64,
+    norm_rel: str,
+    norm_status: str,
+    clean_reason: str,
+    clean_evidence: str,
+    confidence: Option<f64>,
+    actor: Option<str>,
+    model_provenance: Option<str>,
+    seq: i64,
+    now: i64,
+) -> i64 needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let chk_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(source_id),
+        bsqlite.OwnedVal.Int(target_id),
+        bsqlite.OwnedVal.text(norm_rel),
+        bsqlite.OwnedVal.Int(relation_id),
+    ]
+    let existing = sql_query_params(
+        mut db,
+        "SELECT id FROM pm_relations WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3 AND id != ?4",
+        chk_params.view_of(),
+    )?
+
+    if !existing.rows.is_empty() {
+        let target_row_id = cell_i64(existing, 0u64, 0u64)
+        let upd_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(norm_status),
+            bsqlite.OwnedVal.text(clean_reason),
+            bsqlite.OwnedVal.text(clean_evidence),
+            opt_f64_param(confidence),
+            opt_str_param(actor),
+            opt_str_param(model_provenance),
+            bsqlite.OwnedVal.Int(seq),
+            bsqlite.OwnedVal.Int(now),
+            bsqlite.OwnedVal.Int(target_row_id),
+        ]
+        let _ = sql_exec_params(
+            mut db,
+            "UPDATE pm_relations SET judgment_status = ?1, reason = ?2, evidence = ?3, confidence = COALESCE(?4, confidence), marked_by_actor = COALESCE(?5, marked_by_actor), model_provenance = COALESCE(?6, model_provenance), updated_seq = ?7, updated_at = ?8 WHERE id = ?9",
+            upd_params.view_of(),
+        )?
+        let del_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(relation_id)]
+        let _ = sql_exec_params(
+            mut db,
+            "DELETE FROM pm_relations WHERE id = ?1",
+            del_params.view_of(),
+        )?
+        target_row_id
+    } else {
+        let upd_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(norm_rel),
+            bsqlite.OwnedVal.text(norm_status),
+            bsqlite.OwnedVal.text(clean_reason),
+            bsqlite.OwnedVal.text(clean_evidence),
+            opt_f64_param(confidence),
+            opt_str_param(actor),
+            opt_str_param(model_provenance),
+            bsqlite.OwnedVal.Int(seq),
+            bsqlite.OwnedVal.Int(now),
+            bsqlite.OwnedVal.Int(relation_id),
+        ]
+        let _ = sql_exec_params(
+            mut db,
+            "UPDATE pm_relations SET relation = ?1, judgment_status = ?2, reason = ?3, evidence = ?4, confidence = COALESCE(?5, confidence), marked_by_actor = COALESCE(?6, marked_by_actor), model_provenance = COALESCE(?7, model_provenance), updated_seq = ?8, updated_at = ?9 WHERE id = ?10",
+            upd_params.view_of(),
+        )?
+        relation_id
+    }
+}
+
+priv fn apply_supersedes_propagation(
+    mut db: bsqlite.Database,
+    target_id: i64,
+    was_confirmed_supersedes: bool,
+    is_confirmed_supersedes: bool,
+    now: i64,
+) needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    if is_confirmed_supersedes {
+        let target_seq = next_change_seq(mut db)?
+        let upd_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(target_seq),
+            bsqlite.OwnedVal.Int(now),
+            bsqlite.OwnedVal.Int(target_id),
+        ]
+        let _ = sql_exec_params(
+            mut db,
+            "UPDATE pm_observations SET status = 'superseded', updated_seq = ?1, updated_at = ?2 WHERE id = ?3",
+            upd_params.view_of(),
+        )?
+    } else if was_confirmed_supersedes {
+        let chk_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(target_id)]
+        let other_rows = sql_query_params(
+            mut db,
+            "SELECT COUNT(*) FROM pm_relations WHERE target_id = ?1 AND relation = 'supersedes' AND judgment_status = 'confirmed'",
+            chk_params.view_of(),
+        )?
+        let other_supersedes = if other_rows.rows.is_empty() { 0i64 } else { cell_i64(other_rows, 0u64, 0u64) }
+        if other_supersedes == 0i64 {
+            let target_seq = next_change_seq(mut db)?
+            let upd_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(target_seq),
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.Int(target_id),
+            ]
+            let _ = sql_exec_params(
+                mut db,
+                "UPDATE pm_observations SET status = 'active', updated_seq = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'superseded'",
+                upd_params.view_of(),
+            )?
+        }
+    }
+}
+
+// --- Public Relation & Judgment APIs ---
+
+/// Add or upsert a relation between two observations.
+pub fn add_relation(
+    mut db: bsqlite.Database,
+    source_id: i64,
+    target_id: i64,
+    relation: str,
+    reason: str,
+    evidence: str,
+    confidence: f64,
+    judgment_status: str,
+) -> kite_ctx.core.memory.MemoryRelation needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    add_relation_impl(
+        mut db,
+        source_id,
+        target_id,
+        relation,
+        reason,
+        evidence,
+        confidence,
+        judgment_status,
+        .None,
+        false,
+    )?
+}
+
+/// Add or upsert a relation, enforcing same-project ownership and `expected_project_key`.
+pub fn add_relation_for_project(
+    mut db: bsqlite.Database,
+    source_id: i64,
+    target_id: i64,
+    relation: str,
+    reason: str,
+    evidence: str,
+    confidence: f64,
+    judgment_status: str,
+    expected_project_key: Option<str>,
+) -> kite_ctx.core.memory.MemoryRelation needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    add_relation_impl(
+        mut db,
+        source_id,
+        target_id,
+        relation,
+        reason,
+        evidence,
+        confidence,
+        judgment_status,
+        expected_project_key,
+        true,
+    )?
+}
+
+priv fn add_relation_impl(
+    mut db: bsqlite.Database,
+    source_id: i64,
+    target_id: i64,
+    relation: str,
+    reason: str,
+    evidence: str,
+    confidence: f64,
+    judgment_status: str,
+    expected_project_key: Option<str>,
+    enforce_same_project: bool,
+) -> kite_ctx.core.memory.MemoryRelation needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    if source_id == target_id {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "cannot relate an observation to itself" }
+    }
+    let expected = kite_ctx.core.memory.normalize_expected_project(expected_project_key)?
+    let norm_rel = kite_ctx.core.memory.validate_relation_kind(relation)?
+    let norm_status = kite_ctx.core.memory.normalize_judgment_status(judgment_status)
+    let clean_reason = kite_ctx.core.memory.redact_sensitive_memory_text(reason.trim())
+    let clean_evidence = kite_ctx.core.memory.redact_sensitive_memory_text(evidence.trim())
+    let clamped_conf = clamp_confidence(confidence)
+    let now = now_unix_secs_i64()
+
+    sql_exec(mut db, "BEGIN")?
+    let res = try {
+        let src_project = ensure_observation_exists(mut db, source_id)?
+        let dst_project = ensure_observation_exists(mut db, target_id)?
+        if enforce_same_project && src_project != dst_project {
+            fail kite_ctx.core.CtxError.InvalidInput {
+                message: "cannot relate observations across projects ('${src_project}' vs '${dst_project}')"
+            }
+        }
+        if expected is .Some(exp) {
+            if src_project != exp {
+                fail kite_ctx.core.CtxError.InvalidInput {
+                    message: "observation ${source_id} belongs to project '${src_project}', not '${exp}'"
+                }
+            }
+            if dst_project != exp {
+                fail kite_ctx.core.CtxError.InvalidInput {
+                    message: "observation ${target_id} belongs to project '${dst_project}', not '${exp}'"
+                }
+            }
+        }
+
+        if norm_status == "confirmed" {
+            let del_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(source_id),
+                bsqlite.OwnedVal.Int(target_id),
+                bsqlite.OwnedVal.text(norm_rel),
+            ]
+            let _ = sql_exec_params(
+                mut db,
+                "DELETE FROM pm_relations WHERE judgment_status = 'proposed' AND ((source_id = ?1 AND target_id = ?2) OR (source_id = ?2 AND target_id = ?1)) AND relation != ?3",
+                del_params.view_of(),
+            )?
+        }
+
+        let seq = next_change_seq(mut db)?
+        let sync_id = kite_ctx.core.memory.next_relation_sync_id(source_id, target_id, norm_rel, now, seq.to_u64())
+        let ins_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(source_id),
+            bsqlite.OwnedVal.Int(target_id),
+            bsqlite.OwnedVal.text(norm_rel),
+            bsqlite.OwnedVal.text(clean_reason),
+            bsqlite.OwnedVal.text(clean_evidence),
+            bsqlite.OwnedVal.Real(clamped_conf),
+            bsqlite.OwnedVal.text(norm_status),
+            bsqlite.OwnedVal.text(sync_id),
+            bsqlite.OwnedVal.Int(seq),
+            bsqlite.OwnedVal.Int(now),
+        ]
+        let _ = sql_exec_params(
+            mut db,
+            "INSERT INTO pm_relations (source_id, target_id, relation, reason, evidence, confidence, judgment_status, sync_id, marked_by_actor, updated_seq, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'agent', ?9, ?10, ?10) ON CONFLICT(source_id, target_id, relation) DO UPDATE SET reason = excluded.reason, evidence = excluded.evidence, confidence = excluded.confidence, judgment_status = excluded.judgment_status, marked_by_actor = excluded.marked_by_actor, sync_id = COALESCE(pm_relations.sync_id, excluded.sync_id), updated_seq = excluded.updated_seq, updated_at = excluded.updated_at",
+            ins_params.view_of(),
+        )?
+
+        if norm_rel == "supersedes" && norm_status == "confirmed" {
+            let target_seq = next_change_seq(mut db)?
+            let t_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(target_seq),
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.Int(target_id),
+            ]
+            let _ = sql_exec_params(
+                mut db,
+                "UPDATE pm_observations SET status = 'superseded', updated_seq = ?1, updated_at = ?2 WHERE id = ?3",
+                t_params.view_of(),
+            )?
+        }
+
+        let .Some(rel) = query_relation_by_triple(mut db, source_id, target_id, norm_rel)? else {
+            fail kite_ctx.core.CtxError.NotFound { message: "relation missing after upsert" }
+        }
+        sql_exec(mut db, "COMMIT")?
+        move rel
+    } catch {
+        e => {
+            try {
+                let _ = db.exec("ROLLBACK")?
+            } catch {
+                _ => {}
+            }
+            fail e
+        }
+    }
+    move res
+}
+
+/// Judge a relation by numeric `relation_id`, propagating `supersedes` status changes.
+pub fn judge_relation(
+    mut db: bsqlite.Database,
+    relation_id: i64,
+    relation: str,
+    judgment_status: str,
+    reason: str,
+    evidence: str,
+) -> Option<kite_ctx.core.memory.MemoryRelation> needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let norm_rel = kite_ctx.core.memory.validate_relation_kind(relation)?
+    let norm_status = kite_ctx.core.memory.normalize_judgment_status(judgment_status)
+    let clean_reason = kite_ctx.core.memory.redact_sensitive_memory_text(reason.trim())
+    let clean_evidence = kite_ctx.core.memory.redact_sensitive_memory_text(evidence.trim())
+    let now = now_unix_secs_i64()
+
+    sql_exec(mut db, "BEGIN")?
+    let res = try {
+        let .Some(prev) = query_relation_by_id(mut db, relation_id)? else {
+            sql_exec(mut db, "COMMIT")?
+            return .None
+        }
+        if prev.source_id == prev.target_id && norm_rel == "supersedes" {
+            fail kite_ctx.core.CtxError.InvalidInput {
+                message: "cannot mark a self-conflict relation as supersedes; judge as compatible, conflicts_with, or not_conflict"
+            }
+        }
+        let was_confirmed_supersedes = prev.relation == "supersedes" && prev.judgment_status == "confirmed"
+        let is_confirmed_supersedes = norm_rel == "supersedes" && norm_status == "confirmed"
+
+        let seq = next_change_seq(mut db)?
+        let effective_id = update_relation_handling_unique(
+            mut db,
+            relation_id,
+            prev.source_id,
+            prev.target_id,
+            norm_rel,
+            norm_status,
+            clean_reason,
+            clean_evidence,
+            .None,
+            .Some("agent"),
+            .None,
+            seq,
+            now,
+        )?
+
+        if prev.source_id != prev.target_id {
+            apply_supersedes_propagation(
+                mut db,
+                prev.target_id,
+                was_confirmed_supersedes,
+                is_confirmed_supersedes,
+                now,
+            )?
+        }
+
+        if norm_status == "confirmed" {
+            let del_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(effective_id),
+                bsqlite.OwnedVal.Int(prev.source_id),
+                bsqlite.OwnedVal.Int(prev.target_id),
+            ]
+            let _ = sql_exec_params(
+                mut db,
+                "DELETE FROM pm_relations WHERE judgment_status = 'proposed' AND id != ?1 AND ((source_id = ?2 AND target_id = ?3) OR (source_id = ?3 AND target_id = ?2))",
+                del_params.view_of(),
+            )?
+        }
+
+        let updated = query_relation_by_id(mut db, effective_id)?
+        sql_exec(mut db, "COMMIT")?
+        move updated
+    } catch {
+        e => {
+            try {
+                let _ = db.exec("ROLLBACK")?
+            } catch {
+                _ => {}
+            }
+            fail e
+        }
+    }
+    move res
+}
+
+/// Judge a pending relation by either numeric ID or `rel-<16-hex>` `sync_id`.
+/// Supports `related | compatible | scoped | conflicts_with | supersedes | not_conflict | fixes`.
+pub fn judge_pending_relation(
+    mut db: bsqlite.Database,
+    input: kite_ctx.core.memory.JudgeRelationInput,
+) -> kite_ctx.core.memory.JudgmentResult needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let jid = input.judgment_id.trim()
+    if jid.is_empty() {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "judgment_id cannot be empty" }
+    }
+    let norm_rel = kite_ctx.core.memory.validate_relation_kind(input.relation)?
+    let clean_reason = kite_ctx.core.memory.redact_sensitive_memory_text(input.reason.trim())
+    let clean_evidence = kite_ctx.core.memory.redact_sensitive_memory_text(input.evidence.trim())
+    let clamped_conf: Option<f64> = match input.confidence {
+        .Some(c) => .Some(clamp_confidence(c))
+        .None => .None
+    }
+    let actor = match trim_non_empty(input.actor) {
+        .Some(a) => move a
+        .None => "agent"
+    }
+    let model_prov = trim_non_empty(input.model_provenance)
+    let expected = kite_ctx.core.memory.normalize_expected_project(input.expected_project_key)?
+    let now = now_unix_secs_i64()
+
+    sql_exec(mut db, "BEGIN")?
+    let res = try {
+        let .Some((rel_id, existing_sync_id)) = lookup_relation_id_and_sync_id(mut db, jid)? else {
+            sql_exec(mut db, "COMMIT")?
+            return kite_ctx.core.memory.JudgmentResult {
+                judgment_id: move jid
+                relation: .None
+                sync_id: .None
+                applied: false
+                target_superseded: false
+                message: "judgment '${jid}' not found"
+            }
+        }
+        let .Some(prev) = query_relation_by_id(mut db, rel_id)? else {
+            sql_exec(mut db, "COMMIT")?
+            return kite_ctx.core.memory.JudgmentResult {
+                judgment_id: move jid
+                relation: .None
+                sync_id: .None
+                applied: false
+                target_superseded: false
+                message: "judgment '${jid}' not found"
+            }
+        }
+        if expected is .Some(exp) {
+            let p_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(prev.source_id)]
+            let proj_rows = sql_query_params(
+                mut db,
+                "SELECT project_key FROM pm_observations WHERE id = ?1",
+                p_params.view_of(),
+            )?
+            let src_proj = if proj_rows.rows.is_empty() { "" } else { cell_str(proj_rows, 0u64, 0u64) }
+            if src_proj != exp {
+                fail kite_ctx.core.CtxError.InvalidInput {
+                    message: "judgment '${jid}' belongs to project '${src_proj}', not '${exp}'"
+                }
+            }
+        }
+        if prev.source_id == prev.target_id && norm_rel == "supersedes" {
+            fail kite_ctx.core.CtxError.InvalidInput {
+                message: "cannot mark a self-conflict relation as supersedes; judge as compatible, conflicts_with, or not_conflict"
+            }
+        }
+
+        let was_confirmed_supersedes = prev.relation == "supersedes" && prev.judgment_status == "confirmed"
+        let is_confirmed_supersedes = norm_rel == "supersedes"
+        let seq = next_change_seq(mut db)?
+
+        let effective_id = update_relation_handling_unique(
+            mut db,
+            rel_id,
+            prev.source_id,
+            prev.target_id,
+            norm_rel,
+            "confirmed",
+            clean_reason,
+            clean_evidence,
+            clamped_conf,
+            .Some(actor),
+            model_prov,
+            seq,
+            now,
+        )?
+
+        if prev.source_id != prev.target_id {
+            apply_supersedes_propagation(
+                mut db,
+                prev.target_id,
+                was_confirmed_supersedes,
+                is_confirmed_supersedes,
+                now,
+            )?
+        }
+
+        let del_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(effective_id),
+            bsqlite.OwnedVal.Int(prev.source_id),
+            bsqlite.OwnedVal.Int(prev.target_id),
+        ]
+        let _ = sql_exec_params(
+            mut db,
+            "DELETE FROM pm_relations WHERE judgment_status = 'proposed' AND id != ?1 AND ((source_id = ?2 AND target_id = ?3) OR (source_id = ?3 AND target_id = ?2))",
+            del_params.view_of(),
+        )?
+
+        let s_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(effective_id)]
+        let s_rows = sql_query_params(
+            mut db,
+            "SELECT sync_id FROM pm_relations WHERE id = ?1",
+            s_params.view_of(),
+        )?
+        let final_sync_id: Option<str> = if !s_rows.rows.is_empty() && cell_opt_str(s_rows, 0u64, 0u64) is .Some(sid) {
+            .Some(move sid)
+        } else {
+            existing_sync_id
+        }
+        let updated = query_relation_by_id(mut db, effective_id)?
+        sql_exec(mut db, "COMMIT")?
+
+        kite_ctx.core.memory.JudgmentResult {
+            judgment_id: move jid
+            relation: move updated
+            sync_id: move final_sync_id
+            applied: true
+            target_superseded: is_confirmed_supersedes && prev.source_id != prev.target_id
+            message: "judged as '${norm_rel}'"
+        }
+    } catch {
+        e => {
+            try {
+                let _ = db.exec("ROLLBACK")?
+            } catch {
+                _ => {}
+            }
+            fail e
+        }
+    }
+    move res
+}
+
+/// Positional convenience wrapper for judging a relation by ID or `rel-<16-hex>` `sync_id`.
+pub fn judge_relation_ext(
+    mut db: bsqlite.Database,
+    judgment_id: str,
+    relation: str,
+    reason: str,
+    evidence: str,
+    confidence: Option<f64>,
+    actor: Option<str>,
+) -> kite_ctx.core.memory.JudgmentResult needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    judge_pending_relation(
+        mut db,
+        kite_ctx.core.memory.JudgeRelationInput {
+            judgment_id: judgment_id.clone()
+            relation: relation.clone()
+            reason: reason.clone()
+            evidence: evidence.clone()
+            confidence: confidence
+            actor: actor.clone()
+            model_provenance: .None
+            expected_project_key: .None
+        },
+    )?
+}
+
+/// Batch-judge multiple pending relations in order.
+pub fn judge_many(
+    mut db: bsqlite.Database,
+    inputs: Vec<kite_ctx.core.memory.JudgeRelationInput>,
+) -> Vec<kite_ctx.core.memory.JudgmentResult> needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let results: Vec<kite_ctx.core.memory.JudgmentResult> = []
+    let i: u64 = 0u64
+    while i < inputs.len() {
+        let item = inputs[i].clone()
+        results.push(judge_pending_relation(mut db, item)?)
+        i += 1u64
+    }
+    move results
+}
+
+/// Compare two observations in the same project, persisting the judged relation with
+/// model provenance, caching `not_conflict` verdicts, and propagating `supersedes`.
+pub fn compare_observations(
+    mut db: bsqlite.Database,
+    input: kite_ctx.core.memory.CompareObservationsInput,
+) -> kite_ctx.core.memory.CompareResult needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    if input.id_a == input.id_b {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "cannot compare an observation with itself" }
+    }
+    let norm_rel = kite_ctx.core.memory.validate_relation_kind(input.relation)?
+    let expected = kite_ctx.core.memory.normalize_expected_project(input.expected_project_key)?
+    let clean_reasoning = kite_ctx.core.memory.redact_sensitive_memory_text(input.reasoning.trim())
+    let clamped_conf = clamp_confidence(input.confidence)
+    let actor = match trim_non_empty(input.actor) {
+        .Some(a) => move a
+        .None => "agent"
+    }
+    let model_prov = trim_non_empty(input.model)
+    let now = now_unix_secs_i64()
+
+    sql_exec(mut db, "BEGIN")?
+    let res = try {
+        let proj_a = ensure_observation_exists(mut db, input.id_a)?
+        let proj_b = ensure_observation_exists(mut db, input.id_b)?
+        if proj_a != proj_b {
+            fail kite_ctx.core.CtxError.InvalidInput {
+                message: "cannot compare observations across projects ('${proj_a}' vs '${proj_b}')"
+            }
+        }
+        if expected is .Some(exp) {
+            if proj_a != exp {
+                fail kite_ctx.core.CtxError.InvalidInput {
+                    message: "observations belong to project '${proj_a}', not '${exp}'"
+                }
+            }
+        }
+
+        let del_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(input.id_a),
+            bsqlite.OwnedVal.Int(input.id_b),
+            bsqlite.OwnedVal.text(norm_rel),
+        ]
+        let _ = sql_exec_params(
+            mut db,
+            "DELETE FROM pm_relations WHERE judgment_status = 'proposed' AND ((source_id = ?1 AND target_id = ?2) OR (source_id = ?2 AND target_id = ?1)) AND relation != ?3",
+            del_params.view_of(),
+        )?
+
+        let seq = next_change_seq(mut db)?
+        let sync_id = kite_ctx.core.memory.next_relation_sync_id(input.id_a, input.id_b, norm_rel, now, seq.to_u64())
+        let ins_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(input.id_a),
+            bsqlite.OwnedVal.Int(input.id_b),
+            bsqlite.OwnedVal.text(norm_rel),
+            bsqlite.OwnedVal.text(clean_reasoning),
+            bsqlite.OwnedVal.Real(clamped_conf),
+            bsqlite.OwnedVal.text(sync_id),
+            bsqlite.OwnedVal.text(actor),
+            opt_str_param(model_prov),
+            bsqlite.OwnedVal.Int(seq),
+            bsqlite.OwnedVal.Int(now),
+        ]
+        let _ = sql_exec_params(
+            mut db,
+            "INSERT INTO pm_relations (source_id, target_id, relation, reason, evidence, confidence, judgment_status, sync_id, marked_by_actor, model_provenance, updated_seq, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'compare_observations', ?5, 'confirmed', ?6, ?7, ?8, ?9, ?10, ?10) ON CONFLICT(source_id, target_id, relation) DO UPDATE SET reason = excluded.reason, evidence = excluded.evidence, confidence = excluded.confidence, judgment_status = 'confirmed', sync_id = COALESCE(pm_relations.sync_id, excluded.sync_id), marked_by_actor = excluded.marked_by_actor, model_provenance = COALESCE(excluded.model_provenance, pm_relations.model_provenance), updated_seq = excluded.updated_seq, updated_at = excluded.updated_at",
+            ins_params.view_of(),
+        )?
+
+        let target_superseded = norm_rel == "supersedes"
+        if target_superseded {
+            let target_seq = next_change_seq(mut db)?
+            let t_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(target_seq),
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.Int(input.id_b),
+            ]
+            let _ = sql_exec_params(
+                mut db,
+                "UPDATE pm_observations SET status = 'superseded', updated_seq = ?1, updated_at = ?2 WHERE id = ?3",
+                t_params.view_of(),
+            )?
+        }
+
+        let .Some(rel) = query_relation_by_triple(mut db, input.id_a, input.id_b, norm_rel)? else {
+            fail kite_ctx.core.CtxError.NotFound { message: "relation missing after compare" }
+        }
+        let s_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(rel.id)]
+        let s_rows = sql_query_params(
+            mut db,
+            "SELECT COALESCE(sync_id, '') FROM pm_relations WHERE id = ?1",
+            s_params.view_of(),
+        )?
+        let stored_sync_id = if s_rows.rows.is_empty() { "" } else { cell_str(s_rows, 0u64, 0u64) }
+        sql_exec(mut db, "COMMIT")?
+
+        kite_ctx.core.memory.CompareResult {
+            relation: move rel
+            sync_id: move stored_sync_id
+            cached_not_conflict: norm_rel == "not_conflict"
+            target_superseded: target_superseded
+        }
+    } catch {
+        e => {
+            try {
+                let _ = db.exec("ROLLBACK")?
+            } catch {
+                _ => {}
+            }
+            fail e
+        }
+    }
+    move res
+}
+
+/// List proposed pending judgments, optionally scoped to `project_key`.
+pub fn list_pending_judgments(
+    mut db: bsqlite.Database,
+    project_key: Option<str>,
+    limit: u64,
+) -> Vec<kite_ctx.core.memory.PendingJudgment> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    if limit == 0u64 {
+        return []
+    }
+    let capped = if limit > kite_ctx.core.memory.MAX_SEARCH_LIMIT {
+        kite_ctx.core.memory.MAX_SEARCH_LIMIT.to_i64()
+    } else {
+        limit.to_i64()
+    }
+    let pk = trim_non_empty(project_key)
+    let rows = match pk {
+        .Some(proj) => {
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(proj),
+                bsqlite.OwnedVal.Int(capped),
+            ]
+            sql_query_params(
+                mut db,
+                "SELECT r.id, COALESCE(r.sync_id, ''), r.source_id, r.target_id, r.relation, r.reason, r.evidence, r.confidence, r.judgment_status, s.title, t.title, t.summary, r.created_at, r.updated_at FROM pm_relations r JOIN pm_observations s ON s.id = r.source_id AND s.deleted_at IS NULL JOIN pm_observations t ON t.id = r.target_id AND t.deleted_at IS NULL WHERE r.judgment_status = 'proposed' AND s.project_key = ?1 ORDER BY r.updated_at DESC, r.id DESC LIMIT ?2",
+                params.view_of(),
+            )?
+        }
+        .None => {
+            let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(capped)]
+            sql_query_params(
+                mut db,
+                "SELECT r.id, COALESCE(r.sync_id, ''), r.source_id, r.target_id, r.relation, r.reason, r.evidence, r.confidence, r.judgment_status, s.title, t.title, t.summary, r.created_at, r.updated_at FROM pm_relations r JOIN pm_observations s ON s.id = r.source_id AND s.deleted_at IS NULL JOIN pm_observations t ON t.id = r.target_id AND t.deleted_at IS NULL WHERE r.judgment_status = 'proposed' ORDER BY r.updated_at DESC, r.id DESC LIMIT ?1",
+                params.view_of(),
+            )?
+        }
+    }
+    let out: Vec<kite_ctx.core.memory.PendingJudgment> = []
+    let r: u64 = 0u64
+    while r < rows.rows.len() {
+        out.push(map_pending_judgment_row(rows, r))
+        r += 1u64
+    }
+    move out
+}

@@ -1,0 +1,379 @@
+namespace kite_ctx.protocol.loop_guard
+
+priv const HEREDOC_OPEN_PATTERN: str = "<<(-?)\\s*(?:'([A-Za-z_][A-Za-z0-9_]*)'|\"([A-Za-z_][A-Za-z0-9_]*)\"|([A-Za-z_][A-Za-z0-9_]*))"
+priv const APPLY_PATCH_PATTERN: str = "(?m)^\\*\\*\\*\\s+(?:Update|Add|Delete)\\s+File:\\s*(.+?)\\s*$"
+priv const REDIRECT_PATTERN: str = "(?:^|[\\s;|&])(?:\\d*>>?)\\s*([^\\s;&|<>]+)"
+priv const TEE_PATTERN: str = "(?:^|[;&|]\\s*|\\s)tee\\b([^;&|\\n]*)"
+priv const SED_INPLACE_PATTERN: str = "(?:^|[;&|]\\s*|\\s)sed\\b([^;&|\\n]*)"
+priv const PERL_INPLACE_PATTERN: str = "(?:^|[;&|]\\s*|\\s)perl\\b([^;&|\\n]*)"
+priv const INLINE_WRITE_PATTERN: str = "(?:\\bopen\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*,\\s*['\"][wax+][^'\"]*['\"]|\\bPath\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)\\s*\\.\\s*write_(?:text|bytes)\\s*\\(|\\b(?:fs\\.)?(?:writeFileSync|writeFile|appendFileSync|appendFile)\\s*\\(\\s*['\"]([^'\"]+)['\"]|\\bFile\\.(?:write|open)\\s*\\(\\s*['\"]([^'\"]+)['\"]|\\bopen\\s*\\([^,]+,\\s*['\"]>>?['\"]\\s*,\\s*['\"]([^'\"]+)['\"])"
+priv const GIT_CHECKOUT_PATTERN: str = "(?:^|[;&|]\\s*|\\s)git\\s+checkout\\s+(?:[^;&|\\n]*?\\s)?--\\s+([^;&|\\n]+)"
+priv const GIT_RESTORE_PATTERN: str = "(?:^|[;&|]\\s*|\\s)git\\s+restore\\b([^;&|\\n]+)"
+
+priv struct HeredocDelim {
+    pub delim: str
+    pub strip_tabs: bool
+}
+
+/// Strip heredoc bodies (`<<EOF ... EOF`, `<<-'EOF' ... EOF`, etc.) from a shell command
+/// while keeping the command lines themselves so heredoc payloads never masquerade as commands.
+pub fn strip_heredocs(cmd: str) -> str {
+    let out: Vec<str> = []
+    let active: Vec<HeredocDelim> = []
+    let open_re = compile_regex_opt(HEREDOC_OPEN_PATTERN)
+
+    let at: u64 = 0u64
+    let n = cmd.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(cmd, mut at)
+        let line = cmd[start..end]
+
+        if !active.is_empty() {
+            let head = active[0u64]
+            let candidate = trim_trailing_cr(line)
+            if head.strip_tabs {
+                candidate = trim_leading_tabs(candidate)
+            }
+            if candidate == head.delim {
+                let next_active: Vec<HeredocDelim> = []
+                let ai: u64 = 1u64
+                while ai < active.len() {
+                    next_active.push(active[ai].clone())
+                    ai += 1u64
+                }
+                active = next_active
+            }
+            continue
+        }
+
+        out.push(line.clone())
+        if open_re is .Some(m) {
+            let caps_list = m.captures_all(line)
+            let ci: u64 = 0u64
+            while ci < caps_list.len() {
+                let cap = caps_list[ci]
+                let strip_tabs = match cap.text(line, 1u64) {
+                    .Some("-") => true
+                    _ => false
+                }
+                let delim_opt: Option<str> = match cap.text(line, 2u64) {
+                    .Some(s) => .Some(move s)
+                    .None => match cap.text(line, 3u64) {
+                        .Some(s) => .Some(move s)
+                        .None => cap.text(line, 4u64)
+                    }
+                }
+                if delim_opt is .Some(d) {
+                    active.push(HeredocDelim { delim: move d, strip_tabs: strip_tabs })
+                }
+                ci += 1u64
+            }
+        }
+    }
+
+    std.text.join(out, "\n")
+}
+
+priv fn trim_trailing_cr(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '\r' {
+        end -= 1u64
+    }
+    s[0u64..end]
+}
+
+priv fn trim_leading_tabs(s: str) -> str {
+    let start: u64 = 0u64
+    let n = s.len()
+    while start < n && s.byte(start) == '\t' {
+        start += 1u64
+    }
+    s[start..n]
+}
+
+priv fn push_unique_basename(mut out: Vec<str>, mut seen: Set<str>, raw: str) {
+    let trimmed = trim_quotes_owned(raw.trim())
+    if trimmed.is_empty() || trimmed == "-" || trimmed.starts_with("&") {
+        return
+    }
+    if std.text.eq_ignore_ascii_case(trimmed, "/dev/null") || std.text.eq_ignore_ascii_case(trimmed, "/dev/stderr") || std.text.eq_ignore_ascii_case(trimmed, "/dev/stdout") || std.text.eq_ignore_ascii_case(trimmed, "nul") {
+        return
+    }
+    if normalize_basename(trimmed) is .Some(base) {
+        if seen.insert(base.clone()) {
+            out.push(move base)
+        }
+    }
+}
+
+/// Extract basenames of files mutated by shell commands (`sed -i`, `>`/`>>`, `tee`,
+/// inline Python/Node/Ruby/Perl file writes, and `apply_patch` headers).
+pub fn shell_edit_targets(cmd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+
+    if compile_regex_opt(APPLY_PATCH_PATTERN) is .Some(m) {
+        let caps_list = m.captures_all(cmd)
+        let i: u64 = 0u64
+        while i < caps_list.len() {
+            if caps_list[i].text(cmd, 1u64) is .Some(path) {
+                push_unique_basename(mut out, mut seen, path)
+            }
+            i += 1u64
+        }
+    }
+
+    let stripped = strip_heredocs(cmd)
+
+    if compile_regex_opt(INLINE_WRITE_PATTERN) is .Some(m) {
+        let caps_list = m.captures_all(stripped)
+        let i: u64 = 0u64
+        while i < caps_list.len() {
+            let g: u64 = 1u64
+            while g <= 5u64 {
+                if caps_list[i].text(stripped, g) is .Some(path) {
+                    push_unique_basename(mut out, mut seen, path)
+                }
+                g += 1u64
+            }
+            i += 1u64
+        }
+    }
+
+    if compile_regex_opt(REDIRECT_PATTERN) is .Some(m) {
+        let caps_list = m.captures_all(stripped)
+        let i: u64 = 0u64
+        while i < caps_list.len() {
+            if caps_list[i].text(stripped, 1u64) is .Some(target) {
+                push_unique_basename(mut out, mut seen, target)
+            }
+            i += 1u64
+        }
+    }
+
+    if compile_regex_opt(TEE_PATTERN) is .Some(m) {
+        let caps_list = m.captures_all(stripped)
+        let i: u64 = 0u64
+        while i < caps_list.len() {
+            if caps_list[i].text(stripped, 1u64) is .Some(args) {
+                let toks = split_shell_tokens(args)
+                let ti: u64 = 0u64
+                while ti < toks.len() {
+                    if !toks[ti].starts_with("-") {
+                        push_unique_basename(mut out, mut seen, toks[ti])
+                    }
+                    ti += 1u64
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    if compile_regex_opt(SED_INPLACE_PATTERN) is .Some(m) {
+        let caps_list = m.captures_all(stripped)
+        let i: u64 = 0u64
+        while i < caps_list.len() {
+            if caps_list[i].text(stripped, 1u64) is .Some(args) {
+                let targets = extract_inplace_sed_or_perl_targets(args, true)
+                let ti: u64 = 0u64
+                while ti < targets.len() {
+                    push_unique_basename(mut out, mut seen, targets[ti])
+                    ti += 1u64
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    if compile_regex_opt(PERL_INPLACE_PATTERN) is .Some(m) {
+        let caps_list = m.captures_all(stripped)
+        let i: u64 = 0u64
+        while i < caps_list.len() {
+            if caps_list[i].text(stripped, 1u64) is .Some(args) {
+                let targets = extract_inplace_sed_or_perl_targets(args, false)
+                let ti: u64 = 0u64
+                while ti < targets.len() {
+                    push_unique_basename(mut out, mut seen, targets[ti])
+                    ti += 1u64
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    out
+}
+
+/// Extract basenames reverted via `git checkout -- <paths>` or `git restore <paths>`.
+pub fn shell_revert_targets(cmd: str) -> Vec<str> {
+    let stripped = strip_heredocs(cmd)
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+
+    if compile_regex_opt(GIT_CHECKOUT_PATTERN) is .Some(m) {
+        let caps_list = m.captures_all(stripped)
+        let i: u64 = 0u64
+        while i < caps_list.len() {
+            if caps_list[i].text(stripped, 1u64) is .Some(rest) {
+                let toks = split_shell_tokens(rest)
+                let ti: u64 = 0u64
+                while ti < toks.len() {
+                    if !toks[ti].starts_with("-") {
+                        push_unique_basename(mut out, mut seen, toks[ti])
+                    }
+                    ti += 1u64
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    if compile_regex_opt(GIT_RESTORE_PATTERN) is .Some(m) {
+        let caps_list = m.captures_all(stripped)
+        let i: u64 = 0u64
+        while i < caps_list.len() {
+            if caps_list[i].text(stripped, 1u64) is .Some(rest) {
+                let after_dd = false
+                let toks = split_shell_tokens(rest)
+                let ti: u64 = 0u64
+                while ti < toks.len() {
+                    let tok = toks[ti]
+                    if tok == "--" {
+                        after_dd = true
+                        ti += 1u64
+                        continue
+                    }
+                    if !after_dd && tok.starts_with("-") {
+                        if tok == "-s" || tok == "--source" {
+                            ti += 2u64
+                            continue
+                        }
+                        ti += 1u64
+                        continue
+                    }
+                    push_unique_basename(mut out, mut seen, tok)
+                    ti += 1u64
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    out
+}
+
+priv fn extract_inplace_sed_or_perl_targets(args: str, is_sed: bool) -> Vec<str> {
+    let tokens = split_shell_tokens(args)
+    let has_inplace = false
+    let skip_next = false
+    let seen_expr = false
+    let files: Vec<str> = []
+
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i]
+        i += 1u64
+        if skip_next {
+            skip_next = false
+            seen_expr = true
+            continue
+        }
+        if tok == "--" {
+            continue
+        }
+        if tok.starts_with("-") && tok.len() > 1u64 {
+            if tok == "-i" || tok.starts_with("-i") || tok == "--in-place" || tok.starts_with("--in-place=") {
+                has_inplace = true
+                continue
+            }
+            if tok == "-e" || tok == "-f" || (is_sed && tok == "--expression") || (is_sed && tok == "--file") {
+                skip_next = true
+                continue
+            }
+            continue
+        }
+        if is_sed && has_inplace && !seen_expr && tok.is_empty() {
+            continue
+        }
+        if !seen_expr {
+            seen_expr = true
+            continue
+        }
+        files.push(tok.clone())
+    }
+
+    if has_inplace {
+        files
+    } else {
+        []
+    }
+}
+
+priv fn split_shell_tokens(input: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let current = std.bytes.Bytes.new()
+    let quote: Option<u8> = .None
+    let escape = false
+    let had_token = false
+
+    let i: u64 = 0u64
+    let n = input.len()
+    while i < n {
+        let b = input.byte(i)
+        i += 1u64
+        if escape {
+            current.push_byte(b)
+            escape = false
+            had_token = true
+            continue
+        }
+        let in_single = match quote {
+            .Some('\'') => true
+            _ => false
+        }
+        if b == '\\' && !in_single {
+            escape = true
+            had_token = true
+            continue
+        }
+        if quote is .Some(q) {
+            if b == q {
+                quote = .None
+            } else {
+                current.push_byte(b)
+            }
+            had_token = true
+            continue
+        }
+        if b == '\'' || b == '"' {
+            quote = .Some(b)
+            had_token = true
+            continue
+        }
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            if had_token {
+                let s = try {
+                    std.bytes.Bytes.into_str(move current)?
+                } catch {
+                    Malformed { .. } => ""
+                }
+                tokens.push(move s)
+                current = std.bytes.Bytes.new()
+                had_token = false
+            }
+        } else {
+            current.push_byte(b)
+            had_token = true
+        }
+    }
+    if had_token {
+        let s = try {
+            std.bytes.Bytes.into_str(move current)?
+        } catch {
+            Malformed { .. } => ""
+        }
+        tokens.push(move s)
+    }
+    tokens
+}

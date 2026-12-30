@@ -1,0 +1,242 @@
+namespace kite_ctx.core
+
+/// Content classification used by the deterministic router before compression.
+/// Mirrors Rust `kite_ctx::pipeline::ContentKind`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ContentKind {
+    Auto
+    Json
+    Diff
+    Grep
+    Paths
+    Log
+    AxTree
+    Dom
+    NetworkWaterfall
+    Text
+}
+
+/// Output produced by running text through the optimization pipeline.
+/// Mirrors Rust `kite_ctx::pipeline::CompressedPayload`.
+@derive(Eq, Show, std.Json)
+pub struct CompressedPayload {
+    pub text: str
+    pub kind: ContentKind
+    pub receipt: SavingsReceipt
+}
+
+/// Classify raw text deterministically using lightweight structural inspection (zero ML).
+/// Mirrors Rust `kite_ctx::pipeline::detect_content_kind`.
+pub fn detect_content_kind(text: str) -> ContentKind {
+    let trimmed: view str = text.trim_view()
+    if trimmed.is_empty() {
+        return .Text
+    }
+
+    if (trimmed.starts_with("[") && trimmed.ends_with("]")) || (trimmed.starts_with("{") && trimmed.ends_with("}")) {
+        let parsed = try {
+            let _ = std.json.Value.parse(trimmed.to_owned())?
+            true
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if parsed {
+            return .Json
+        }
+    }
+
+    let diff_markers: u64 = 0u64
+    let grep_lines: u64 = 0u64
+    let path_lines: u64 = 0u64
+    let ax_lines: u64 = 0u64
+    let dom_signals: u64 = 0u64
+    let net_lines: u64 = 0u64
+    let non_empty: u64 = 0u64
+    let seen_lines: u64 = 0u64
+
+    let at: u64 = 0u64
+    let n = trimmed.len()
+    while at < n && seen_lines < 60u64 {
+        let start = at
+        let end = std.bytes.next_line(trimmed, mut at)
+        seen_lines += 1u64
+        let raw_line: view str = trimmed[start..end]
+        let l: view str = trim_end_view(raw_line)
+        if l.is_empty() {
+            continue
+        }
+        non_empty += 1u64
+        if l.starts_with("diff --git ") || l.starts_with("@@ ") || l.starts_with("index ") || l.starts_with("--- ") || l.starts_with("+++ ") {
+            diff_markers += 1u64
+        }
+        if is_grep_line(l) {
+            grep_lines += 1u64
+        } else if is_path_like_line(l) {
+            path_lines += 1u64
+        }
+        if is_ax_tree_line(l) {
+            ax_lines += 1u64
+        }
+        if is_dom_line(l) {
+            dom_signals += 1u64
+        }
+        if is_network_waterfall_line(l) {
+            net_lines += 1u64
+        }
+    }
+
+    if diff_markers >= 2u64 {
+        return .Diff
+    }
+    if non_empty >= 2u64 && net_lines * 10u64 >= non_empty * 6u64 {
+        return .NetworkWaterfall
+    }
+    if non_empty >= 2u64 && ax_lines * 10u64 >= non_empty * 5u64 {
+        return .AxTree
+    }
+    if dom_signals >= 2u64 || trimmed.starts_with("<!DOCTYPE html") || trimmed.starts_with("<html") || trimmed.starts_with("<svg") {
+        return .Dom
+    }
+    if non_empty >= 3u64 && grep_lines * 10u64 >= non_empty * 6u64 {
+        return .Grep
+    }
+    if non_empty >= 4u64 && path_lines * 10u64 >= non_empty * 8u64 {
+        return .Paths
+    }
+    if non_empty >= 6u64 {
+        return .Log
+    }
+    .Text
+}
+
+priv fn trim_end_view(s: view str) -> view str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end]
+}
+
+priv fn trim_start_view(s: view str) -> view str {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    s[i..n]
+}
+
+priv fn is_ax_tree_line(line: view str) -> bool {
+    let t: view str = trim_start_view(line)
+    while t.starts_with("- ") {
+        t = trim_start_view(t[2u64..t.len()])
+    }
+    if t.is_empty() {
+        return false
+    }
+    if t.contains("[@e") || t.contains("[ref=e") || t.starts_with("@e") {
+        return true
+    }
+    let role_end: u64 = 0u64
+    let tn = t.len()
+    while role_end < tn {
+        let b = t.byte(role_end)
+        if b == ' ' || b == '"' || b == '[' {
+            break
+        }
+        role_end += 1u64
+    }
+    let role: view str = t[0u64..role_end]
+    let known = match role {
+        "RootWebArea" | "WebArea" | "banner" | "navigation" | "main" | "contentinfo" | "complementary" | "button" | "link" | "textbox" | "searchbox" | "heading" | "checkbox" | "radio" | "combobox" | "menuitem" | "tab" | "switch" => true
+        _ => false
+    }
+    known && (t.contains("\"") || t.contains("[") || role_end == tn)
+}
+
+priv fn is_dom_line(line: view str) -> bool {
+    let t: view str = line.trim_view()
+    (t.starts_with("<") && t.contains(">")) && (t.contains("</") || t.starts_with("<div") || t.starts_with("<span") || t.starts_with("<svg") || t.starts_with("<style") || t.starts_with("<html") || t.starts_with("<body") || t.starts_with("<button") || t.starts_with("<input") || t.starts_with("<path"))
+}
+
+priv fn is_network_waterfall_line(line: view str) -> bool {
+    let t: view str = line.trim_view()
+    let has_method = t.contains("GET ") || t.contains("POST ") || t.contains("PUT ") || t.contains("PATCH ") || t.contains("DELETE ") || t.contains("HEAD ") || t.contains("OPTIONS ")
+    if !has_method {
+        return false
+    }
+    let has_url = t.contains("http://") || t.contains("https://") || t.contains(" /")
+    if has_url {
+        return true
+    }
+    // Check for any 3-digit whitespace-delimited HTTP status token
+    let i: u64 = 0u64
+    let n = t.len()
+    while i < n {
+        while i < n && (t.byte(i) == ' ' || t.byte(i) == '\t') {
+            i += 1u64
+        }
+        let tok_start = i
+        while i < n && t.byte(i) != ' ' && t.byte(i) != '\t' {
+            i += 1u64
+        }
+        if i - tok_start == 3u64 {
+            let b0 = t.byte(tok_start)
+            let b1 = t.byte(tok_start + 1u64)
+            let b2 = t.byte(tok_start + 2u64)
+            if b0 >= '0' && b0 <= '9' && b1 >= '0' && b1 <= '9' && b2 >= '0' && b2 <= '9' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_grep_line(line: view str) -> bool {
+    let n = line.len()
+    let first_colon = std.bytes.find_byte(line, 0u64, n, ':')
+    if first_colon == n || first_colon == 0u64 {
+        return false
+    }
+    if first_colon == 1u64 && n > 2u64 && line.byte(2u64) == '\\' {
+        let next_colon = std.bytes.find_byte(line, 3u64, n, ':')
+        if next_colon == n {
+            return false
+        }
+        return has_numeric_line_prefix(line, next_colon + 1u64, n)
+    }
+    has_numeric_line_prefix(line, first_colon + 1u64, n)
+}
+
+priv fn has_numeric_line_prefix(line: view str, from: u64, n: u64) -> bool {
+    if from >= n {
+        return false
+    }
+    let second_colon = std.bytes.find_byte(line, from, n, ':')
+    if second_colon == n || second_colon == from {
+        return false
+    }
+    let i = from
+    while i < second_colon {
+        let b = line.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_path_like_line(line: view str) -> bool {
+    !line.contains(" ") && (line.contains("/") || line.contains("\\")) && !line.starts_with("http://") && !line.starts_with("https://")
+}

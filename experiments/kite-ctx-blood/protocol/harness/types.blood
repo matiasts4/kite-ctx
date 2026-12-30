@@ -1,0 +1,671 @@
+namespace kite_ctx.protocol.harness
+
+// Core data types and pure in-memory filesystem service for the Kite Multi-Host Harness Manager.
+// 100% pure (`caps: []` in `kite_ctx.protocol`): filesystem operations are modeled through
+// `service HarnessFs` with an isolated in-memory layer for deterministic planning and testing.
+
+/// Supported coding-agent host environments managed by the Kite Harness Manager.
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub enum HarnessHost {
+    Antigravity
+    Claude
+    OpenCode
+    Cursor
+    Codex
+    Gemini
+    Copilot
+    Grok
+}
+
+pub fn all_harness_hosts() -> Vec<HarnessHost> {
+    [
+        HarnessHost.Antigravity,
+        HarnessHost.Claude,
+        HarnessHost.OpenCode,
+        HarnessHost.Cursor,
+        HarnessHost.Codex,
+        HarnessHost.Gemini,
+        HarnessHost.Copilot,
+        HarnessHost.Grok,
+    ]
+}
+
+pub fn parse_harness_host(raw: str) -> HarnessHost fails { kite_ctx.core.CtxError } {
+    let key = std.text.ascii_lower_str(raw.trim())
+    match key {
+        "antigravity" => .Antigravity
+        "agy" => .Antigravity
+        "claude" => .Claude
+        "claude-code" => .Claude
+        "claude_code" => .Claude
+        "opencode" => .OpenCode
+        "open-code" => .OpenCode
+        "open_code" => .OpenCode
+        "cursor" => .Cursor
+        "codex" => .Codex
+        "gemini" => .Gemini
+        "gemini-cli" => .Gemini
+        "gemini_cli" => .Gemini
+        "copilot" => .Copilot
+        "copilot-cli" => .Copilot
+        "github-copilot" => .Copilot
+        "github_copilot" => .Copilot
+        "grok" => .Grok
+        _ => fail kite_ctx.core.CtxError.InvalidInput {
+            message: "unknown harness host '$raw' (expected antigravity|claude|opencode|cursor|codex|gemini|copilot|grok)"
+        }
+    }
+}
+
+pub fn harness_host_as_str(host: HarnessHost) -> str {
+    match host {
+        .Antigravity => "antigravity"
+        .Claude => "claude"
+        .OpenCode => "opencode"
+        .Cursor => "cursor"
+        .Codex => "codex"
+        .Gemini => "gemini"
+        .Copilot => "copilot"
+        .Grok => "grok"
+    }
+}
+
+pub fn harness_host_display_name(host: HarnessHost) -> str {
+    match host {
+        .Antigravity => "Antigravity"
+        .Claude => "Claude Code"
+        .OpenCode => "OpenCode"
+        .Cursor => "Cursor"
+        .Codex => "Codex"
+        .Gemini => "Gemini CLI"
+        .Copilot => "Copilot CLI"
+        .Grok => "Grok"
+    }
+}
+
+/// Configurable surface managed on each host.
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub enum HarnessComponent {
+    MemoryMcp
+    AlwaysOnRules
+    Hooks
+    PermissionGuardrails
+}
+
+pub fn all_harness_components() -> Vec<HarnessComponent> {
+    [
+        HarnessComponent.MemoryMcp,
+        HarnessComponent.AlwaysOnRules,
+        HarnessComponent.Hooks,
+        HarnessComponent.PermissionGuardrails,
+    ]
+}
+
+pub fn default_harness_components() -> Vec<HarnessComponent> {
+    [
+        HarnessComponent.MemoryMcp,
+        HarnessComponent.AlwaysOnRules,
+        HarnessComponent.Hooks,
+    ]
+}
+
+pub fn parse_harness_component(raw: str) -> HarnessComponent fails { kite_ctx.core.CtxError } {
+    let key = std.text.ascii_lower_str(raw.trim())
+    match key {
+        "memory_mcp" => .MemoryMcp
+        "memory-mcp" => .MemoryMcp
+        "mcp" => .MemoryMcp
+        "memory" => .MemoryMcp
+        "always_on_rules" => .AlwaysOnRules
+        "always-on-rules" => .AlwaysOnRules
+        "rules" => .AlwaysOnRules
+        "hooks" => .Hooks
+        "hook" => .Hooks
+        "permission_guardrails" => .PermissionGuardrails
+        "permission-guardrails" => .PermissionGuardrails
+        "guardrails" => .PermissionGuardrails
+        "permissions" => .PermissionGuardrails
+        _ => fail kite_ctx.core.CtxError.InvalidInput {
+            message: "unknown harness component '$raw' (expected memory_mcp|always_on_rules|hooks|permission_guardrails)"
+        }
+    }
+}
+
+pub fn harness_component_as_str(comp: HarnessComponent) -> str {
+    match comp {
+        .MemoryMcp => "memory_mcp"
+        .AlwaysOnRules => "always_on_rules"
+        .Hooks => "hooks"
+        .PermissionGuardrails => "permission_guardrails"
+    }
+}
+
+pub fn harness_component_display_name(comp: HarnessComponent) -> str {
+    match comp {
+        .MemoryMcp => "Kite Unified Memory MCP"
+        .AlwaysOnRules => "Budget-Safe Always-On Rules"
+        .Hooks => "Fail-Open Lifecycle Hooks"
+        .PermissionGuardrails => "Sensitive-File Permission Guardrails"
+    }
+}
+
+/// Coordinated harness and context-economy operating profile.
+@derive(Copy, Eq, Show, std.Json)
+pub enum HarnessProfile {
+    Economic
+    Balanced
+    DeepAudit
+}
+
+pub fn all_harness_profiles() -> Vec<HarnessProfile> {
+    [
+        HarnessProfile.Economic,
+        HarnessProfile.Balanced,
+        HarnessProfile.DeepAudit,
+    ]
+}
+
+pub fn parse_harness_profile(raw: str) -> HarnessProfile fails { kite_ctx.core.CtxError } {
+    let key = std.text.ascii_lower_str(raw.trim())
+    match key {
+        "economic" => .Economic
+        "eco" => .Economic
+        "frugal" => .Economic
+        "balanced" => .Balanced
+        "default" => .Balanced
+        "deep-audit" => .DeepAudit
+        "deep_audit" => .DeepAudit
+        "deepaudit" => .DeepAudit
+        "audit" => .DeepAudit
+        _ => fail kite_ctx.core.CtxError.InvalidInput {
+            message: "unknown harness profile '$raw' (expected economic|balanced|deep-audit)"
+        }
+    }
+}
+
+pub fn harness_profile_as_str(profile: HarnessProfile) -> str {
+    match profile {
+        .Economic => "economic"
+        .Balanced => "balanced"
+        .DeepAudit => "deep-audit"
+    }
+}
+
+/// Declarative options controlling harness planning and application.
+@derive(Eq, Show, std.Json)
+pub struct HarnessOptions {
+    pub hosts: Vec<HarnessHost>
+    pub components: Vec<HarnessComponent>
+    pub profile: HarnessProfile
+    pub replace_external_memory: bool
+    pub include_permission_guardrails: bool
+    pub kite_bin: str
+    pub memory_http_url: Option<str> = .None
+    pub memory_http_token: Option<str> = .None
+}
+
+pub fn default_harness_options() -> HarnessOptions {
+    HarnessOptions {
+        hosts: Vec.new<HarnessHost>()
+        components: Vec.new<HarnessComponent>()
+        profile: HarnessProfile.Balanced
+        replace_external_memory: false
+        include_permission_guardrails: false
+        kite_bin: "kite"
+        memory_http_url: .None
+        memory_http_token: .None
+    }
+}
+
+pub fn vec_contains_component(items: Vec<HarnessComponent>, target: HarnessComponent) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn vec_contains_host(items: Vec<HarnessHost>, target: HarnessHost) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolve the active component list, deduplicated in canonical order.
+pub fn effective_components(opts: HarnessOptions) -> Vec<HarnessComponent> {
+    let base: Vec<HarnessComponent> = if opts.components.is_empty() {
+        default_harness_components()
+    } else {
+        opts.components.clone()
+    }
+    if opts.include_permission_guardrails && !vec_contains_component(base, .PermissionGuardrails) {
+        base.push(.PermissionGuardrails)
+    }
+    let deduped: Vec<HarnessComponent> = Vec.new<HarnessComponent>()
+    for comp in all_harness_components() {
+        if vec_contains_component(base, comp) {
+            deduped.push(comp)
+        }
+    }
+    deduped
+}
+
+/// Resolve a non-empty `kite_bin` string, defaulting to `"kite"`.
+pub fn effective_kite_bin(opts: HarnessOptions) -> str {
+    let trimmed = opts.kite_bin.trim()
+    if trimmed.is_empty() {
+        "kite"
+    } else {
+        trimmed
+    }
+}
+
+/// Action kind emitted by the declarative planner for each target file.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PlanActionKind {
+    Create
+    Update
+    Disable
+    Skip
+}
+
+/// Single planned file operation inside a `HarnessPlan`.
+@derive(Eq, Show, std.Json)
+pub struct HarnessPlanAction {
+    pub host: HarnessHost
+    pub component: HarnessComponent
+    pub kind: PlanActionKind
+    pub path: str
+    pub summary: str
+    pub diff_preview: Option<str> = .None
+    pub current_bytes: u64
+    pub desired_bytes: u64
+    pub desired_content: Option<str> = .None
+}
+
+/// Per-file statistics inside a host's `always_on` rule budget.
+@derive(Eq, Show, std.Json)
+pub struct RuleFileStat {
+    pub path: str
+    pub bytes: u64
+    pub estimated_tokens: u64
+    pub managed_by_kite: bool
+}
+
+/// Aggregate `always_on` rule budget telemetry for a single host.
+@derive(Eq, Show, std.Json)
+pub struct HostRuleBudget {
+    pub host: HarnessHost
+    pub rule_dir: str
+    pub total_bytes: u64
+    pub estimated_tokens: u64
+    pub warning_threshold_bytes: u64
+    pub over_budget_threshold_bytes: u64
+    pub warning: bool
+    pub over_budget: bool
+    pub files: Vec<RuleFileStat>
+}
+
+/// Read-only dry-run plan computed by `plan_harness`.
+@derive(Eq, Show, std.Json)
+pub struct HarnessPlan {
+    pub detected_hosts: Vec<HarnessHost>
+    pub target_hosts: Vec<HarnessHost>
+    pub profile: HarnessProfile
+    pub replace_external_memory: bool
+    pub actions: Vec<HarnessPlanAction>
+    pub rule_budgets: Vec<HostRuleBudget>
+    pub create_count: u64
+    pub update_count: u64
+    pub disable_count: u64
+    pub skip_count: u64
+    pub has_changes: bool
+    pub warnings: Vec<str>
+}
+
+/// Single file snapshot record inside a `BackupManifest`.
+@derive(Eq, Show, std.Json)
+pub struct BackupFileEntry {
+    pub index: u64
+    pub host: HarnessHost
+    pub action: PlanActionKind
+    pub target_path: str
+    pub backup_file: Option<str> = .None
+    pub existed: bool
+    pub sha256_before: Option<str> = .None
+    pub sha256_after: Option<str> = .None
+}
+
+/// Persistent manifest written atomically before any harness mutation.
+@derive(Eq, Show, std.Json)
+pub struct BackupManifest {
+    pub backup_id: str
+    pub created_at: i64
+    pub home_dir: str
+    pub profile: HarnessProfile
+    pub replace_external_memory: bool
+    pub reason: str
+    pub files: Vec<BackupFileEntry>
+}
+
+/// Key-value economy config preset entry.
+@derive(Eq, Show, std.Json)
+pub struct EconomyPresetEntry {
+    pub key: str
+    pub value: str
+}
+
+/// Outcome returned by `build_profile_apply_report`.
+@derive(Eq, Show, std.Json)
+pub struct ProfileApplyReport {
+    pub profile: HarnessProfile
+    pub scope: str
+    pub updated_keys: Vec<EconomyPresetEntry>
+    pub recommended_options: HarnessOptions
+}
+
+/// Single diagnostic check inside a `HarnessDoctorReport`.
+@derive(Eq, Show, std.Json)
+pub struct HarnessDoctorCheck {
+    pub name: str
+    pub status: str
+    pub latency_ms: u64
+    pub detail: str
+}
+
+/// Pure memory DB health snapshot injected into `run_harness_doctor`.
+@derive(Eq, Show, std.Json)
+pub struct HarnessMemoryHealth {
+    pub ok: bool
+    pub schema_version: i64
+    pub required_schema_version: i64
+    pub missing_tables: Vec<str>
+    pub active_observations: i64
+    pub review_due: i64
+    pub pending_judgments: i64
+    pub error: Option<str> = .None
+}
+
+/// Read-only health report returned by `run_harness_doctor`.
+@derive(Eq, Show, std.Json)
+pub struct HarnessDoctorReport {
+    pub ok: bool
+    pub detected_hosts: Vec<HarnessHost>
+    pub rule_budgets: Vec<HostRuleBudget>
+    pub checks: Vec<HarnessDoctorCheck>
+}
+
+/// Intermediate file mutation computed by host adapters for the planner.
+@derive(Eq, Show)
+pub struct DesiredFilePlan {
+    pub host: HarnessHost
+    pub component: HarnessComponent
+    pub path: str
+    pub desired_content: Option<str> = .None
+    pub force_disable_kind: bool
+    pub summary: str
+}
+
+// ============================================================================
+// Pure Path Helpers (forward-slash normalized, OS-independent)
+// ============================================================================
+
+pub fn fs_normalize_path(raw: str) -> str {
+    let s = raw.replace("\\", "/")
+    // Collapse duplicate slashes
+    let out = s
+    while out.contains("//") {
+        out = out.replace("//", "/")
+    }
+    // Trim trailing slash unless root "/"
+    while out.len() > 1u64 && out.ends_with("/") {
+        out = out[0u64..(out.len() - 1u64)].clone()
+    }
+    out
+}
+
+pub fn fs_join(base: str, child: str) -> str {
+    let b = fs_normalize_path(base)
+    let c = fs_normalize_path(child)
+    if b.is_empty() {
+        return c
+    }
+    if c.is_empty() {
+        return b
+    }
+    if b == "/" {
+        return "/$c"
+    }
+    let clean_c = if c.starts_with("/") {
+        c[1u64..c.len()].clone()
+    } else {
+        c
+    }
+    "$b/$clean_c"
+}
+
+pub fn fs_file_name(path: str) -> str {
+    let norm = fs_normalize_path(path)
+    if norm.is_empty() {
+        return ""
+    }
+    let parts = norm.split("/")
+    if parts.is_empty() {
+        return norm
+    }
+    parts[parts.len() - 1u64].clone()
+}
+
+pub fn fs_extension(path: str) -> str {
+    let name = fs_file_name(path)
+    let parts = name.split(".")
+    if parts.len() < 2u64 {
+        return ""
+    }
+    parts[parts.len() - 1u64].clone()
+}
+
+pub fn fs_starts_with_path(path: str, prefix: str) -> bool {
+    let p = fs_normalize_path(path)
+    let pre = fs_normalize_path(prefix)
+    if p == pre {
+        return true
+    }
+    if pre == "/" {
+        return p.starts_with("/")
+    }
+    p.starts_with("$pre/")
+}
+
+pub fn fs_parent_dir(path: str) -> str {
+    let norm = fs_normalize_path(path)
+    let last_slash: Option<u64> = .None
+    let at: u64 = 0u64
+    let n = norm.len()
+    while at < n {
+        if norm.byte(at) == 47u8 {
+            last_slash = .Some(at)
+        }
+        at += 1u64
+    }
+    match last_slash {
+        .Some(0u64) => "/"
+        .Some(idx) => norm[0u64..idx].clone()
+        .None => ""
+    }
+}
+
+pub fn fs_backups_root_dir(kite_home: str) -> str {
+    fs_join(fs_join(kite_home, "harness"), "backups")
+}
+
+// ============================================================================
+// Pure Filesystem Service & In-Memory Layer
+// ============================================================================
+
+/// Pure filesystem abstraction for deterministic harness detection, planning, and doctor checks.
+pub service HarnessFs {
+    fn exists(path: str) -> bool
+    fn is_file(path: str) -> bool
+    fn is_dir(path: str) -> bool
+    fn read_file(path: str) -> str fails { kite_ctx.core.CtxError }
+    fn list_dir(path: str) -> Vec<str>
+    fn write_file(path: str, content: str)
+    fn remove_file(path: str)
+    fn mkdir(path: str)
+}
+
+pub struct MemHarnessFsData {
+    pub files: Map<str, str>
+    pub dirs: Set<str>
+}
+
+pub fn mem_harness_fs_new() -> MemHarnessFsData {
+    MemHarnessFsData {
+        files: Map.new<str, str>()
+        dirs: Set.new<str>()
+    }
+}
+
+priv fn ensure_parent_dirs(mut data: MemHarnessFsData, path: str) {
+    let cur = fs_parent_dir(path)
+    while !cur.is_empty() {
+        data.dirs.insert(cur.clone())
+        if cur == "/" {
+            break
+        }
+        let next = fs_parent_dir(cur)
+        if next == cur {
+            break
+        }
+        cur = next
+    }
+}
+
+/// In-memory `HarnessFs` layer with isolated per-`provide` state.
+pub layer HarnessFs.Memory: HarnessFs {
+    let state: std.sync.Mutex<MemHarnessFsData> = std.sync.Mutex.new(mem_harness_fs_new())
+
+    fn exists(path: str) -> bool {
+        let norm = fs_normalize_path(path)
+        state.with { mut data =>
+            data.files.contains(norm) || data.dirs.contains(norm)
+        }
+    }
+
+    fn is_file(path: str) -> bool {
+        let norm = fs_normalize_path(path)
+        state.with { mut data =>
+            data.files.contains(norm)
+        }
+    }
+
+    fn is_dir(path: str) -> bool {
+        let norm = fs_normalize_path(path)
+        state.with { mut data =>
+            data.dirs.contains(norm)
+        }
+    }
+
+    fn read_file(path: str) -> str fails { kite_ctx.core.CtxError } {
+        let norm = fs_normalize_path(path)
+        let found: Option<str> = state.with { mut data =>
+            match data.files.get_view_str(norm) {
+                .Some(v) => .Some(v.to_owned())
+                .None => .None
+            }
+        }
+        match found {
+            .Some(text) => text
+            .None => fail kite_ctx.core.CtxError.NotFound { message: "file not found: '$norm'" }
+        }
+    }
+
+    fn list_dir(path: str) -> Vec<str> {
+        let norm = fs_normalize_path(path)
+        let prefix = if norm == "/" { "/" } else { "$norm/" }
+        let out: Vec<str> = Vec.new<str>()
+        let seen: Set<str> = Set.new<str>()
+        state.with { mut data =>
+            data.files.for_each { k, _v =>
+                if k.starts_with(prefix) {
+                    let rest = k[prefix.len()..k.len()].clone()
+                    let parts = rest.split("/")
+                    if !parts.is_empty() {
+                        let entry = fs_join(norm, parts[0u64])
+                        if seen.insert(entry.clone()) {
+                            out.push(move entry)
+                        }
+                    }
+                }
+            }
+            let dir_items = data.dirs.items_view()
+            for d in dir_items {
+                if d.starts_with(prefix) {
+                    let rest = d[prefix.len()..d.len()].clone()
+                    let parts = rest.split("/")
+                    if !parts.is_empty() {
+                        let entry = fs_join(norm, parts[0u64])
+                        if seen.insert(entry.clone()) {
+                            out.push(move entry)
+                        }
+                    }
+                }
+            }
+        }
+        out.sort()
+        out
+    }
+
+    fn write_file(path: str, content: str) {
+        let norm = fs_normalize_path(path)
+        state.with { mut data =>
+            ensure_parent_dirs(mut data, norm)
+            data.files.insert(move norm, content.clone())
+        }
+    }
+
+    fn remove_file(path: str) {
+        let norm = fs_normalize_path(path)
+        state.with { mut data =>
+            let _ = data.files.remove(norm)
+        }
+    }
+
+    fn mkdir(path: str) {
+        let norm = fs_normalize_path(path)
+        state.with { mut data =>
+            data.dirs.insert(norm.clone())
+            ensure_parent_dirs(mut data, norm)
+        }
+    }
+}
+
+/// Apply all non-Skip actions in a `HarnessPlan` to the active `HarnessFs` (for testing/in-memory sync).
+pub fn apply_plan_to_fs(plan: HarnessPlan) needs { HarnessFs } {
+    for action in plan.actions {
+        match action.kind {
+            .Skip => {}
+            .Disable => {
+                match action.desired_content {
+                    .Some(text) => HarnessFs.write_file(action.path, text)
+                    .None => HarnessFs.remove_file(action.path)
+                }
+            }
+            .Create => {
+                if action.desired_content is .Some(text) {
+                    HarnessFs.write_file(action.path, text)
+                }
+            }
+            .Update => {
+                if action.desired_content is .Some(text) {
+                    HarnessFs.write_file(action.path, text)
+                }
+            }
+        }
+    }
+}

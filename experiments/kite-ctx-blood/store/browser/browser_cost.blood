@@ -1,0 +1,677 @@
+namespace kite_ctx.store.browser
+
+/// Parameterized per-model pricing profile stored in SQLite (`model_pricing`).
+@derive(std.Json)
+pub struct ModelPricingRow {
+    pub model_pattern: str
+    pub input_usd_per_1m: f64
+    pub cached_input_usd_per_1m: f64
+    pub output_usd_per_1m: f64
+    pub image_tokens_per_shot: u64
+    pub cache_write_5m_usd_per_1m: f64 = 0.0
+    pub cache_write_1h_usd_per_1m: f64 = 0.0
+    pub updated_at: i64 = 0i64
+}
+
+/// Input describing one browser operation for parameterized cost tracking.
+@derive(std.Json)
+pub struct BrowserCostOpInput {
+    pub session_id: str
+    pub thread_id: Option<str> = .None
+    pub agent: str = "browser-agent"
+    pub provider: str = "local"
+    pub model: str = "default"
+    pub origin: str = ""
+    pub op_kind: str = ""
+    pub raw_tokens: u64 = 0u64
+    pub delivered_tokens: u64 = 0u64
+    pub is_screenshot: bool = false
+    pub is_screenshot_dedup: bool = false
+    pub is_recipe_replay: bool = false
+    pub is_ax_stub: bool = false
+    pub is_ax_diff: bool = false
+    pub is_chrome_strip: bool = false
+}
+
+/// Aggregated per-session/run browser economics record.
+@derive(std.Json)
+pub struct BrowserCostRun {
+    pub session_id: str
+    pub thread_id: Option<str>
+    pub agent: str
+    pub provider: str
+    pub model: str
+    pub last_origin: str
+    pub action_count: u64
+    pub raw_tokens: u64
+    pub delivered_tokens: u64
+    pub tokens_saved: u64
+    pub screenshot_count: u64
+    pub screenshot_dedup_hits: u64
+    pub recipe_replays: u64
+    pub ax_stubs: u64
+    pub ax_diffs: u64
+    pub chrome_strips: u64
+    pub baseline_usd: f64
+    pub actual_usd: f64
+    pub saved_usd: f64
+    pub cost_reduction_pct: f64
+    pub started_at: i64
+    pub updated_at: i64
+}
+
+/// Aggregated lifetime or active-session browser cost metrics.
+@derive(std.Json)
+pub struct BrowserCostTotals {
+    pub runs: u64 = 0u64
+    pub action_count: u64 = 0u64
+    pub raw_tokens: u64 = 0u64
+    pub delivered_tokens: u64 = 0u64
+    pub tokens_saved: u64 = 0u64
+    pub savings_percent: f64 = 0.0
+    pub screenshot_count: u64 = 0u64
+    pub screenshot_dedup_hits: u64 = 0u64
+    pub recipe_replays: u64 = 0u64
+    pub ax_stubs: u64 = 0u64
+    pub ax_diffs: u64 = 0u64
+    pub chrome_strips: u64 = 0u64
+    pub baseline_usd: f64 = 0.0
+    pub actual_usd: f64 = 0.0
+    pub saved_usd: f64 = 0.0
+    pub cost_reduction_pct: f64 = 0.0
+}
+
+/// Complete browser economics and pricing snapshot.
+@derive(std.Json)
+pub struct BrowserCostSummary {
+    pub lifetime: BrowserCostTotals
+    pub session: BrowserCostTotals
+    pub recent_runs: Vec<BrowserCostRun>
+    pub pricing: Vec<ModelPricingRow>
+}
+
+priv fn make_profile(
+    move model_pattern: str,
+    input_usd_per_1m: f64,
+    cached_input_usd_per_1m: f64,
+    output_usd_per_1m: f64,
+    cache_write_5m_usd_per_1m: f64,
+    cache_write_1h_usd_per_1m: f64,
+    image_tokens_per_shot: u64,
+) -> ModelPricingRow {
+    ModelPricingRow {
+        model_pattern: move model_pattern
+        input_usd_per_1m: input_usd_per_1m
+        cached_input_usd_per_1m: cached_input_usd_per_1m
+        output_usd_per_1m: output_usd_per_1m
+        image_tokens_per_shot: image_tokens_per_shot
+        cache_write_5m_usd_per_1m: cache_write_5m_usd_per_1m
+        cache_write_1h_usd_per_1m: cache_write_1h_usd_per_1m
+        updated_at: 0i64
+    }
+}
+
+/// Built-in baseline pricing profiles used when no user override exists in `model_pricing`.
+pub fn default_pricing_profiles() -> Vec<ModelPricingRow> {
+    [
+        make_profile("claude-fable-5", 5.0, 0.125, 25.0, 6.25, 10.0, 1300u64),
+        make_profile("claude-mythos-5", 15.0, 0.375, 75.0, 18.75, 30.0, 1600u64),
+        make_profile("claude-opus-5-5", 15.0, 0.75, 75.0, 18.75, 30.0, 1600u64),
+        make_profile("claude-sonnet-5-5", 3.0, 0.15, 15.0, 3.75, 6.0, 1300u64),
+        make_profile("claude-haiku-4.5", 1.0, 0.10, 5.0, 1.25, 2.0, 1000u64),
+        make_profile("opus", 15.0, 1.50, 75.0, 18.75, 30.0, 1600u64),
+        make_profile("sonnet", 3.0, 0.30, 15.0, 3.75, 6.0, 1300u64),
+        make_profile("haiku", 0.80, 0.08, 4.0, 1.0, 1.60, 1000u64),
+        make_profile("gemini-4-neon", 2.50, 0.25, 15.0, 0.0, 0.0, 1024u64),
+        make_profile("neon", 2.50, 0.25, 15.0, 0.0, 0.0, 1024u64),
+        make_profile("gemini-4-hydrogen", 1.25, 0.125, 7.50, 0.0, 0.0, 768u64),
+        make_profile("hydrogen", 1.25, 0.125, 7.50, 0.0, 0.0, 768u64),
+        make_profile("gemini-4-pro", 2.50, 0.125, 15.0, 0.0, 0.0, 1024u64),
+        make_profile("gemini-4-flash", 0.30, 0.015, 2.50, 0.0, 0.0, 768u64),
+        make_profile("gemini-4", 1.25, 0.0625, 7.50, 0.0, 0.0, 1024u64),
+        make_profile("gemini-pro", 1.25, 0.31, 10.0, 0.0, 0.0, 1024u64),
+        make_profile("pro", 1.25, 0.31, 10.0, 0.0, 0.0, 1024u64),
+        make_profile("flash", 0.30, 0.075, 2.50, 0.0, 0.0, 768u64),
+        make_profile("gpt-6.2", 3.0, 0.15, 18.0, 3.75, 0.0, 1100u64),
+        make_profile("gpt-6.1", 2.50, 0.125, 15.0, 3.125, 0.0, 1100u64),
+        make_profile("gpt-5.6", 2.50, 0.25, 15.0, 3.125, 0.0, 1100u64),
+        make_profile("gpt-5", 2.50, 0.625, 10.0, 0.0, 0.0, 1100u64),
+        make_profile("gpt-4o", 2.50, 0.625, 10.0, 0.0, 0.0, 1100u64),
+        make_profile("mini", 0.40, 0.10, 1.60, 0.0, 0.0, 768u64),
+        make_profile("grok", 3.0, 0.75, 15.0, 0.0, 0.0, 1100u64),
+        make_profile("default", 3.0, 0.30, 15.0, 0.0, 0.0, 1300u64),
+    ]
+}
+
+/// Strip router `provider/` prefixes and `:variant` route suffixes from a raw model ID.
+pub fn normalize_model_id(raw: str) -> str {
+    let trimmed: view str = raw.trim_view()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0u64
+    let n = trimmed.len()
+    while i < n {
+        if trimmed.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+        i += 1u64
+    }
+    let after_slash: view str = match last_slash {
+        .Some(idx) => trimmed[(idx + 1u64)..n]
+        .None => trimmed
+    }
+    let base_trimmed: view str = after_slash.trim_view()
+    let colon_pos = base_trimmed.find(":") catch {
+        NotFound => base_trimmed.len()
+    }
+    let without_variant: view str = base_trimmed[0u64..colon_pos]
+    std.text.ascii_lower_str(without_variant.trim())
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn pattern_matches_model(normalized: str, pat: str) -> bool {
+    if pat.is_empty() {
+        return false
+    }
+    let n = normalized.len()
+    let plen = pat.len()
+    let offset: u64 = 0u64
+    while offset + plen <= n {
+        let pos = normalized.find_from(pat, offset) catch {
+            NotFound => return false
+        }
+        let end = pos + plen
+        let left_ok = pos == 0u64 || !is_ascii_alnum(normalized.byte(pos - 1u64))
+        let right_ok = end == n || !is_ascii_alnum(normalized.byte(end))
+        if left_ok && right_ok {
+            return true
+        }
+        offset = pos + 1u64
+    }
+    false
+}
+
+priv fn is_size_tier_pattern(pat: str) -> bool {
+    pat == "mini" || pat == "nano" || pat == "lite" || pat == "flash" || pat == "haiku"
+}
+
+/// Resolve the best matching pricing profile for `model` from a slice of rows.
+pub fn resolve_pricing_from_rows(rows: [ModelPricingRow], model: str) -> ModelPricingRow {
+    let normalized = normalize_model_id(model)
+    if !normalized.is_empty() {
+        for row in rows {
+            if std.text.eq_ignore_ascii_case(row.model_pattern, normalized) {
+                return row.clone()
+            }
+        }
+
+        let best_idx: Option<u64> = .None
+        let idx: u64 = 0u64
+        while idx < rows.len() {
+            let row: view ModelPricingRow = rows[idx]
+            let pat = std.text.ascii_lower_str(row.model_pattern)
+            if pat != "default" && !pat.is_empty() && pattern_matches_model(normalized, pat) {
+                let replace = match best_idx {
+                    .None => true
+                    .Some(bi) => {
+                        let cur: view ModelPricingRow = rows[bi]
+                        let cur_pat = std.text.ascii_lower_str(cur.model_pattern)
+                        let pat_tier = is_size_tier_pattern(pat)
+                        let cur_tier = is_size_tier_pattern(cur_pat)
+                        if pat_tier && !cur_tier {
+                            !cur_pat.contains(pat)
+                        } else if !pat_tier && cur_tier {
+                            pat.contains(cur_pat)
+                        } else {
+                            pat.len() > cur_pat.len()
+                        }
+                    }
+                }
+                if replace {
+                    best_idx = .Some(idx)
+                }
+            }
+            idx += 1u64
+        }
+
+        if best_idx is .Some(bi) {
+            return rows[bi].clone()
+        }
+    }
+
+    for row in rows {
+        if std.text.eq_ignore_ascii_case(row.model_pattern, "default") {
+            return row.clone()
+        }
+    }
+    make_profile("default", 3.0, 0.30, 15.0, 0.0, 0.0, 1300u64)
+}
+
+priv fn validate_rate(label: str, value: f64) fails { kite_ctx.core.CtxError } {
+    if !std.f64.is_finite(value) || value < 0.0 || value > 10000.0 {
+        fail kite_ctx.core.CtxError.InvalidInput {
+            message: "${label} must be a finite number between 0 and 10000"
+        }
+    }
+}
+
+priv fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn i64_to_u64_nonneg(v: i64) -> u64 {
+    if v < 0i64 {
+        0u64
+    } else {
+        v.to_u64()
+    }
+}
+
+priv fn cell_str(row: view bsqlite.OutRow, col: u64) -> str {
+    match row.vals.get_view(col) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn cell_opt_str(row: view bsqlite.OutRow, col: u64) -> Option<str> {
+    match row.vals.get_view(col) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn cell_i64(row: view bsqlite.OutRow, col: u64) -> i64 {
+    match row.vals.get_view(col) {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => n
+            .None => 0i64
+        }
+        .None => 0i64
+    }
+}
+
+priv fn cell_f64(row: view bsqlite.OutRow, col: u64) -> f64 {
+    match row.vals.get_view(col) {
+        .Some(v) => match v.as_f64() {
+            .Some(n) => n
+            .None => match v.as_i64() {
+                .Some(i) => i.to_f64()
+                .None => 0.0
+            }
+        }
+        .None => 0.0
+    }
+}
+
+priv fn opt_str_param(val: Option<str>) -> bsqlite.OwnedVal {
+    match val {
+        .Some(s) => bsqlite.OwnedVal.text(s)
+        .None => bsqlite.OwnedVal.Null
+    }
+}
+
+priv fn bool_to_i64(b: bool) -> i64 {
+    if b { 1i64 } else { 0i64 }
+}
+
+priv fn pricing_sort_cmp(a: ModelPricingRow, b: ModelPricingRow) -> Ordering {
+    let a_def = std.text.eq_ignore_ascii_case(a.model_pattern, "default")
+    let b_def = std.text.eq_ignore_ascii_case(b.model_pattern, "default")
+    if a_def && !b_def {
+        return .Greater
+    }
+    if !a_def && b_def {
+        return .Less
+    }
+    if a.model_pattern < b.model_pattern {
+        .Less
+    } else if a.model_pattern > b.model_pattern {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// List all pricing profiles in SQLite merged with built-in defaults (`default` sorted last).
+pub fn list_pricing(mut db: bsqlite.Database) -> Vec<ModelPricingRow> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let sql = "SELECT model_pattern, input_usd_per_1m, cached_input_usd_per_1m, output_usd_per_1m, image_tokens_per_shot, cache_write_5m_usd_per_1m, cache_write_1h_usd_per_1m, updated_at FROM model_pricing ORDER BY CASE WHEN model_pattern = 'default' THEN 1 ELSE 0 END, model_pattern ASC"
+    let rs = db.query(sql) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    let rows: Vec<ModelPricingRow> = []
+    let r: u64 = 0u64
+    while r < rs.len() {
+        let row: view bsqlite.OutRow = rs.rows[r]
+        let img = i64_to_u64_nonneg(cell_i64(row, 4u64))
+        let img_clamped = if img < 64u64 { 64u64 } else { img }
+        rows.push(ModelPricingRow {
+            model_pattern: cell_str(row, 0u64)
+            input_usd_per_1m: cell_f64(row, 1u64)
+            cached_input_usd_per_1m: cell_f64(row, 2u64)
+            output_usd_per_1m: cell_f64(row, 3u64)
+            image_tokens_per_shot: img_clamped
+            cache_write_5m_usd_per_1m: cell_f64(row, 5u64)
+            cache_write_1h_usd_per_1m: cell_f64(row, 6u64)
+            updated_at: cell_i64(row, 7u64)
+        })
+        r += 1u64
+    }
+    if rows.is_empty() {
+        return default_pricing_profiles()
+    }
+    let defaults = default_pricing_profiles()
+    for def in defaults {
+        let exists = false
+        for existing in rows {
+            if std.text.eq_ignore_ascii_case(existing.model_pattern, def.model_pattern) {
+                exists = true
+                break
+            }
+        }
+        if !exists {
+            rows.push(def.clone())
+        }
+    }
+    rows.sort_by { a, b => pricing_sort_cmp(a, b) }
+    rows
+}
+
+/// Insert or update a custom model pricing override row in SQLite.
+pub fn upsert_pricing(mut db: bsqlite.Database, move row: ModelPricingRow) -> ModelPricingRow needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let pattern = std.text.ascii_lower_str(row.model_pattern.trim())
+    if pattern.is_empty() {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "model_pattern must not be empty" }
+    }
+    validate_rate("input_usd_per_1m", row.input_usd_per_1m)?
+    validate_rate("cached_input_usd_per_1m", row.cached_input_usd_per_1m)?
+    validate_rate("output_usd_per_1m", row.output_usd_per_1m)?
+    validate_rate("cache_write_5m_usd_per_1m", row.cache_write_5m_usd_per_1m)?
+    validate_rate("cache_write_1h_usd_per_1m", row.cache_write_1h_usd_per_1m)?
+
+    let img_tokens = clamp_u64(row.image_tokens_per_shot, 64u64, 16384u64)
+    let now = browser_now_unix_secs()
+
+    let sql = "INSERT INTO model_pricing (model_pattern, input_usd_per_1m, cached_input_usd_per_1m, output_usd_per_1m, image_tokens_per_shot, cache_write_5m_usd_per_1m, cache_write_1h_usd_per_1m, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(model_pattern) DO UPDATE SET input_usd_per_1m = excluded.input_usd_per_1m, cached_input_usd_per_1m = excluded.cached_input_usd_per_1m, output_usd_per_1m = excluded.output_usd_per_1m, image_tokens_per_shot = excluded.image_tokens_per_shot, cache_write_5m_usd_per_1m = excluded.cache_write_5m_usd_per_1m, cache_write_1h_usd_per_1m = excluded.cache_write_1h_usd_per_1m, updated_at = excluded.updated_at"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(pattern),
+        bsqlite.OwnedVal.Real(row.input_usd_per_1m),
+        bsqlite.OwnedVal.Real(row.cached_input_usd_per_1m),
+        bsqlite.OwnedVal.Real(row.output_usd_per_1m),
+        bsqlite.OwnedVal.Int(img_tokens.to_i64()),
+        bsqlite.OwnedVal.Real(row.cache_write_5m_usd_per_1m),
+        bsqlite.OwnedVal.Real(row.cache_write_1h_usd_per_1m),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let _ = db.exec_params(sql, params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+
+    ModelPricingRow {
+        model_pattern: move pattern
+        input_usd_per_1m: row.input_usd_per_1m
+        cached_input_usd_per_1m: row.cached_input_usd_per_1m
+        output_usd_per_1m: row.output_usd_per_1m
+        image_tokens_per_shot: img_tokens
+        cache_write_5m_usd_per_1m: row.cache_write_5m_usd_per_1m
+        cache_write_1h_usd_per_1m: row.cache_write_1h_usd_per_1m
+        updated_at: now
+    }
+}
+
+/// Resolve the active pricing profile for `model` against SQLite overrides and defaults.
+pub fn resolve_pricing_for_model(mut db: bsqlite.Database, model: str) -> ModelPricingRow needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let rows = list_pricing(mut db)?
+    resolve_pricing_from_rows(rows.view_of(), model)
+}
+
+priv fn map_run_row(row: view bsqlite.OutRow) -> BrowserCostRun {
+    let raw_tokens = i64_to_u64_nonneg(cell_i64(row, 7u64))
+    let delivered_tokens = i64_to_u64_nonneg(cell_i64(row, 8u64))
+    let tokens_saved = i64_to_u64_nonneg(cell_i64(row, 9u64))
+    let baseline_usd = cell_f64(row, 16u64)
+    let actual_usd = cell_f64(row, 17u64)
+    let saved_usd = cell_f64(row, 18u64)
+    let cost_reduction_pct = if baseline_usd > 0.0 {
+        (saved_usd / baseline_usd) * 100.0
+    } else if raw_tokens > 0u64 {
+        (tokens_saved.to_f64() / raw_tokens.to_f64()) * 100.0
+    } else {
+        0.0
+    }
+    BrowserCostRun {
+        session_id: cell_str(row, 0u64)
+        thread_id: cell_opt_str(row, 1u64)
+        agent: cell_str(row, 2u64)
+        provider: cell_str(row, 3u64)
+        model: cell_str(row, 4u64)
+        last_origin: cell_str(row, 5u64)
+        action_count: i64_to_u64_nonneg(cell_i64(row, 6u64))
+        raw_tokens: raw_tokens
+        delivered_tokens: delivered_tokens
+        tokens_saved: tokens_saved
+        screenshot_count: i64_to_u64_nonneg(cell_i64(row, 10u64))
+        screenshot_dedup_hits: i64_to_u64_nonneg(cell_i64(row, 11u64))
+        recipe_replays: i64_to_u64_nonneg(cell_i64(row, 12u64))
+        ax_stubs: i64_to_u64_nonneg(cell_i64(row, 13u64))
+        ax_diffs: i64_to_u64_nonneg(cell_i64(row, 14u64))
+        chrome_strips: i64_to_u64_nonneg(cell_i64(row, 15u64))
+        baseline_usd: baseline_usd
+        actual_usd: actual_usd
+        saved_usd: saved_usd
+        cost_reduction_pct: cost_reduction_pct
+        started_at: cell_i64(row, 19u64)
+        updated_at: cell_i64(row, 20u64)
+    }
+}
+
+priv fn recompute_run_usd(mut run: BrowserCostRun, pricing_rows: [ModelPricingRow]) {
+    let pricing = resolve_pricing_from_rows(pricing_rows, run.model)
+    let rate = pricing.input_usd_per_1m / 1000000.0
+    run.baseline_usd = run.raw_tokens.to_f64() * rate
+    run.actual_usd = run.delivered_tokens.to_f64() * rate
+    let diff = run.baseline_usd - run.actual_usd
+    run.saved_usd = if diff > 0.0 { diff } else { 0.0 }
+    run.cost_reduction_pct = if run.baseline_usd > 0.0 {
+        (run.saved_usd / run.baseline_usd) * 100.0
+    } else if run.raw_tokens > 0u64 {
+        (run.tokens_saved.to_f64() / run.raw_tokens.to_f64()) * 100.0
+    } else {
+        0.0
+    }
+}
+
+priv fn aggregate_totals(runs: [BrowserCostRun]) -> BrowserCostTotals {
+    let tot = BrowserCostTotals { runs: runs.len() }
+    for r in runs {
+        tot.action_count += r.action_count
+        tot.raw_tokens += r.raw_tokens
+        tot.delivered_tokens += r.delivered_tokens
+        tot.tokens_saved += r.tokens_saved
+        tot.screenshot_count += r.screenshot_count
+        tot.screenshot_dedup_hits += r.screenshot_dedup_hits
+        tot.recipe_replays += r.recipe_replays
+        tot.ax_stubs += r.ax_stubs
+        tot.ax_diffs += r.ax_diffs
+        tot.chrome_strips += r.chrome_strips
+        tot.baseline_usd += r.baseline_usd
+        tot.actual_usd += r.actual_usd
+        tot.saved_usd += r.saved_usd
+    }
+    tot.savings_percent = if tot.raw_tokens > 0u64 {
+        (tot.tokens_saved.to_f64() / tot.raw_tokens.to_f64()) * 100.0
+    } else {
+        0.0
+    }
+    tot.cost_reduction_pct = if tot.baseline_usd > 0.0 {
+        (tot.saved_usd / tot.baseline_usd) * 100.0
+    } else {
+        tot.savings_percent
+    }
+    tot
+}
+
+/// Record one browser operation into `browser_cost_runs` and return the repriced run row.
+pub fn record_cost_op(mut db: bsqlite.Database, input: BrowserCostOpInput) -> BrowserCostRun needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let session_id = if input.session_id.trim().is_empty() { "default" } else { input.session_id.trim() }
+    let agent = if input.agent.trim().is_empty() { "browser-agent" } else { input.agent.trim() }
+    let provider = if input.provider.trim().is_empty() { "local" } else { input.provider.trim() }
+    let model = if input.model.trim().is_empty() { "default" } else { input.model.trim() }
+    let now = browser_now_unix_secs()
+
+    let pricing_rows = list_pricing(mut db)?
+    let pricing = resolve_pricing_from_rows(pricing_rows.view_of(), model)
+
+    let raw_tokens = if input.is_screenshot {
+        if input.raw_tokens > pricing.image_tokens_per_shot { input.raw_tokens } else { pricing.image_tokens_per_shot }
+    } else {
+        input.raw_tokens
+    }
+    let delivered_tokens = if input.is_screenshot && !input.is_screenshot_dedup {
+        if input.delivered_tokens > pricing.image_tokens_per_shot { input.delivered_tokens } else { pricing.image_tokens_per_shot }
+    } else {
+        input.delivered_tokens
+    }
+    let tokens_saved = if raw_tokens > delivered_tokens { raw_tokens - delivered_tokens } else { 0u64 }
+    let input_rate = pricing.input_usd_per_1m / 1000000.0
+    let op_baseline_usd = raw_tokens.to_f64() * input_rate
+    let op_actual_usd = delivered_tokens.to_f64() * input_rate
+    let diff = op_baseline_usd - op_actual_usd
+    let op_saved_usd = if diff > 0.0 { diff } else { 0.0 }
+
+    let sql = "INSERT INTO browser_cost_runs (session_id, thread_id, agent, provider, model, last_origin, action_count, raw_tokens, delivered_tokens, tokens_saved, screenshot_count, screenshot_dedup_hits, recipe_replays, ax_stubs, ax_diffs, chrome_strips, baseline_usd, actual_usd, saved_usd, started_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19) ON CONFLICT(session_id) DO UPDATE SET thread_id = COALESCE(excluded.thread_id, browser_cost_runs.thread_id), agent = CASE WHEN excluded.agent != '' THEN excluded.agent ELSE browser_cost_runs.agent END, provider = CASE WHEN excluded.provider != 'local' THEN excluded.provider ELSE browser_cost_runs.provider END, model = CASE WHEN excluded.model NOT IN ('default', 'webview2-cdp') THEN excluded.model ELSE browser_cost_runs.model END, last_origin = CASE WHEN excluded.last_origin != '' THEN excluded.last_origin ELSE browser_cost_runs.last_origin END, action_count = browser_cost_runs.action_count + 1, raw_tokens = browser_cost_runs.raw_tokens + excluded.raw_tokens, delivered_tokens = browser_cost_runs.delivered_tokens + excluded.delivered_tokens, tokens_saved = browser_cost_runs.tokens_saved + excluded.tokens_saved, screenshot_count = browser_cost_runs.screenshot_count + excluded.screenshot_count, screenshot_dedup_hits = browser_cost_runs.screenshot_dedup_hits + excluded.screenshot_dedup_hits, recipe_replays = browser_cost_runs.recipe_replays + excluded.recipe_replays, ax_stubs = browser_cost_runs.ax_stubs + excluded.ax_stubs, ax_diffs = browser_cost_runs.ax_diffs + excluded.ax_diffs, chrome_strips = browser_cost_runs.chrome_strips + excluded.chrome_strips, baseline_usd = browser_cost_runs.baseline_usd + excluded.baseline_usd, actual_usd = browser_cost_runs.actual_usd + excluded.actual_usd, saved_usd = browser_cost_runs.saved_usd + excluded.saved_usd, updated_at = excluded.updated_at"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id),
+        opt_str_param(input.thread_id),
+        bsqlite.OwnedVal.text(agent),
+        bsqlite.OwnedVal.text(provider),
+        bsqlite.OwnedVal.text(model),
+        bsqlite.OwnedVal.text(input.origin.trim()),
+        bsqlite.OwnedVal.Int(raw_tokens.to_i64()),
+        bsqlite.OwnedVal.Int(delivered_tokens.to_i64()),
+        bsqlite.OwnedVal.Int(tokens_saved.to_i64()),
+        bsqlite.OwnedVal.Int(bool_to_i64(input.is_screenshot)),
+        bsqlite.OwnedVal.Int(bool_to_i64(input.is_screenshot_dedup)),
+        bsqlite.OwnedVal.Int(bool_to_i64(input.is_recipe_replay)),
+        bsqlite.OwnedVal.Int(bool_to_i64(input.is_ax_stub)),
+        bsqlite.OwnedVal.Int(bool_to_i64(input.is_ax_diff)),
+        bsqlite.OwnedVal.Int(bool_to_i64(input.is_chrome_strip)),
+        bsqlite.OwnedVal.Real(op_baseline_usd),
+        bsqlite.OwnedVal.Real(op_actual_usd),
+        bsqlite.OwnedVal.Real(op_saved_usd),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let _ = db.exec_params(sql, params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+
+    let sel = "SELECT session_id, thread_id, agent, provider, model, last_origin, action_count, raw_tokens, delivered_tokens, tokens_saved, screenshot_count, screenshot_dedup_hits, recipe_replays, ax_stubs, ax_diffs, chrome_strips, baseline_usd, actual_usd, saved_usd, started_at, updated_at FROM browser_cost_runs WHERE session_id = ?1"
+    let sel_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id)]
+    let rs = db.query_params(sel, sel_params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rs.is_empty() {
+        fail kite_ctx.core.CtxError.NotFound { message: "browser_cost_run '${session_id}' not found after insert" }
+    }
+    let row = map_run_row(rs.rows[0u64])
+    recompute_run_usd(mut row, pricing_rows.view_of())
+    row
+}
+
+/// Build a live + historical browser cost summary dynamically priced with current `model_pricing`.
+pub fn cost_summary(mut db: bsqlite.Database, session_filter: Option<str>, limit_runs: u64) -> BrowserCostSummary needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    cost_summary_impl(mut db, .None, session_filter, clamp_u64(limit_runs, 1u64, 100u64))?
+}
+
+/// Build a cost summary filtered to runs whose `last_origin` starts with `origin_prefix`.
+pub fn cost_summary_for_origin_prefix(mut db: bsqlite.Database, origin_prefix: str, session_filter: Option<str>, limit_runs: u64) -> BrowserCostSummary needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let pfx = origin_prefix.trim()
+    let filter: Option<str> = if pfx.is_empty() { .None } else { .Some(pfx) }
+    cost_summary_impl(mut db, filter, session_filter, clamp_u64(limit_runs, 1u64, 100u64))?
+}
+
+priv fn cost_summary_impl(mut db: bsqlite.Database, origin_prefix: Option<str>, session_filter: Option<str>, limit_runs: u64) -> BrowserCostSummary needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let pricing = list_pricing(mut db)?
+    let sql = "SELECT session_id, thread_id, agent, provider, model, last_origin, action_count, raw_tokens, delivered_tokens, tokens_saved, screenshot_count, screenshot_dedup_hits, recipe_replays, ax_stubs, ax_diffs, chrome_strips, baseline_usd, actual_usd, saved_usd, started_at, updated_at FROM browser_cost_runs ORDER BY updated_at DESC, rowid DESC"
+    let rs = db.query(sql) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    let all_runs: Vec<BrowserCostRun> = []
+    let r: u64 = 0u64
+    while r < rs.len() {
+        let run = map_run_row(rs.rows[r])
+        let keep = match origin_prefix {
+            .Some(pfx) => run.last_origin.starts_with(pfx)
+            .None => true
+        }
+        if keep {
+            recompute_run_usd(mut run, pricing.view_of())
+            all_runs.push(move run)
+        }
+        r += 1u64
+    }
+
+    let lifetime = aggregate_totals(all_runs.view_of())
+    let active_sid: Option<str> = match session_filter {
+        .Some(sf) => {
+            let t = sf.trim()
+            if !t.is_empty() {
+                .Some(t)
+            } else if !all_runs.is_empty() {
+                .Some(all_runs[0u64].session_id.clone())
+            } else {
+                .None
+            }
+        }
+        .None => if !all_runs.is_empty() {
+            .Some(all_runs[0u64].session_id.clone())
+        } else {
+            .None
+        }
+    }
+
+    let session_runs: Vec<BrowserCostRun> = []
+    if active_sid is .Some(sid) {
+        for run in all_runs {
+            if run.session_id == sid {
+                session_runs.push(run.clone())
+            }
+        }
+    }
+    let session = aggregate_totals(session_runs.view_of())
+
+    if all_runs.len() > limit_runs {
+        all_runs.truncate(limit_runs)
+    }
+
+    BrowserCostSummary {
+        lifetime: move lifetime
+        session: move session
+        recent_runs: move all_runs
+        pricing: move pricing
+    }
+}
+
+/// Clear accumulated browser run history while preserving custom `model_pricing` overrides.
+pub fn reset_cost_runs(mut db: bsqlite.Database) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let _ = db.exec("DELETE FROM browser_cost_runs") catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+}

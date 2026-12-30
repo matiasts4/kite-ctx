@@ -1,0 +1,98 @@
+namespace kite_ctx.protocol.harness
+
+// Coordinated harness + `kite-ctx` economy profile presets (`Economic`, `Balanced`, `DeepAudit`).
+
+/// Return the canonical `ctx_economy_config` key-value preset for a `HarnessProfile`.
+pub fn economy_preset_entries(profile: HarnessProfile) -> Vec<EconomyPresetEntry> {
+    match profile {
+        .Economic => [
+            EconomyPresetEntry { key: "enabled", value: "true" },
+            EconomyPresetEntry { key: "shadow", value: "false" },
+            EconomyPresetEntry { key: "loop_guard", value: "on" },
+            EconomyPresetEntry { key: "loop_guard_level", value: "aggressive" },
+            EconomyPresetEntry { key: "loop_guard_nudges", value: "1" },
+            EconomyPresetEntry { key: "env_facts", value: "envfacts" },
+            EconomyPresetEntry { key: "env_facts_max_facts", value: "3" },
+            EconomyPresetEntry { key: "env_facts_max_tokens", value: "120" },
+            EconomyPresetEntry { key: "tool_prune", value: "auto" },
+            EconomyPresetEntry { key: "fold_mode", value: "auto" },
+            EconomyPresetEntry { key: "output_steering", value: "true" },
+            EconomyPresetEntry { key: "verbosity_level", value: "1" },
+            EconomyPresetEntry { key: "effort_routing", value: "true" },
+            EconomyPresetEntry { key: "reasoning_drop", value: "true" },
+            EconomyPresetEntry { key: "image_rescale", value: "true" },
+            EconomyPresetEntry { key: "image_rescale_max_dim", value: "1024" },
+        ]
+        .Balanced => [
+            EconomyPresetEntry { key: "enabled", value: "true" },
+            EconomyPresetEntry { key: "shadow", value: "false" },
+            EconomyPresetEntry { key: "loop_guard", value: "on" },
+            EconomyPresetEntry { key: "loop_guard_level", value: "default" },
+            EconomyPresetEntry { key: "loop_guard_nudges", value: "1" },
+            EconomyPresetEntry { key: "env_facts", value: "envfacts" },
+            EconomyPresetEntry { key: "env_facts_max_facts", value: "4" },
+            EconomyPresetEntry { key: "env_facts_max_tokens", value: "150" },
+            EconomyPresetEntry { key: "tool_prune", value: "auto" },
+            EconomyPresetEntry { key: "fold_mode", value: "auto" },
+            EconomyPresetEntry { key: "output_steering", value: "true" },
+            EconomyPresetEntry { key: "verbosity_level", value: "2" },
+            EconomyPresetEntry { key: "effort_routing", value: "true" },
+            EconomyPresetEntry { key: "reasoning_drop", value: "true" },
+            EconomyPresetEntry { key: "image_rescale", value: "true" },
+            EconomyPresetEntry { key: "image_rescale_max_dim", value: "1280" },
+        ]
+        .DeepAudit => [
+            EconomyPresetEntry { key: "enabled", value: "true" },
+            EconomyPresetEntry { key: "shadow", value: "false" },
+            EconomyPresetEntry { key: "loop_guard", value: "on" },
+            EconomyPresetEntry { key: "loop_guard_level", value: "conservative" },
+            EconomyPresetEntry { key: "loop_guard_nudges", value: "2" },
+            EconomyPresetEntry { key: "env_facts", value: "on" },
+            EconomyPresetEntry { key: "env_facts_max_facts", value: "6" },
+            EconomyPresetEntry { key: "env_facts_max_tokens", value: "240" },
+            EconomyPresetEntry { key: "tool_prune", value: "propose" },
+            EconomyPresetEntry { key: "fold_mode", value: "off" },
+            EconomyPresetEntry { key: "output_steering", value: "true" },
+            EconomyPresetEntry { key: "verbosity_level", value: "3" },
+            EconomyPresetEntry { key: "effort_routing", value: "false" },
+            EconomyPresetEntry { key: "reasoning_drop", value: "false" },
+            EconomyPresetEntry { key: "image_rescale", value: "false" },
+            EconomyPresetEntry { key: "image_rescale_max_dim", value: "1600" },
+        ]
+    }
+}
+
+/// Purely build a `ProfileApplyReport` containing scope, preset key-value pairs,
+/// and aligned `HarnessOptions` for a coordinated `HarnessProfile`.
+pub fn build_profile_apply_report(
+    profile: HarnessProfile,
+    repo_key: Option<str>,
+) -> ProfileApplyReport {
+    let scope = match repo_key {
+        .Some(rk) => {
+            let trimmed = rk.trim()
+            if trimmed.is_empty() {
+                "global"
+            } else {
+                "repo:$trimmed"
+            }
+        }
+        .None => "global"
+    }
+    let recommended = HarnessOptions {
+        hosts: Vec.new<HarnessHost>()
+        components: Vec.new<HarnessComponent>()
+        profile: profile
+        replace_external_memory: false
+        include_permission_guardrails: profile == HarnessProfile.DeepAudit
+        kite_bin: "kite"
+        memory_http_url: .None
+        memory_http_token: .None
+    }
+    ProfileApplyReport {
+        profile: profile
+        scope: scope
+        updated_keys: economy_preset_entries(profile)
+        recommended_options: recommended
+    }
+}

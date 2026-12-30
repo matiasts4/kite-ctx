@@ -1,0 +1,423 @@
+namespace kite_ctx.runtime.fs
+
+// Unit tests for atomic_fs, storage_maint, workspace_cache, and hermetic.
+
+test "atomic_fs creates and replaces file without leftover temp files" {
+    provide { std.sys.Host } {
+    let td = std.r#test.TempDir.with_prefix("kite-atomic-")?
+    defer std.r#test.TempDir.close_quiet(move td)
+
+    let dir = td.join("nested")?
+    let target = std.path.join_in(std.path.host_flavor(), dir, "config.json")
+
+    atomic_write_text(target, "{\"v\":1}")?
+    let s1 = std.sys.Fs.read_text(target)?
+    std.test.assert_eq("first write", s1, "{\"v\":1}")
+
+    atomic_write_text(target, "{\"v\":2}")?
+    let s2 = std.sys.Fs.read_text(target)?
+    std.test.assert_eq("second write", s2, "{\"v\":2}")
+
+    let entries = std.sys.Fs.list(dir)?
+    std.test.assert_eq("no leftover tmp files", entries.len(), 1u64)
+    std.test.assert_eq("only target exists", entries[0u64].name, "config.json")
+    }
+}
+
+test "atomic_fs detects win32 trailing dot or space segments" {
+    assert raw_win32_trailing_dot_or_space_segment("src/lib.rs") is .None
+    assert raw_win32_trailing_dot_or_space_segment("./../src/a.rs") is .None
+    match raw_win32_trailing_dot_or_space_segment("sub\\file.txt ") {
+        .Some(bad) => std.test.assert_eq("trailing space", bad, "file.txt ")
+        .None => std.test.fail_msg("expected trailing space segment")
+    }
+    match raw_win32_trailing_dot_or_space_segment("dir./file.txt") {
+        .Some(bad) => std.test.assert_eq("trailing dot dir", bad, "dir.")
+        .None => std.test.fail_msg("expected trailing dot dir")
+    }
+    match raw_win32_trailing_dot_or_space_segment("foo.") {
+        .Some(bad) => std.test.assert_eq("trailing dot file", bad, "foo.")
+        .None => std.test.fail_msg("expected trailing dot file")
+    }
+}
+
+test "atomic_fs check_path_within_root enforces root and missing leaf rules" {
+    provide { std.sys.Host } {
+    let td = std.r#test.TempDir.with_prefix("kite-fence-")?
+    defer std.r#test.TempDir.close_quiet(move td)
+
+    let flavor = std.path.host_flavor()
+    let root = td.join("ws")?
+    let outside = td.join("outside")?
+    let sub = std.path.join_in(flavor, root, "sub")
+    std.sys.Fs.make_dir_all(sub)?
+    std.sys.Fs.make_dir_all(outside)?
+    let hello = std.path.join_in(flavor, sub, "hello.txt")
+    let secret = std.path.join_in(flavor, outside, "secret.txt")
+    atomic_write_text(hello, "hi")?
+    atomic_write_text(secret, "nope")?
+
+    let ok_existing = check_path_within_root(root, "sub/hello.txt", false)?
+    assert ok_existing.ends_with("hello.txt")
+
+    // Missing leaf rejected on read, allowed on write
+    let read_missing_failed = false
+    let _ = check_path_within_root(root, "sub/new.txt", false) catch { _ => { read_missing_failed = true; "" } }
+    assert read_missing_failed
+
+    let ok_missing = check_path_within_root(root, "sub/new.txt", true)?
+    assert ok_missing.ends_with("new.txt")
+
+    // Traversal escapes rejected
+    let esc1 = false
+    let _ = check_path_within_root(root, "../outside/secret.txt", false) catch { _ => { esc1 = true; "" } }
+    assert esc1
+
+    let esc2 = false
+    let _ = check_path_within_root(root, "sub/../../outside/new.txt", true) catch { _ => { esc2 = true; "" } }
+    assert esc2
+
+    // Trailing dot/space rejected on writes
+    let bad_dot = false
+    let _ = check_path_within_root(root, "sub/bad.", true) catch { _ => { bad_dot = true; "" } }
+    assert bad_dot
+
+    let bad_space = false
+    let _ = check_path_within_root(root, "sub/bad. ", true) catch { _ => { bad_space = true; "" } }
+    assert bad_space
+    }
+}
+
+test "atomic_fs strip_verbatim_prefix cleans short paths" {
+    let stripped = strip_verbatim_prefix("\\\\?\\C:\\repo\\file.txt", true)
+    std.test.assert_eq("verbatim drive", stripped, "C:\\repo\\file.txt")
+    let unc = strip_verbatim_prefix("\\\\?\\UNC\\server\\share\\file.txt", true)
+    std.test.assert_eq("verbatim unc", unc, "\\\\server\\share\\file.txt")
+}
+
+priv fn seed_sample_store(mut db: bsqlite.Database) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let p_ccr: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text("validhash00112233"),
+        bsqlite.OwnedVal.text("full original text"),
+        bsqlite.OwnedVal.text("preview"),
+        bsqlite.OwnedVal.text("auto_ccr"),
+        bsqlite.OwnedVal.text("cargo"),
+        bsqlite.OwnedVal.Int(50i64),
+        bsqlite.OwnedVal.Int(10i64),
+        bsqlite.OwnedVal.Int(now),
+        bsqlite.OwnedVal.Int(now),
+        bsqlite.OwnedVal.Int(now + 3600i64),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO ccr_entries (hash, original_text, compressed_preview, strategy, tool_name, original_tokens, compressed_tokens, created_at, last_accessed_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        p_ccr.view_of()
+    )?
+    let p_fold: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text("sess-live"),
+        bsqlite.OwnedVal.text("{\"blocks\":[]}"),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO fold_sessions (session_id, state_json, parent_session_id, updated_at) VALUES (?1, ?2, NULL, ?3)",
+        p_fold.view_of()
+    )?
+}
+
+test "storage_maint backup_store creates verified snapshot and prunes" {
+    provide { std.sys.Host } {
+    let td = std.r#test.TempDir.with_prefix("kite-backup-")?
+    defer std.r#test.TempDir.close_quiet(move td)
+
+    let db_path = td.join("store.db")?
+    let backup_dir = td.join("backups")?
+    let scratch = td.path()
+
+    {
+        let db = kite_ctx.store.open_disk_ctx_db(db_path, scratch)?
+        defer bsqlite.Database.close(move db)
+        seed_sample_store(mut db)?
+    }
+
+    let r1 = backup_store(db_path, backup_dir, 2u64)?
+    std.test.assert_eq("r1 quick_check", r1.quick_check, "ok")
+    assert r1.bytes > 0u64
+    std.test.assert_eq("r1 kept", r1.kept_backups, 1u64)
+    std.test.assert_eq("r1 pruned", r1.pruned_backups, 0u64)
+
+    std.sys.Clock.sleep(std.time.millis(15))
+    let r2 = backup_store(db_path, backup_dir, 2u64)?
+    std.test.assert_eq("r2 kept", r2.kept_backups, 2u64)
+    std.test.assert_eq("r2 pruned", r2.pruned_backups, 0u64)
+
+    std.sys.Clock.sleep(std.time.millis(15))
+    let r3 = backup_store(db_path, backup_dir, 2u64)?
+    std.test.assert_eq("r3 quick_check", r3.quick_check, "ok")
+    std.test.assert_eq("r3 kept", r3.kept_backups, 2u64)
+    std.test.assert_eq("r3 pruned", r3.pruned_backups, 1u64)
+    assert !(std.sys.Fs.exists(r1.backup_path) catch { _ => true })
+    assert (std.sys.Fs.exists(r2.backup_path) catch { _ => false })
+    assert (std.sys.Fs.exists(r3.backup_path) catch { _ => false })
+    }
+}
+
+test "storage_maint repair_store from backup and salvage both work" {
+    provide { std.sys.Host } {
+    let td = std.r#test.TempDir.with_prefix("kite-repair-")?
+    defer std.r#test.TempDir.close_quiet(move td)
+
+    let db_path = td.join("store.db")?
+    let backup_dir = td.join("backups")?
+    let scratch = td.path()
+
+    {
+        let db = kite_ctx.store.open_disk_ctx_db(db_path, scratch)?
+        defer bsqlite.Database.close(move db)
+        seed_sample_store(mut db)?
+    }
+    let bkp = backup_store(db_path, backup_dir, 2u64)?
+
+    // Corrupt DB and restore from backup
+    atomic_write_text(db_path, "not a valid sqlite file")?
+    let rep_bkp = repair_store(db_path, .Some(bkp.backup_path))?
+    std.test.assert_eq("from_backup strategy", rep_bkp.strategy, "from_backup")
+    std.test.assert_eq("from_backup quick_check", rep_bkp.quick_check, "ok")
+    assert rep_bkp.quarantine_path is .Some(_)
+
+    // Salvage readable rows into fresh DB
+    let rep_sal = repair_store(db_path, .None)?
+    std.test.assert_eq("salvage strategy", rep_sal.strategy, "salvage")
+    std.test.assert_eq("salvage quick_check", rep_sal.quick_check, "ok")
+    assert rep_sal.total_salvaged_rows >= 2u64
+    }
+}
+
+test "storage_maint gc_store respects dry_run and prunes expired rows" {
+    provide { std.sys.Host } {
+    let td = std.r#test.TempDir.with_prefix("kite-gc-")?
+    defer std.r#test.TempDir.close_quiet(move td)
+
+    let db_path = td.join("gc.db")?
+    let db = kite_ctx.store.open_disk_ctx_db(db_path, td.path())?
+    defer bsqlite.Database.close(move db)
+
+    let now = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let old_ts = now - (10i64 * 86_400i64)
+
+    let p_exp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(old_ts), bsqlite.OwnedVal.Int(now - 10i64)]
+    let _ = db.exec_params(
+        "INSERT INTO ccr_entries VALUES ('exp01', 'old', 'p', 's', 't', 10, 5, ?1, ?1, ?2)",
+        p_exp.view_of()
+    )?
+    let _ = db.exec("INSERT INTO ccr_chunks (hash, start_line, end_line, content) VALUES ('exp01', 1, 1, 'old')")?
+    let p_live: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(now + 3600i64)]
+    let _ = db.exec_params(
+        "INSERT INTO ccr_entries VALUES ('live01', 'new', 'p', 's', 't', 10, 5, ?1, ?1, ?2)",
+        p_live.view_of()
+    )?
+    let p_fo: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(old_ts)]
+    let _ = db.exec_params(
+        "INSERT INTO fold_sessions VALUES ('fold-old', '{}', NULL, ?1)",
+        p_fo.view_of()
+    )?
+    let p_fn: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now)]
+    let _ = db.exec_params(
+        "INSERT INTO fold_sessions VALUES ('fold-new', '{}', NULL, ?1)",
+        p_fn.view_of()
+    )?
+
+    let seq: i64 = 1i64
+    while seq <= 520i64 {
+        let p_led: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(seq), bsqlite.OwnedVal.Int(now * 1000i64 + seq)]
+        let _ = db.exec_params(
+            "INSERT INTO cache_ledger_lines (session_id, seq, at_ms, input_tokens, cached_tokens, output_tokens, new_content, comp_repay, ttl_repay) VALUES ('sess-a', ?1, ?2, 100, 80, 10, 20, 0, 0)",
+            p_led.view_of()
+        )?
+        seq += 1i64
+    }
+
+    let dry = gc_store(mut db, .Some(db_path.clone()), 7u64, true)?
+    assert dry.dry_run
+    assert !dry.vacuumed
+    std.test.assert_eq("dry expired ccr", dry.expired_ccr_entries, 1u64)
+    std.test.assert_eq("dry chunks", dry.deleted_ccr_chunks, 1u64)
+    std.test.assert_eq("dry folds", dry.stale_fold_sessions, 1u64)
+    std.test.assert_eq("dry ledger trimmed", dry.trimmed_ledger_lines, 8u64)
+
+    let real = gc_store(mut db, .Some(db_path), 7u64, false)?
+    assert !real.dry_run
+    assert real.vacuumed
+    std.test.assert_eq("real expired ccr", real.expired_ccr_entries, 1u64)
+    std.test.assert_eq("real ledger trimmed", real.trimmed_ledger_lines, 8u64)
+
+    let rs_ccr = db.query("SELECT COUNT(*) FROM ccr_entries")?
+    let ccr_rem: i64 = match rs_ccr.cell(0u64, 0u64) {
+        .Some(v) => v.as_i64() ?? -1i64
+        .None => -1i64
+    }
+    std.test.assert_eq("remaining ccr", ccr_rem, 1i64)
+    let rs_ledger = db.query("SELECT COUNT(*) FROM cache_ledger_lines WHERE session_id = 'sess-a'")?
+    let led_rem: i64 = match rs_ledger.cell(0u64, 0u64) {
+        .Some(v) => v.as_i64() ?? -1i64
+        .None => -1i64
+    }
+    std.test.assert_eq("remaining ledger", led_rem, 512i64)
+    }
+}
+
+test "workspace_cache binary detection spares utf16 bom and rejects nul" {
+    assert !is_binary_sample(std.bytes.of_str("").view_of())
+    assert !is_binary_sample(std.bytes.of_str("fn main() {}\n").view_of())
+    let nul: Vec<u8> = [97u8, 0u8, 98u8]
+    assert is_binary_sample(nul.view_of())
+    let utf16_le: Vec<u8> = [0xFFu8, 0xFEu8, 104u8, 0u8, 105u8, 0u8]
+    assert !is_binary_sample(utf16_le.view_of())
+    let utf16_be: Vec<u8> = [0xFEu8, 0xFFu8, 0u8, 104u8, 0u8, 105u8]
+    assert !is_binary_sample(utf16_be.view_of())
+    let utf32_le: Vec<u8> = [0xFFu8, 0xFEu8, 0u8, 0u8, 97u8, 0u8]
+    assert is_binary_sample(utf32_le.view_of())
+}
+
+test "workspace_cache saturating clock evicts and read_for_search caches sentinel" {
+    provide { std.sys.Host } {
+    let td = std.r#test.TempDir.with_prefix("kite-wscache-")?
+    defer std.r#test.TempDir.close_quiet(move td)
+
+    let cache = WorkspaceCache.with_capacity(true, 1000u64)
+    let f1 = td.join("f1.txt")?
+    let f2 = td.join("f2.txt")?
+    let f3 = td.join("f3.txt")?
+    let b1 = Vec.filled<u8>(450u64, 97u8)
+    let b2 = Vec.filled<u8>(450u64, 98u8)
+    let b3 = Vec.filled<u8>(450u64, 99u8)
+    atomic_write_bytes(f1, b1.view_of())?
+    atomic_write_bytes(f2, b2.view_of())?
+    atomic_write_bytes(f3, b3.view_of())?
+
+    let _ = cache.read_file_cached(f1)?
+    let _ = cache.read_file_cached(f1)?
+    let _ = cache.read_file_cached(f2)?
+    let _ = cache.read_file_cached(f3)?
+    let st = cache.stats()
+    assert st.content_bytes <= 1000u64
+    assert st.cached_files <= 2u64
+    assert st.content_hits >= 1u64
+    assert st.content_misses >= 3u64
+
+    let c2 = WorkspaceCache.with_capacity(true, 4096u64)
+    let bin = td.join("blob.bin")?
+    let bin_data: Vec<u8> = [80u8, 78u8, 71u8, 0u8, 1u8, 2u8]
+    atomic_write_bytes(bin, bin_data.view_of())?
+    assert (c2.read_for_search(bin)?) is .SkipBinary
+    std.test.assert_eq("sentinel cost", c2.stats().content_bytes, BINARY_SENTINEL_COST_BYTES)
+
+    let big = td.join("big.log")?
+    let big_data = Vec.filled<u8>(5000u64, 120u8)
+    atomic_write_bytes(big, big_data.view_of())?
+    assert (c2.read_for_search(big)?) is .StreamFromDisk
+
+    let fp1 = fingerprint_workspace_tree(td.path(), true, true, .None)?
+    let fp2 = fingerprint_workspace_tree(td.path(), true, true, .None)?
+    std.test.assert_eq("stable tree fingerprint", fp1.hash, fp2.hash)
+    assert fp1.entry_count >= 5u64
+    }
+}
+
+test "hermetic parses valid targets and rejects unsafe commands" {
+    for bad in [
+        "cargo test | cat",
+        "cargo test && echo ok",
+        "cargo test; ls",
+        "cargo test -- --nocapture",
+        "cargo check --fresh",
+        "npx vitest --watch",
+        "cargo build",
+        "git status",
+    ] {
+        assert parse_hermetic_check_target(".", bad) is .None
+    }
+
+    let .Some(cargo_t) = parse_hermetic_check_target(".", "powershell -NoProfile -Command \"cargo check -p kite-ctx\"") else {
+        std.test.fail_msg("expected cargo target")
+        return
+    }
+    std.test.assert_eq("ecosystem", cargo_t.ecosystem, CheckEcosystem.RustCargo)
+    std.test.assert_eq("pkg", cargo_t.package_filter ?? "", "kite-ctx")
+
+    let .Some(vit_t) = parse_hermetic_check_target(".", "npx vitest run src/a.test.ts") else {
+        std.test.fail_msg("expected vitest target")
+        return
+    }
+    std.test.assert_eq("vitest eco", vit_t.ecosystem, CheckEcosystem.Vitest)
+    std.test.assert_eq("vitest target count", vit_t.target_paths.len(), 1u64)
+
+    let .Some(tsc_t) = parse_hermetic_check_target(".", "tsc --noEmit -p tsconfig.json") else {
+        std.test.fail_msg("expected tsc target")
+        return
+    }
+    std.test.assert_eq("tsc eco", tsc_t.ecosystem, CheckEcosystem.TypeScriptTsc)
+
+    let .Some(py_t) = parse_hermetic_check_target(".", "python -m pytest tests/test_a.py::test_x") else {
+        std.test.fail_msg("expected pytest target")
+        return
+    }
+    std.test.assert_eq("pytest eco", py_t.ecosystem, CheckEcosystem.Pytest)
+
+    let .Some(go_t) = parse_hermetic_check_target(".", "go test ./pkg") else {
+        std.test.fail_msg("expected go target")
+        return
+    }
+    std.test.assert_eq("go eco", go_t.ecosystem, CheckEcosystem.GoTest)
+}
+
+test "hermetic cache key sensitivity and sqlite write-through persistence" {
+    provide { std.sys.Host } {
+    let td = std.r#test.TempDir.with_prefix("kite-hermetic-")?
+    defer std.r#test.TempDir.close_quiet(move td)
+
+    let root = td.path()
+    let f_a = td.join("a.rs")?
+    atomic_write_text(f_a, "pub fn a() -> i32 { 1 }")?
+
+    let files: Vec<str> = ["a.rs"]
+    let no_env: Vec<(str, str)> = []
+    let k1 = derive_hermetic_cache_key(root, "cargo check", files.view_of(), no_env.view_of())
+    let k2 = derive_hermetic_cache_key(root, "cargo check", files.view_of(), no_env.view_of())
+    std.test.assert_eq("deterministic key", k1, k2)
+    assert k1.starts_with("hermetic_v1:")
+
+    let env_rf: Vec<(str, str)> = [("RUSTFLAGS", "-Dwarnings")]
+    let k_env = derive_hermetic_cache_key(root, "cargo check", files.view_of(), env_rf.view_of())
+    assert k1 != k_env
+
+    atomic_write_text(f_a, "pub fn a() -> i32 { 2 }")?
+    let k_mod = derive_hermetic_cache_key(root, "cargo check", files.view_of(), no_env.view_of())
+    assert k1 != k_mod
+
+    // SQLite write-through across RAM clear
+    let db = kite_ctx.store.open_memory_ctx_db()?
+    defer bsqlite.Database.close(move db)
+    let cache = HermeticCheckCache.new(2u64)
+    let entry = build_hermetic_entry(0i64, false, 12u64, 128u64, "ok", .None, "shadow_verify", 3u64)
+    cache.put_with_db(mut db, "/ws", k1, "cargo check", entry)
+    cache.clear_ram()
+    let .Some(hit) = cache.get_with_db(mut db, "/ws", k1, "cargo check") else {
+        std.test.fail_msg("expected sqlite write-through hit after clear_ram")
+        return
+    }
+    std.test.assert_eq("hit output", hit.output, "ok")
+    std.test.assert_eq("hit source", hit.source, "shadow_verify")
+    std.test.assert_eq("shadow_hits", cache.stats().shadow_hits, 1u64)
+
+    // RAM LRU cap eviction
+    let entry2 = build_hermetic_entry(0i64, false, 5u64, 64u64, "ok2", .None, "live", 1u64)
+    let entry3 = build_hermetic_entry(0i64, false, 6u64, 64u64, "ok3", .None, "live", 1u64)
+    cache.put_ram("/ws", "fp2", "cmd2", entry2)
+    cache.put_ram("/ws", "fp3", "cmd3", entry3)
+    assert cache.stats().ram_entries == 2u64
+
+    // Explicit invalidation
+    cache.invalidate_with_db(mut db, "/ws", k1, "cargo check")
+    assert (cache.get_with_db(mut db, "/ws", k1, "cargo check")) is .None
+    }
+}

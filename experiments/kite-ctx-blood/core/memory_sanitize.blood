@@ -1,0 +1,442 @@
+namespace kite_ctx.core.memory
+
+pub const MAX_EXTERNAL_DB_BYTES: u64 = 67_108_864u64
+pub const MAX_SEARCH_LIMIT: u64 = 500u64
+pub const DAY_SECS: i64 = 86_400i64
+pub const RECOVERY_TOKEN_TTL_SECS: i64 = 900i64
+
+priv fn compile_re(pattern: str) -> Option<regex.Matcher> {
+    try {
+        let m = regex.Matcher.compile(pattern, .{})?
+        .Some(move m)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn replace_all_lit(input: str, pattern: str, replacement: str) -> str {
+    let .Some(m) = compile_re(pattern) else {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let at: u64 = 0u64
+    let n = input.len()
+    while at <= n {
+        let found = regex.find_at(m, input, at)
+        let .Some(sp) = found else {
+            if at < n {
+                out.push_str(input[at..n])
+            }
+            break
+        }
+        if sp.lo > at {
+            out.push_str(input[at..sp.lo])
+        }
+        out.push_str(replacement)
+        if sp.hi == sp.lo {
+            if at >= n {
+                break
+            }
+            let dec = std.text.decode_char(input, at)
+            out.push_str(input[at..(at + dec.len)])
+            at += dec.len
+        } else {
+            at = sp.hi
+        }
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        _ => input.clone()
+    }
+}
+
+priv fn replace_all_sensitive_kv(input: str) -> str {
+    let pattern = "(?i)([\"']?\\b(?:[A-Za-z0-9_-]*[-_])?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|bearer|credential)\\b[\"']?)\\s*([:=])\\s*(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|[^\\s,;}\\]]+)"
+    let .Some(m) = compile_re(pattern) else {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let at: u64 = 0u64
+    let n = input.len()
+    while at <= n {
+        let found = m.captures_at(input, at)
+        let .Some(caps) = found else {
+            if at < n {
+                out.push_str(input[at..n])
+            }
+            break
+        }
+        let .Some(whole) = caps.get(0u64) else {
+            if at < n {
+                out.push_str(input[at..n])
+            }
+            break
+        }
+        if whole.lo > at {
+            out.push_str(input[at..whole.lo])
+        }
+        let key_part = match caps.text(input, 1u64) {
+            .Some(k) => k
+            .None => ""
+        }
+        let sep_part = match caps.text(input, 2u64) {
+            .Some(s) => s
+            .None => "="
+        }
+        out.push_str(key_part)
+        out.push_str(sep_part)
+        out.push_str("[REDACTED]")
+        if whole.hi == whole.lo {
+            if at >= n {
+                break
+            }
+            let dec = std.text.decode_char(input, at)
+            out.push_str(input[at..(at + dec.len)])
+            at += dec.len
+        } else {
+            at = whole.hi
+        }
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        _ => input.clone()
+    }
+}
+
+/// Redact API tokens, PEM private keys, bearer credentials, key=value secrets, and JWTs
+/// into `[REDACTED]` before persisting memory text.
+/// Mirrors Rust `kite_ctx::project_memory::redact_sensitive_memory_text`.
+pub fn redact_sensitive_memory_text(raw: str) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    let pem_block_pat = "(?is)-----BEGIN\\s+(?:[A-Z0-9 ]+\\s+)?PRIVATE KEY-----[\\s\\S]*?-----END\\s+(?:[A-Z0-9 ]+\\s+)?PRIVATE KEY-----"
+    let pem_header_pat = "(?im)-*BEGIN\\s+(?:[A-Z0-9 ]+\\s+)?PRIVATE\\s+KEY-*[^\\r\\n]*(?:\\r?\\n[ \\t]*\\S[^\\r\\n]*)*"
+    let jwt_pat = "\\beyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}\\b"
+    let bearer_pat = "(?i)\\bBearer\\s+[A-Za-z0-9._~+/=-]{6,}"
+    let token_prefix_pat = "\\b(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{6,}|xox[bpa]-[A-Za-z0-9-]{6,}|[Aa][Kk][Ii][Aa][0-9A-Za-z]{12,}|AIza[0-9A-Za-z_-]{16,})\\b"
+
+    let s1 = replace_all_lit(raw, pem_block_pat, "[REDACTED]")
+    let s2 = replace_all_lit(s1, pem_header_pat, "[REDACTED]")
+    let s3 = replace_all_lit(s2, jwt_pat, "[REDACTED]")
+    let s4 = replace_all_lit(s3, bearer_pat, "Bearer [REDACTED]")
+    let s5 = replace_all_sensitive_kv(s4)
+    replace_all_lit(s5, token_prefix_pat, "[REDACTED]")
+}
+
+/// Remove `<private>...</private>` blocks before persisting memory text.
+pub fn strip_private_tags(raw: str) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    let private_pat = "(?is)<\\s*private\\s*>[\\s\\S]*?<\\s*/\\s*private\\s*>"
+    replace_all_lit(raw, private_pat, "")
+}
+
+/// Compute SHA-256 content hash for a trimmed title + newline + trimmed content pair.
+pub fn compute_content_hash(title: str, content: str) -> str {
+    let t = title.trim_view()
+    let c = content.trim_view()
+    kite_ctx.core.sha256_hex("${t}\n${c}")
+}
+
+/// Default decay window in seconds based on observation type.
+pub fn default_decay_secs(obs_type: str) -> i64 {
+    let lower = std.text.ascii_lower_str(obs_type.trim())
+    match lower {
+        "architecture" | "decision" | "lesson" => 180i64 * DAY_SECS
+        "bugfix" | "pattern" => 120i64 * DAY_SECS
+        "config" => 90i64 * DAY_SECS
+        "odd_state" => 30i64 * DAY_SECS
+        _ => 90i64 * DAY_SECS
+    }
+}
+
+/// Normalize observation scope into `personal`, `global`, or `project`.
+pub fn normalize_scope(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "personal" => "personal"
+        "global" => "global"
+        _ => "project"
+    }
+}
+
+/// Normalize observation status into `superseded`, `parked`, `needs_review`, or `active`.
+pub fn normalize_observation_status(raw: Option<str>) -> str {
+    let s = match raw {
+        .Some(v) => std.text.ascii_lower_str(v.trim())
+        .None => ""
+    }
+    match s {
+        "superseded" => "superseded"
+        "parked" => "parked"
+        "needs_review" => "needs_review"
+        _ => "active"
+    }
+}
+
+/// Validate and trim an optional `expected_project_key`.
+pub fn normalize_expected_project(expected_project_key: Option<str>) -> Option<str> fails { kite_ctx.core.CtxError } {
+    let .Some(raw) = expected_project_key else {
+        return .None
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "expected_project_key cannot be empty" }
+    }
+    .Some(move trimmed)
+}
+
+/// Normalize observation type; defaults empty input to `"discovery"`.
+pub fn normalize_obs_type(raw: str) -> str {
+    let norm = std.text.ascii_lower_str(raw.trim())
+    if norm.is_empty() {
+        "discovery"
+    } else {
+        move norm
+    }
+}
+
+/// Validate a relation kind against the allowed canonical set.
+pub fn validate_relation_kind(raw: str) -> str fails { kite_ctx.core.CtxError } {
+    let norm = std.text.ascii_lower_str(raw.trim())
+    match norm {
+        "supersedes"
+        | "fixes"
+        | "conflicts_with"
+        | "compatible"
+        | "related"
+        | "scoped"
+        | "not_conflict" => move norm
+        other => fail kite_ctx.core.CtxError.InvalidInput {
+            message: "invalid relation '${other}' (expected supersedes|fixes|conflicts_with|compatible|related|scoped|not_conflict)"
+        }
+    }
+}
+
+/// Normalize an external relation label, mapping `"contradicts"` to `"conflicts_with"`.
+pub fn normalize_external_relation(raw: str) -> Option<str> {
+    let norm = std.text.ascii_lower_str(raw.trim())
+    match norm {
+        "supersedes"
+        | "fixes"
+        | "conflicts_with"
+        | "compatible"
+        | "related"
+        | "scoped"
+        | "not_conflict" => .Some(move norm)
+        "contradicts" => .Some("conflicts_with")
+        _ => .None
+    }
+}
+
+/// Normalize judgment status (`""` -> `"proposed"`, `"judged"|"confirmed"` -> `"confirmed"`).
+pub fn normalize_judgment_status(raw: str) -> str {
+    let norm = std.text.ascii_lower_str(raw.trim())
+    match norm {
+        "" => "proposed"
+        "judged" | "confirmed" => "confirmed"
+        _ => move norm
+    }
+}
+
+/// Deterministic pure sync ID for observations (`seq` supplied by caller).
+pub fn next_sync_id(project_key: str, topic_key: Option<str>, title: str, now: i64, seq: u64) -> str {
+    let topic = match topic_key {
+        .Some(t) => t.clone()
+        .None => ""
+    }
+    let hex = kite_ctx.core.sha256_hex("${project_key}|${topic}|${title}|${now}|${seq}")
+    let prefix: view str = hex[0u64..24u64]
+    "pm_${prefix}"
+}
+
+/// Deterministic pure sync ID for relations (`seq` supplied by caller).
+pub fn next_relation_sync_id(source_id: i64, target_id: i64, relation: str, now: i64, seq: u64) -> str {
+    let hex = kite_ctx.core.sha256_hex("rel|${source_id}|${target_id}|${relation}|${now}|${seq}")
+    let prefix: view str = hex[0u64..16u64]
+    "rel-${prefix}"
+}
+
+/// Deterministic pure sync ID for prompts (`seq` supplied by caller).
+pub fn next_prompt_sync_id(project_key: str, content_hash: str, now: i64, seq: u64) -> str {
+    let hex = kite_ctx.core.sha256_hex("prm|${project_key}|${content_hash}|${now}|${seq}")
+    let prefix: view str = hex[0u64..24u64]
+    "prm_${prefix}"
+}
+
+/// Deterministic pure recovery token (`pid` and `seq` supplied by caller).
+pub fn next_recovery_token(cwd: str, now: i64, pid: u32, seq: u64) -> str {
+    let hex = kite_ctx.core.sha256_hex("rec|${cwd}|${now}|${pid}|${seq}")
+    let prefix: view str = hex[0u64..24u64]
+    "rec-${prefix}"
+}
+
+/// Collapse whitespace and clip to 200 Unicode scalar chars with ellipsis.
+pub fn build_summary(content: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(content.len())
+    let in_ws = true
+    let has_any = false
+    let at: u64 = 0u64
+    let n = content.len()
+    while at < n {
+        let dec = std.text.decode_char(content, at)
+        if std.text.is_whitespace(dec.c) {
+            if has_any {
+                in_ws = true
+            }
+        } else {
+            if in_ws && has_any {
+                out.push_byte(32u8)
+            }
+            out.push_str(content[at..(at + dec.len)])
+            in_ws = false
+            has_any = true
+        }
+        at += dec.len
+    }
+    let collapsed = try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        _ => ""
+    }
+    clip_chars_with_ellipsis(collapsed, 200u64)
+}
+
+/// Clip a string to at most `max_chars` Unicode scalar chars, appending `"..."` if truncated.
+pub fn clip_chars_with_ellipsis(text: str, max_chars: u64) -> str {
+    if max_chars == 0u64 {
+        return ""
+    }
+    let count = std.text.char_count(text)
+    if count <= max_chars {
+        return text.clone()
+    }
+    let limit = if max_chars <= 3u64 { max_chars } else { max_chars - 3u64 }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let taken: u64 = 0u64
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n && taken < limit {
+        let dec = std.text.decode_char(text, at)
+        out.push_str(text[at..(at + dec.len)])
+        at += dec.len
+        taken += 1u64
+    }
+    if max_chars > 3u64 {
+        out.push_str("...")
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        _ => ""
+    }
+}
+
+/// Returns `true` when an observation is due for lifecycle review.
+pub fn is_observation_due(status: str, review_after: Option<i64>, now_secs: i64) -> bool {
+    if status == "needs_review" {
+        return true
+    }
+    if status == "active" {
+        if review_after is .Some(ra) {
+            return ra <= now_secs
+        }
+    }
+    false
+}
+
+/// Escape SQL `LIKE` wildcard characters (`\\`, `%`, `_`).
+pub fn escape_like(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let at: u64 = 0u64
+    let n = raw.len()
+    while at < n {
+        let dec = std.text.decode_char(raw, at)
+        if dec.c == 92u32 || dec.c == 37u32 || dec.c == 95u32 {
+            out.push_byte(92u8)
+        }
+        out.push_str(raw[at..(at + dec.len)])
+        at += dec.len
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        _ => ""
+    }
+}
+
+/// Tokenize free text into up to 8 deduplicated FTS5 tokens (alphanumeric + underscore).
+pub fn tokenize_fts_query(raw: str) -> Vec<str> {
+    let seen = Set.new<str>()
+    let tokens: Vec<str> = []
+    let cur = std.bytes.Bytes.with_capacity(32u64)
+    let at: u64 = 0u64
+    let n = raw.len()
+    while at <= n {
+        let is_sep = true
+        let step: u64 = 1u64
+        if at < n {
+            let dec = std.text.decode_char(raw, at)
+            step = dec.len
+            if std.text.is_alphanumeric(dec.c) || dec.c == 95u32 {
+                is_sep = false
+                cur.push_str(raw[at..(at + dec.len)])
+            }
+        }
+        if is_sep && !cur.is_empty() {
+            let tok = try {
+                cur.to_str()?
+            } catch {
+                _ => ""
+            }
+            cur.clear()
+            let clean = tok.replace("\"", "")
+            if !clean.is_empty() {
+                let lower = std.text.ascii_lower_str(clean)
+                if seen.insert(move lower) {
+                    tokens.push(move clean)
+                    if tokens.len() >= 8u64 {
+                        break
+                    }
+                }
+            }
+        }
+        at += step
+    }
+    move tokens
+}
+
+/// Build an FTS5 MATCH query using default `"all"` (AND) semantics.
+pub fn build_fts_match_query(raw: str) -> Option<str> {
+    build_fts_match_query_with_mode(raw, "all")
+}
+
+/// Build an FTS5 MATCH query using `"all"` (AND) or `"any"` (OR) semantics.
+pub fn build_fts_match_query_with_mode(raw: str, match_mode: str) -> Option<str> {
+    let tokens = tokenize_fts_query(raw)
+    if tokens.is_empty() {
+        return .None
+    }
+    let use_any = std.text.eq_ignore_ascii_case(match_mode.trim_view(), "any")
+    let last_idx = tokens.len() - 1u64
+    let parts: Vec<str> = []
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok: view str = tokens[i]
+        if use_any || i == last_idx {
+            parts.push("\"${tok}\"*")
+        } else {
+            parts.push("\"${tok}\"")
+        }
+        i += 1u64
+    }
+    if use_any {
+        .Some(std.text.join(parts, " OR "))
+    } else {
+        .Some(std.text.join(parts, " "))
+    }
+}

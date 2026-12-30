@@ -1,0 +1,1027 @@
+namespace kite_ctx.store.mcp
+
+pub const CTX_MCP_PROTOCOL_VERSION: str = "2024-11-05"
+pub const CTX_MCP_SERVER_NAME: str = "kite-ctx"
+pub const CTX_MCP_SERVER_VERSION: str = "0.1.0"
+
+/// Toolset profile controlling Turn-0 MCP schema token overhead.
+/// Mirrors Rust `kite_ctx::ctx_mcp::CtxMcpToolset`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum CtxMcpToolset {
+    Core
+    Full
+}
+
+pub fn CtxMcpToolset.parse(raw: str) -> CtxMcpToolset fails { kite_ctx.core.CtxError } {
+    let norm = std.text.ascii_lower_str(raw.trim())
+    match norm {
+        "core" | "batch" | "minimal" => .Core
+        "full" | "all" => .Full
+        other => fail kite_ctx.core.CtxError.InvalidInput {
+            message: "unknown mcp toolset '${other}' (expected core|full)"
+        }
+    }
+}
+
+pub fn CtxMcpToolset.as_str(toolset: CtxMcpToolset) -> str {
+    match toolset {
+        .Core => "core"
+        .Full => "full"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared JSON-RPC / Value helpers (reused by memory_mcp.blood)
+// ---------------------------------------------------------------------------
+
+pub fn j_null() -> std.json.Value {
+    std.json.Value.Null
+}
+
+pub fn j_bool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+pub fn j_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn j_i64(n: i64) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: "${n}" } }
+}
+
+pub fn j_u64(n: u64) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: "${n}" } }
+}
+
+pub fn j_f64(n: f64) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: "${n}" } }
+}
+
+pub fn j_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let encoded = std.json.encode(items)
+    try {
+        std.json.decode<std.json.Value>(encoded)?
+    } catch {
+        _ => std.json.Value.Null
+    }
+}
+
+pub fn j_str_list(items: [str]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for s in items {
+        out.push(j_str(s))
+    }
+    j_list(out)
+}
+
+pub fn j_parse_or_null(raw: str) -> std.json.Value {
+    try {
+        std.json.decode<std.json.Value>(raw)?
+    } catch {
+        _ => std.json.Value.Null
+    }
+}
+
+pub fn j_parse_tool(raw: str) -> std.json.Value {
+    try {
+        std.json.decode<std.json.Value>(raw)?
+    } catch {
+        _ => std.json.Value.Null
+    }
+}
+
+pub fn j_get_opt(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        .Some(v.get(key)?)
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn j_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+pub fn j_as_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value)
+        _ => .None
+    }
+}
+
+pub fn j_as_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => {
+            try {
+                .Some(std.text.parse_i64(value.text.trim())?)
+            } catch {
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn j_as_u64(v: std.json.Value) -> Option<u64> {
+    let .Some(n) = j_as_i64(v) else {
+        return .None
+    }
+    if n < 0i64 {
+        .None
+    } else {
+        .Some(n.to_u64())
+    }
+}
+
+pub fn j_as_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            try {
+                .Some(std.num.parse_f64(value.text.trim())?)
+            } catch {
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn j_is_null(v: std.json.Value) -> bool {
+    match v {
+        .Null => true
+        _ => false
+    }
+}
+
+pub fn j_is_object(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys: _, values: _ } => true
+        _ => false
+    }
+}
+
+pub fn j_is_list(v: std.json.Value) -> bool {
+    match v {
+        .List { items: _ } => true
+        _ => false
+    }
+}
+
+pub fn j_list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1u64
+            }
+            move out
+        }
+        _ => []
+    }
+}
+
+pub fn j_opt_str(obj: std.json.Value, keys: [str]) -> Option<str> {
+    for k in keys {
+        if j_get_opt(obj, k) is .Some(v) {
+            if j_as_str(v) is .Some(s) {
+                let t = s.trim()
+                if !t.is_empty() {
+                    return .Some(move t)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn j_opt_i64(obj: std.json.Value, keys: [str]) -> Option<i64> {
+    for k in keys {
+        if j_get_opt(obj, k) is .Some(v) {
+            if j_as_i64(v) is .Some(n) {
+                return .Some(n)
+            }
+            if j_as_str(v) is .Some(s) {
+                let parsed: Option<i64> = try {
+                    .Some(std.text.parse_i64(s.trim())?)
+                } catch {
+                    _ => .None
+                }
+                if parsed is .Some(n) {
+                    return .Some(n)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn j_opt_u64(obj: std.json.Value, keys: [str]) -> Option<u64> {
+    let .Some(n) = j_opt_i64(obj, keys) else {
+        return .None
+    }
+    if n < 0i64 {
+        .None
+    } else {
+        .Some(n.to_u64())
+    }
+}
+
+pub fn j_opt_bool(obj: std.json.Value, keys: [str]) -> Option<bool> {
+    for k in keys {
+        if j_get_opt(obj, k) is .Some(v) {
+            if j_as_bool(v) is .Some(b) {
+                return .Some(b)
+            }
+            if j_as_str(v) is .Some(s) {
+                let lower = std.text.ascii_lower_str(s.trim())
+                if lower == "true" || lower == "1" || lower == "yes" {
+                    return .Some(true)
+                }
+                if lower == "false" || lower == "0" || lower == "no" {
+                    return .Some(false)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn j_opt_f64(obj: std.json.Value, keys: [str]) -> Option<f64> {
+    for k in keys {
+        if j_get_opt(obj, k) is .Some(v) {
+            if j_as_f64(v) is .Some(n) {
+                return .Some(n)
+            }
+            if j_as_str(v) is .Some(s) {
+                let parsed: Option<f64> = try {
+                    .Some(std.num.parse_f64(s.trim())?)
+                } catch {
+                    _ => .None
+                }
+                if parsed is .Some(n) {
+                    return .Some(n)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn jsonrpc_ok(id: std.json.Value, result: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("jsonrpc", j_str("2.0"))
+    o.push("id", id)
+    o.push("result", result)
+    std.json.ObjectBuilder.finish(move o)
+}
+
+pub fn jsonrpc_error(id: std.json.Value, code: i64, message: str) -> std.json.Value {
+    let err_obj = std.json.object()
+    err_obj.push("code", j_i64(code))
+    err_obj.push("message", j_str(message))
+    let o = std.json.object()
+    o.push("jsonrpc", j_str("2.0"))
+    o.push("id", id)
+    o.push("error", std.json.ObjectBuilder.finish(move err_obj))
+    std.json.ObjectBuilder.finish(move o)
+}
+
+pub fn mcp_text_result(text: str, is_error: bool) -> std.json.Value {
+    let item = std.json.object()
+    item.push("type", j_str("text"))
+    item.push("text", j_str(text))
+    let content: Vec<std.json.Value> = [std.json.ObjectBuilder.finish(move item)]
+    let res = std.json.object()
+    res.push("content", j_list(content))
+    res.push("isError", j_bool(is_error))
+    std.json.ObjectBuilder.finish(move res)
+}
+
+pub fn mcp_structured_result(payload: std.json.Value, is_error: bool) -> std.json.Value {
+    let encoded = std.json.encode(payload)
+    let item = std.json.object()
+    item.push("type", j_str("text"))
+    item.push("text", j_str(encoded))
+    let content: Vec<std.json.Value> = [std.json.ObjectBuilder.finish(move item)]
+    let res = std.json.object()
+    res.push("content", j_list(content))
+    res.push("structuredContent", payload)
+    res.push("isError", j_bool(is_error))
+    std.json.ObjectBuilder.finish(move res)
+}
+
+pub fn row_str(rows: bsqlite.RowSet, r: u64, c: u64) -> str {
+    if rows.cell(r, c) is .Some(val) {
+        if val.as_str() is .Some(s) {
+            return s.clone()
+        }
+    }
+    ""
+}
+
+pub fn row_opt_str(rows: bsqlite.RowSet, r: u64, c: u64) -> Option<str> {
+    if rows.cell(r, c) is .Some(val) {
+        if val.as_str() is .Some(s) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+pub fn row_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    if rows.cell(r, c) is .Some(val) {
+        if val.as_i64() is .Some(n) {
+            return n
+        }
+    }
+    0i64
+}
+
+pub fn row_opt_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> Option<i64> {
+    if rows.cell(r, c) is .Some(val) {
+        if val.as_i64() is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+pub fn row_f64(rows: bsqlite.RowSet, r: u64, c: u64) -> f64 {
+    if rows.cell(r, c) is .Some(val) {
+        if val.as_f64() is .Some(n) {
+            return n
+        }
+        if val.as_i64() is .Some(n) {
+            return n.to_f64()
+        }
+    }
+    0.0
+}
+
+pub fn derive_repo_key(cwd: str) -> str {
+    let trimmed = cwd.trim()
+    if trimmed.is_empty() {
+        return "default"
+    }
+    let norm = trimmed.replace("\\", "/")
+    let stripped = norm
+    while stripped.ends_with("/") && stripped.len() > 1u64 {
+        stripped = stripped[0u64..(stripped.len() - 1u64)].clone()
+    }
+    let parts = stripped.split("/")
+    let base = if parts.is_empty() { stripped.clone() } else { parts[parts.len() - 1u64].clone() }
+    slugify_simple(base)
+}
+
+pub fn slugify_simple(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    let out = std.bytes.Bytes.with_capacity(lower.len())
+    let prev_dash = true
+    let at: u64 = 0u64
+    let n = lower.len()
+    while at < n {
+        let dec = std.text.decode_char(lower, at)
+        let is_ok = (dec.c >= 97u32 && dec.c <= 122u32) || (dec.c >= 48u32 && dec.c <= 57u32)
+        if is_ok {
+            out.push_str(lower[at..(at + dec.len)])
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte(45u8)
+            prev_dash = true
+        }
+        at += dec.len
+    }
+    let slug = try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        _ => ""
+    }
+    while slug.ends_with("-") && slug.len() > 0u64 {
+        slug = slug[0u64..(slug.len() - 1u64)].clone()
+    }
+    if slug.is_empty() { "default" } else { move slug }
+}
+
+// ---------------------------------------------------------------------------
+// kite-ctx MCP tool definitions (7 Core, 13 Full)
+// ---------------------------------------------------------------------------
+
+/// Compact JSON-RPC MCP tool definitions for the requested `CtxMcpToolset`.
+/// Mirrors Rust `kite_ctx::ctx_mcp::ctx_mcp_tool_definitions`.
+pub fn ctx_mcp_tool_definitions(toolset: CtxMcpToolset) -> Vec<std.json.Value> {
+    let tools: Vec<std.json.Value> = [
+        j_parse_tool("{\"name\":\"ctx_batch_search\",\"description\":\"Run up to 20 concurrent text/regex/glob/fuzzy/git queries in one call under an 8.8 KB cap with automatic CCR spillover.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"cwd\":{\"type\":\"string\"},\"maxBytes\":{\"type\":\"integer\",\"minimum\":500,\"maximum\":8800},\"fresh\":{\"type\":\"boolean\"},\"queries\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":20,\"items\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"text\",\"regex\",\"glob\",\"fuzzy\",\"git\",\"codegraph\",\"graph\",\"explore\"]},\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"},\"maxResults\":{\"type\":\"integer\"}},\"required\":[\"type\",\"pattern\"]}}},\"required\":[\"queries\"]}}"),
+        j_parse_tool("{\"name\":\"ctx_outline\",\"description\":\"Extract compact symbol outlines (with line numbers) for 1-40 files using session read_cache deduplication.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"cwd\":{\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1},\"maxBytes\":{\"type\":\"integer\"},\"fresh\":{\"type\":\"boolean\"}},\"required\":[\"paths\"]}}"),
+        j_parse_tool("{\"name\":\"ctx_read_slices\",\"description\":\"Read targeted line ranges (and optional outlines) across files in one call with session read_cache stubs/diffs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"cwd\":{\"type\":\"string\"},\"lineRanges\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"outlines\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"slices\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"ranges\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}}},\"required\":[\"path\",\"ranges\"]}},\"maxBytes\":{\"type\":\"integer\"},\"fresh\":{\"type\":\"boolean\"}}}}"),
+        j_parse_tool("{\"name\":\"ctx_run_checks\",\"description\":\"Run up to 12 build/lint/test commands with compact pass summaries and head-tail failure folding under 8.8 KB.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"cwd\":{\"type\":\"string\"},\"commands\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeoutSec\":{\"type\":\"integer\"}},\"required\":[\"command\"]}},\"concurrency\":{\"type\":\"integer\"},\"maxBytes\":{\"type\":\"integer\"},\"failFast\":{\"type\":\"boolean\"}},\"required\":[\"commands\"]}}"),
+        j_parse_tool("{\"name\":\"ctx_retrieve\",\"description\":\"Losslessly retrieve a <<ccr:HASH>> payload with BM25 search or exact line range.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hash\":{\"type\":\"string\"},\"search\":{\"type\":\"string\"},\"lines\":{\"type\":\"string\"},\"context\":{\"type\":\"integer\"},\"force\":{\"type\":\"boolean\"}},\"required\":[\"hash\"]}}"),
+        j_parse_tool("{\"name\":\"ctx_capsule\",\"description\":\"Compile a budget-capped semantic context capsule with epistemic dedup stubs/diffs and affected tests.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"cwd\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"symbols\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"budgetTokens\":{\"type\":\"integer\"},\"sessionId\":{\"type\":\"string\"},\"swarmId\":{\"type\":\"string\"},\"includeTests\":{\"type\":\"boolean\"},\"includeGitDiff\":{\"type\":\"boolean\"},\"fresh\":{\"type\":\"boolean\"}},\"required\":[\"query\"]}}"),
+        j_parse_tool("{\"name\":\"ctx_explore\",\"description\":\"Explore semantic code graph symbols, 1-hop neighbors, and call paths.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"cwd\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"budgetTokens\":{\"type\":\"integer\"},\"fresh\":{\"type\":\"boolean\"}},\"required\":[\"query\"]}}"),
+    ]
+
+    if toolset == .Full {
+        tools.push(j_parse_tool("{\"name\":\"ctx_impact\",\"description\":\"Compute transitive blast-radius callers/callees and affected tests for a symbol or file.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"cwd\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"maxDepth\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"target\"]}}"))
+        tools.push(j_parse_tool("{\"name\":\"ctx_affected\",\"description\":\"List tests transitively affected by changed files (or git status when omitted).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"cwd\":{\"type\":\"string\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"limit\":{\"type\":\"integer\"}}}}"))
+        tools.push(j_parse_tool("{\"name\":\"ctx_web_fetch\",\"description\":\"SSRF-hardened cached HTTPS fetch returning a structural map, BM25 query, section, or line slice.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"map\",\"query\",\"section\",\"find\",\"lines\",\"raw\"]},\"query\":{\"type\":\"string\"},\"section\":{\"type\":\"string\"},\"find\":{\"type\":\"string\"},\"lines\":{\"type\":\"string\"},\"fresh\":{\"type\":\"boolean\"},\"maxBytes\":{\"type\":\"integer\"}},\"required\":[\"url\"]}}"))
+        tools.push(j_parse_tool("{\"name\":\"ctx_share\",\"description\":\"Store or retrieve compressed cross-agent context handoffs by key and scope.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"put\",\"get\"]},\"key\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\",\"enum\":[\"user\",\"project\",\"session\",\"agent\",\"turn\"]},\"scopeId\":{\"type\":\"string\"},\"full\":{\"type\":\"boolean\"}},\"required\":[\"action\",\"key\"]}}"))
+        tools.push(j_parse_tool("{\"name\":\"ctx_stats\",\"description\":\"Return token savings, cache hit rate, and compression ledger totals.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sessionId\":{\"type\":\"string\"}}}}"))
+        tools.push(j_parse_tool("{\"name\":\"ctx_cache_report\",\"description\":\"Return Grand Ledger KV-cache hit/miss attribution and fold payback report.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sessionId\":{\"type\":\"string\"}}}}"))
+    }
+
+    move tools
+}
+
+/// Estimate Turn-0 schema token cost for the given `CtxMcpToolset`.
+pub fn estimated_schema_tokens(toolset: CtxMcpToolset) -> u64 {
+    let serialized = std.json.encode(j_list(ctx_mcp_tool_definitions(toolset)))
+    kite_ctx.core.estimate_tokens(serialized)
+}
+
+// ---------------------------------------------------------------------------
+// Direct SQLite helpers for tool_prune, CCR, shared_entries, read_records, stats
+// ---------------------------------------------------------------------------
+
+priv fn filter_pruned_tools(mut db: bsqlite.Database, repo_key: str, tools: Vec<std.json.Value>) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let pruned = Set.new<str>()
+    let sql = "SELECT item_name FROM tool_prune_applied WHERE repo_key = ?1 AND scope_target = ?2 AND role = 'default' AND status = 'applied'"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(repo_key),
+        bsqlite.OwnedVal.text(CTX_MCP_SERVER_NAME),
+    ]
+    let rows_opt: Option<bsqlite.RowSet> = try {
+        .Some(db.query_params(sql, params.view_of())?)
+    } catch {
+        _ => .None
+    }
+    if rows_opt is .Some(rows) {
+        let i: u64 = 0u64
+        while i < rows.len() {
+            let item = row_str(rows, i, 0u64)
+            if !item.is_empty() {
+                pruned.insert(move item)
+            }
+            i += 1u64
+        }
+    }
+    if pruned.is_empty() {
+        return tools.clone()
+    }
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0u64
+    while i < tools.len() {
+        let t = tools[i].clone()
+        let name = j_opt_str(t, ["name"])
+        let keep = match name {
+            .Some(n) => !pruned.contains(n)
+            .None => true
+        }
+        if keep {
+            out.push(t)
+        }
+        i += 1u64
+    }
+    move out
+}
+
+priv fn auto_unprune_tool(mut db: bsqlite.Database, repo_key: str, tool_name: str, now: i64) needs { std.sys.Fs } {
+    let sql = "UPDATE tool_prune_applied SET status = 'unpruned', updated_at = ?1 WHERE repo_key = ?2 AND scope_target = ?3 AND role = 'default' AND item_name = ?4 AND status = 'applied'"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(now),
+        bsqlite.OwnedVal.text(repo_key),
+        bsqlite.OwnedVal.text(CTX_MCP_SERVER_NAME),
+        bsqlite.OwnedVal.text(tool_name),
+    ]
+    try {
+        let _ = db.exec_params(sql, params.view_of())?
+    } catch {
+        _ => {}
+    }
+}
+
+priv fn parse_lines_pair(spec: str) -> Option<(u64, u64)> {
+    let t = spec.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let dash: Option<u64> = try {
+        .Some(t.find("-")?)
+    } catch {
+        _ => .None
+    }
+    if dash is .Some(pos) {
+        let left = t[0u64..pos].trim()
+        let right = t[(pos + 1u64)..t.len()].trim()
+        let start = try {
+            std.text.parse_u64(left)?
+        } catch {
+            _ => return .None
+        }
+        let end = try {
+            std.text.parse_u64(right)?
+        } catch {
+            _ => return .None
+        }
+        let s = if start == 0u64 { 1u64 } else { start }
+        let e = if end < s { s } else { end }
+        .Some((s, e))
+    } else {
+        let n = try {
+            std.text.parse_u64(t)?
+        } catch {
+            _ => return .None
+        }
+        let v = if n == 0u64 { 1u64 } else { n }
+        .Some((v, v))
+    }
+}
+
+priv fn handle_ctx_retrieve(mut db: bsqlite.Database, args: std.json.Value) -> (str, bool) needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(hash) = j_opt_str(args, ["hash"]) else {
+        return ("ctx_retrieve requires 'hash'", true)
+    }
+    let now = kite_ctx.store.now_unix_secs()
+    let sql = "SELECT original_text FROM ccr_entries WHERE hash = ?1 LIMIT 1"
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(hash)]
+    let rows = try {
+        db.query_params(sql, params.view_of())?
+    } catch {
+        e => return (bsqlite.error_text(e), true)
+    }
+    if rows.is_empty() {
+        return ("CCR hash '${hash}' not found", true)
+    }
+    let touch_sql = "UPDATE ccr_entries SET last_accessed_at = ?1 WHERE hash = ?2"
+    let touch_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(hash)]
+    try {
+        let _ = db.exec_params(touch_sql, touch_params.view_of())?
+    } catch {
+        _ => {}
+    }
+
+    let original = row_str(rows, 0u64, 0u64)
+    let lines_opt = j_opt_str(args, ["lines"])
+    let search_opt = j_opt_str(args, ["search"])
+    let context_n = match j_opt_u64(args, ["context"]) {
+        .Some(c) => c
+        .None => 0u64
+    }
+
+    let all_lines = original.lines()
+    if lines_opt is .Some(spec) {
+        if parse_lines_pair(spec) is .Some(pair) {
+            let start_1 = pair.0
+            let end_1 = pair.1
+            let out: Vec<str> = []
+            let i: u64 = 0u64
+            while i < all_lines.len() {
+                let ln = i + 1u64
+                if ln >= start_1 && ln <= end_1 {
+                    let line_txt: view str = all_lines[i]
+                    out.push("${ln}: ${line_txt}")
+                }
+                i += 1u64
+            }
+            return (std.text.join(out, "\n"), false)
+        }
+    }
+
+    if search_opt is .Some(needle) {
+        let needle_lower = std.text.ascii_lower_str(needle)
+        let include = Vec.filled<bool>(all_lines.len(), false)
+        let matched = false
+        let i: u64 = 0u64
+        while i < all_lines.len() {
+            let line_txt = all_lines[i].clone()
+            if std.text.ascii_lower_str(line_txt).contains(needle_lower) {
+                matched = true
+                let lo = if i > context_n { i - context_n } else { 0u64 }
+                let hi = i + context_n
+                let j = lo
+                while j <= hi && j < all_lines.len() {
+                    include[j] = true
+                    j += 1u64
+                }
+            }
+            i += 1u64
+        }
+        if !matched {
+            return ("No matches for '${needle}' in CCR ${hash}", false)
+        }
+        let out: Vec<str> = []
+        let k: u64 = 0u64
+        while k < all_lines.len() {
+            if include[k] {
+                let ln = k + 1u64
+                let line_txt: view str = all_lines[k]
+                out.push("${ln}: ${line_txt}")
+            }
+            k += 1u64
+        }
+        return (std.text.join(out, "\n"), false)
+    }
+
+    (move original, false)
+}
+
+priv fn normalize_share_scope(raw: str) -> Result<str, str> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "user" | "project" | "session" | "agent" | "turn" => .Ok(move lower)
+        other => .Err("invalid scope '${other}' (expected user|project|session|agent|turn)")
+    }
+}
+
+priv fn handle_ctx_share(mut db: bsqlite.Database, default_cwd: str, args: std.json.Value) -> (str, bool) needs { std.sys.Clock, std.sys.Fs } {
+    let action = match j_opt_str(args, ["action"]) {
+        .Some(a) => std.text.ascii_lower_str(a)
+        .None => ""
+    }
+    let .Some(key) = j_opt_str(args, ["key"]) else {
+        return ("ctx_share requires 'key'", true)
+    }
+    let scope_raw = match j_opt_str(args, ["scope"]) {
+        .Some(s) => s
+        .None => "project"
+    }
+    let scope = match normalize_share_scope(scope_raw) {
+        .Ok(s) => s
+        .Err(msg) => return (move msg, true)
+    }
+    let scope_id = match j_opt_str(args, ["scopeId"]) {
+        .Some(sid) => sid
+        .None => derive_repo_key(default_cwd)
+    }
+    let now = kite_ctx.store.now_unix_secs()
+
+    if action == "put" {
+        let content = match j_opt_str(args, ["content"]) {
+            .Some(c) => c
+            .None => ""
+        }
+        let orig_tokens = kite_ctx.core.estimate_tokens(content)
+        let hash = kite_ctx.core.short_hash(content)
+        let preview = kite_ctx.core.memory.clip_chars_with_ellipsis(content, 240u64)
+        let expires = now + 86_400i64
+
+        let ccr_sql = "INSERT OR REPLACE INTO ccr_entries (hash, original_text, compressed_preview, strategy, tool_name, original_tokens, compressed_tokens, created_at, last_accessed_at, expires_at) VALUES (?1, ?2, ?3, 'share', 'ctx_share', ?4, ?5, ?6, ?6, ?7)"
+        let ccr_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(hash),
+            bsqlite.OwnedVal.text(content),
+            bsqlite.OwnedVal.text(preview),
+            bsqlite.OwnedVal.Int(orig_tokens.to_i64()),
+            bsqlite.OwnedVal.Int(orig_tokens.to_i64()),
+            bsqlite.OwnedVal.Int(now),
+            bsqlite.OwnedVal.Int(expires),
+        ]
+        try {
+            let _ = db.exec_params(ccr_sql, ccr_params.view_of())?
+        } catch {
+            e => return (bsqlite.error_text(e), true)
+        }
+
+        let sh_sql = "INSERT OR REPLACE INTO shared_entries (scope, scope_id, key_name, source_agent, source_provider, compressed_text, ccr_hash, original_tokens, compressed_tokens, transforms_json, tree_hash, created_at, expires_at) VALUES (?1, ?2, ?3, 'kite-ctx-mcp', 'mcp', ?4, ?5, ?6, ?7, '[]', NULL, ?8, ?9)"
+        let sh_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(scope),
+            bsqlite.OwnedVal.text(scope_id),
+            bsqlite.OwnedVal.text(key),
+            bsqlite.OwnedVal.text(content),
+            bsqlite.OwnedVal.text(hash),
+            bsqlite.OwnedVal.Int(orig_tokens.to_i64()),
+            bsqlite.OwnedVal.Int(orig_tokens.to_i64()),
+            bsqlite.OwnedVal.Int(now),
+            bsqlite.OwnedVal.Int(expires),
+        ]
+        try {
+            let _ = db.exec_params(sh_sql, sh_params.view_of())?
+        } catch {
+            e => return (bsqlite.error_text(e), true)
+        }
+
+        let out = std.json.object()
+        out.push("stored", j_bool(true))
+        out.push("key", j_str(key))
+        out.push("ccrHash", j_str(hash))
+        out.push("originalTokens", j_u64(orig_tokens))
+        out.push("compressedTokens", j_u64(orig_tokens))
+        return (std.json.encode(std.json.ObjectBuilder.finish(move out)), false)
+    }
+
+    if action == "get" {
+        let full = match j_opt_bool(args, ["full"]) {
+            .Some(b) => b
+            .None => false
+        }
+        let sql = "SELECT compressed_text, ccr_hash FROM shared_entries WHERE scope = ?1 AND scope_id = ?2 AND key_name = ?3 AND expires_at > ?4 LIMIT 1"
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(scope),
+            bsqlite.OwnedVal.text(scope_id),
+            bsqlite.OwnedVal.text(key),
+            bsqlite.OwnedVal.Int(now),
+        ]
+        let rows = try {
+            db.query_params(sql, params.view_of())?
+        } catch {
+            e => return (bsqlite.error_text(e), true)
+        }
+        if rows.is_empty() {
+            return ("shared key '${key}' not found", true)
+        }
+        if full {
+            let ccr_hash = row_str(rows, 0u64, 1u64)
+            let ccr_sql = "SELECT original_text FROM ccr_entries WHERE hash = ?1 LIMIT 1"
+            let ccr_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(ccr_hash)]
+            let ccr_rows_opt: Option<bsqlite.RowSet> = try {
+                .Some(db.query_params(ccr_sql, ccr_params.view_of())?)
+            } catch {
+                _ => .None
+            }
+            if ccr_rows_opt is .Some(cr) {
+                if !cr.is_empty() {
+                    return (row_str(cr, 0u64, 0u64), false)
+                }
+            }
+        }
+        return (row_str(rows, 0u64, 0u64), false)
+    }
+
+    ("unknown ctx_share action '${action}' (expected put|get)", true)
+}
+
+priv fn handle_ctx_stats(mut db: bsqlite.Database, args: std.json.Value) -> (str, bool) needs { std.sys.Fs } {
+    let sess_opt = j_opt_str(args, ["sessionId"])
+    let rows = match sess_opt {
+        .Some(sid) => {
+            let sql = "SELECT COUNT(*), COALESCE(SUM(raw_tokens), 0), COALESCE(SUM(compressed_tokens), 0), COALESCE(SUM(tokens_saved), 0), COALESCE(SUM(cache_hit), 0) FROM ledger_events WHERE session_id = ?1"
+            let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(sid)]
+            try {
+                db.query_params(sql, params.view_of())?
+            } catch {
+                e => return (bsqlite.error_text(e), true)
+            }
+        }
+        .None => {
+            let sql = "SELECT COUNT(*), COALESCE(SUM(raw_tokens), 0), COALESCE(SUM(compressed_tokens), 0), COALESCE(SUM(tokens_saved), 0), COALESCE(SUM(cache_hit), 0) FROM ledger_events"
+            try {
+                db.query(sql)?
+            } catch {
+                e => return (bsqlite.error_text(e), true)
+            }
+        }
+    }
+    let total_events = row_i64(rows, 0u64, 0u64)
+    let raw_tokens = row_i64(rows, 0u64, 1u64)
+    let compressed_tokens = row_i64(rows, 0u64, 2u64)
+    let tokens_saved = row_i64(rows, 0u64, 3u64)
+    let cache_hits = row_i64(rows, 0u64, 4u64)
+    let hit_rate = if total_events > 0i64 { cache_hits.to_f64() / total_events.to_f64() } else { 0.0 }
+    let savings_pct = if raw_tokens > 0i64 { (tokens_saved.to_f64() / raw_tokens.to_f64()) * 100.0 } else { 0.0 }
+
+    let out = std.json.object()
+    out.push("totalEvents", j_i64(total_events))
+    out.push("rawTokens", j_i64(raw_tokens))
+    out.push("compressedTokens", j_i64(compressed_tokens))
+    out.push("tokensSaved", j_i64(tokens_saved))
+    out.push("cacheHits", j_i64(cache_hits))
+    out.push("cacheHitRate", j_f64(hit_rate))
+    out.push("savingsPercent", j_f64(savings_pct))
+    (std.json.encode(std.json.ObjectBuilder.finish(move out)), false)
+}
+
+priv fn handle_ctx_cache_report(mut db: bsqlite.Database, args: std.json.Value) -> (str, bool) needs { std.sys.Fs } {
+    let sess_opt = j_opt_str(args, ["sessionId"])
+    let rows = match sess_opt {
+        .Some(sid) => {
+            let sql = "SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(comp_repay), 0), COALESCE(SUM(ttl_repay), 0) FROM cache_ledger_lines WHERE session_id = ?1"
+            let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(sid)]
+            try {
+                db.query_params(sql, params.view_of())?
+            } catch {
+                e => return (bsqlite.error_text(e), true)
+            }
+        }
+        .None => {
+            let sql = "SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(comp_repay), 0), COALESCE(SUM(ttl_repay), 0) FROM cache_ledger_lines"
+            try {
+                db.query(sql)?
+            } catch {
+                e => return (bsqlite.error_text(e), true)
+            }
+        }
+    }
+    let fold_rows = match sess_opt {
+        .Some(sid) => {
+            let sql = "SELECT COUNT(*), COALESCE(SUM(removed_tokens), 0), COALESCE(SUM(repay_tokens), 0) FROM cache_ledger_folds WHERE session_id = ?1"
+            let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(sid)]
+            try {
+                db.query_params(sql, params.view_of())?
+            } catch {
+                e => return (bsqlite.error_text(e), true)
+            }
+        }
+        .None => {
+            let sql = "SELECT COUNT(*), COALESCE(SUM(removed_tokens), 0), COALESCE(SUM(repay_tokens), 0) FROM cache_ledger_folds"
+            try {
+                db.query(sql)?
+            } catch {
+                e => return (bsqlite.error_text(e), true)
+            }
+        }
+    }
+    let input_tokens = row_i64(rows, 0u64, 1u64)
+    let cached_tokens = row_i64(rows, 0u64, 2u64)
+    let hit_ratio = if input_tokens > 0i64 { cached_tokens.to_f64() / input_tokens.to_f64() } else { 0.0 }
+
+    let out = std.json.object()
+    if sess_opt is .Some(sid) {
+        out.push("sessionId", j_str(sid))
+    }
+    out.push("requests", j_i64(row_i64(rows, 0u64, 0u64)))
+    out.push("inputTokens", j_i64(input_tokens))
+    out.push("cachedTokens", j_i64(cached_tokens))
+    out.push("outputTokens", j_i64(row_i64(rows, 0u64, 3u64)))
+    out.push("compRepayTokens", j_i64(row_i64(rows, 0u64, 4u64)))
+    out.push("ttlRepayTokens", j_i64(row_i64(rows, 0u64, 5u64)))
+    out.push("hitRatio", j_f64(hit_ratio))
+    out.push("foldCount", j_i64(row_i64(fold_rows, 0u64, 0u64)))
+    out.push("foldRemovedTokens", j_i64(row_i64(fold_rows, 0u64, 1u64)))
+    out.push("foldRepayTokens", j_i64(row_i64(fold_rows, 0u64, 2u64)))
+    (std.json.encode(std.json.ObjectBuilder.finish(move out)), false)
+}
+
+priv fn handle_ctx_read_slices_cache(mut db: bsqlite.Database, args: std.json.Value) -> (str, bool) needs { std.sys.Fs } {
+    let lines_opt = j_get_opt(args, "lineRanges")
+    if lines_opt is .Some(arr) {
+        let items = j_list_items(arr)
+        if !items.is_empty() {
+            let chunks: Vec<str> = []
+            let i: u64 = 0u64
+            while i < items.len() {
+                if j_as_str(items[i]) is .Some(spec) {
+                    let sql = "SELECT content_snapshot FROM read_records WHERE canonical_path = ?1 ORDER BY id DESC LIMIT 1"
+                    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(spec)]
+                    let rows_opt: Option<bsqlite.RowSet> = try {
+                        .Some(db.query_params(sql, params.view_of())?)
+                    } catch {
+                        _ => .None
+                    }
+                    if rows_opt is .Some(rows) {
+                        if !rows.is_empty() {
+                            chunks.push(row_str(rows, 0u64, 0u64))
+                        }
+                    }
+                }
+                i += 1u64
+            }
+            if !chunks.is_empty() {
+                return (std.text.join(chunks, "\n"), false)
+            }
+        }
+    }
+    ("ctx_read_slices filesystem execution requires runtime layer (no cached read_record matched)", true)
+}
+
+priv fn dispatch_ctx_tool_call(mut db: bsqlite.Database, default_cwd: str, name: str, args: std.json.Value) -> (str, bool) needs { std.sys.Clock, std.sys.Fs } {
+    match name {
+        "ctx_retrieve" => handle_ctx_retrieve(mut db, args)
+        "ctx_share" => handle_ctx_share(mut db, default_cwd, args)
+        "ctx_stats" => handle_ctx_stats(mut db, args)
+        "ctx_cache_report" => handle_ctx_cache_report(mut db, args)
+        "ctx_read_slices" => handle_ctx_read_slices_cache(mut db, args)
+        "ctx_batch_search" => {
+            if j_get_opt(args, "queries") is .Some(q) {
+                if j_is_list(q) && !j_list_items(q).is_empty() {
+                    return ("ctx_batch_search requires runtime search executor", true)
+                }
+            }
+            ("ctx_batch_search requires a non-empty 'queries' array", true)
+        }
+        "ctx_outline" => {
+            if j_get_opt(args, "paths") is .Some(p) {
+                if j_is_list(p) && !j_list_items(p).is_empty() {
+                    return ("ctx_outline requires runtime outline extractor", true)
+                }
+            }
+            ("ctx_outline requires a non-empty 'paths' array", true)
+        }
+        "ctx_run_checks" => {
+            if j_get_opt(args, "commands") is .Some(c) {
+                if j_is_list(c) && !j_list_items(c).is_empty() {
+                    return ("ctx_run_checks requires runtime process executor", true)
+                }
+            }
+            ("ctx_run_checks requires a non-empty 'commands' array", true)
+        }
+        "ctx_capsule" => {
+            if j_opt_str(args, ["query"]) is .None {
+                return ("ctx_capsule requires 'query'", true)
+            }
+            ("ctx_capsule requires graph/runtime executor", true)
+        }
+        "ctx_explore" => {
+            if j_opt_str(args, ["query"]) is .None {
+                return ("ctx_explore requires 'query'", true)
+            }
+            ("ctx_explore requires graph/runtime executor", true)
+        }
+        "ctx_impact" => {
+            if j_opt_str(args, ["target"]) is .None {
+                return ("ctx_impact requires 'target'", true)
+            }
+            ("ctx_impact requires graph/runtime executor", true)
+        }
+        "ctx_affected" => ("ctx_affected requires graph/runtime executor", true)
+        "ctx_web_fetch" => {
+            if j_opt_str(args, ["url"]) is .None {
+                return ("ctx_web_fetch requires 'url'", true)
+            }
+            ("ctx_web_fetch requires runtime HTTP executor", true)
+        }
+        other => ("Unknown kite-ctx MCP tool: ${other}", true)
+    }
+}
+
+/// Dispatch one JSON-RPC 2.0 MCP request for `kite-ctx` directly against `bsqlite.Database`.
+/// Returns `.None` for notifications that do not expect a response.
+/// Mirrors Rust `kite_ctx::ctx_mcp::handle_ctx_mcp_request`.
+pub fn handle_ctx_mcp_request(
+    mut db: bsqlite.Database,
+    default_cwd: str,
+    toolset: CtxMcpToolset,
+    request: std.json.Value,
+) -> Option<std.json.Value> needs { std.sys.Clock, std.sys.Fs } {
+    if !j_is_object(request) {
+        return .Some(jsonrpc_error(j_null(), -32600i64, "Invalid Request: expected JSON object"))
+    }
+    let method = match j_opt_str(request, ["method"]) {
+        .Some(m) => m
+        .None => ""
+    }
+    if method == "notifications/initialized" || method.starts_with("notifications/") {
+        return .None
+    }
+    let .Some(req_id) = j_get_opt(request, "id") else {
+        return .None
+    }
+    if j_is_null(req_id) {
+        return .None
+    }
+    let params = match j_get_opt(request, "params") {
+        .Some(p) => p
+        .None => {
+            let o = std.json.object()
+            std.json.ObjectBuilder.finish(move o)
+        }
+    }
+
+    match method {
+        "initialize" => {
+            let tools_cap = std.json.object()
+            tools_cap.push("listChanged", j_bool(false))
+            let caps = std.json.object()
+            caps.push("tools", std.json.ObjectBuilder.finish(move tools_cap))
+            let info = std.json.object()
+            info.push("name", j_str(CTX_MCP_SERVER_NAME))
+            info.push("version", j_str(CTX_MCP_SERVER_VERSION))
+            let res = std.json.object()
+            res.push("protocolVersion", j_str(CTX_MCP_PROTOCOL_VERSION))
+            res.push("capabilities", std.json.ObjectBuilder.finish(move caps))
+            res.push("serverInfo", std.json.ObjectBuilder.finish(move info))
+            .Some(jsonrpc_ok(req_id, std.json.ObjectBuilder.finish(move res)))
+        }
+        "ping" => {
+            let empty = std.json.object()
+            .Some(jsonrpc_ok(req_id, std.json.ObjectBuilder.finish(move empty)))
+        }
+        "tools/list" => {
+            let repo_key = derive_repo_key(default_cwd)
+            let tools = filter_pruned_tools(mut db, repo_key, ctx_mcp_tool_definitions(toolset))
+            let res = std.json.object()
+            res.push("tools", j_list(tools))
+            .Some(jsonrpc_ok(req_id, std.json.ObjectBuilder.finish(move res)))
+        }
+        "tools/call" => {
+            let name = match j_opt_str(params, ["name"]) {
+                .Some(n) => n
+                .None => ""
+            }
+            let args = match j_get_opt(params, "arguments") {
+                .Some(a) => a
+                .None => {
+                    let o = std.json.object()
+                    std.json.ObjectBuilder.finish(move o)
+                }
+            }
+            let repo_key = derive_repo_key(default_cwd)
+            auto_unprune_tool(mut db, repo_key, name, kite_ctx.store.now_unix_secs())
+            let (text, is_error) = dispatch_ctx_tool_call(mut db, default_cwd, name, args)
+            .Some(jsonrpc_ok(req_id, mcp_text_result(text, is_error)))
+        }
+        other => .Some(jsonrpc_error(req_id, -32601i64, "Method not found: ${other}"))
+    }
+}

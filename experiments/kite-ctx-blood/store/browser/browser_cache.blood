@@ -1,0 +1,2024 @@
+namespace kite_ctx.store.browser
+
+pub const CHROME_LANDMARKS: [str; 4] = ["banner", "navigation", "contentinfo", "complementary"]
+pub const ALL_LANDMARKS: [str; 8] = [
+    "banner",
+    "navigation",
+    "main",
+    "contentinfo",
+    "complementary",
+    "form",
+    "search",
+    "r#region",
+]
+
+/// Canonical Accessibility Tree node extracted from a browser page snapshot.
+@derive(Eq, Show, std.Json)
+pub struct AxNode {
+    pub ref_id: Option<str> = .None
+    pub role: str
+    pub name: str
+    pub value: Option<str> = .None
+    pub landmark: Option<str> = .None
+    pub frame_id: str = "main"
+    pub depth: u64 = 0u64
+    pub sibling_ordinal: u64 = 0u64
+    pub interactive: bool = false
+    pub disabled: bool = false
+    pub checked: Option<bool> = .None
+    pub expanded: Option<bool> = .None
+    pub stable_key: str = ""
+}
+
+/// Snapshot read strategy controlling caching, delta emission, and filtering.
+@derive(Copy, Eq, Show, std.Json)
+pub enum BrowserReadMode {
+    Auto
+    Full
+    Diff
+    InteractiveOnly
+    Summary
+}
+
+pub fn BrowserReadMode.from_str_lossy(raw: str) -> BrowserReadMode {
+    let norm = std.text.ascii_lower_str(raw.trim())
+    match norm {
+        "full" | "raw" => .Full
+        "diff" | "delta" => .Diff
+        "interactive" | "interactive_only" | "interactive-only" => .InteractiveOnly
+        "summary" | "outline" => .Summary
+        _ => .Auto
+    }
+}
+
+pub fn BrowserReadMode.as_str(m: BrowserReadMode) -> str {
+    match m {
+        .Auto => "auto"
+        .Full => "full"
+        .Diff => "diff"
+        .InteractiveOnly => "interactive_only"
+        .Summary => "summary"
+    }
+}
+
+/// Input payload for `ingest_snapshot`.
+@derive(std.Json)
+pub struct BrowserSnapshotInput {
+    pub session_id: str
+    pub tab_id: str
+    pub url: str
+    pub title: Option<str> = .None
+    pub raw_text: str
+    pub nodes: Option<Vec<AxNode>> = .None
+    pub mode: BrowserReadMode = .Auto
+    pub fresh: bool = false
+    pub agent: str = "browser"
+    pub provider: str = "local"
+    pub model: str = "default"
+}
+
+/// Optimization outcome emitted by `ingest_snapshot`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum BrowserSnapshotOutcome {
+    UnchangedStub
+    SemanticDelta
+    ChromeStrippedFull
+    Full
+}
+
+/// Result returned by `ingest_snapshot`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserSnapshotResult {
+    pub outcome: BrowserSnapshotOutcome
+    pub text: str
+    pub origin: str
+    pub canonical_route: str
+    pub full_hash: str
+    pub structure_hash: str
+    pub chrome_hash: Option<str>
+    pub ccr_hash: Option<str>
+    pub raw_tokens: u64
+    pub delivered_tokens: u64
+    pub tokens_saved: u64
+    pub turn_index: u64
+    pub node_count: u64
+}
+
+priv struct PriorSnapshot {
+    id: i64
+    full_hash: str
+    turn_index: u64
+    ccr_hash: Option<str>
+    nodes_json: str
+}
+
+priv struct PriorChrome {
+    chrome_hash: str
+    compact_text: str
+    summary_label: str
+}
+
+priv struct DeltaResult {
+    body: str
+    added: u64
+    modified: u64
+    removed: u64
+}
+
+priv struct ChromeFactorResult {
+    text: str
+    chrome_hash: Option<str>
+    stripped: bool
+}
+
+priv fn compile_re(pattern: str) -> Option<regex.Matcher> {
+    let m = regex.Matcher.compile(pattern, .{}) catch {
+        regex.Refused => return .None
+    }
+    .Some(move m)
+}
+
+priv fn regex_replace_all_lit(input: str, pattern: str, repl: str) -> str {
+    let .Some(m) = compile_re(pattern) else {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let at: u64 = 0u64
+    let n = input.len()
+    while at <= n {
+        let .Some(sp) = regex.find_at(m, input, at) else {
+            break
+        }
+        if sp.lo > at {
+            out.push_str(input[at..sp.lo])
+        }
+        out.push_str(repl)
+        if sp.hi == sp.lo {
+            if sp.lo >= n {
+                break
+            }
+            let dec = std.text.decode_char(input, sp.lo)
+            out.push_str(input[sp.lo..(sp.lo + dec.len)])
+            at = sp.lo + dec.len
+        } else {
+            at = sp.hi
+        }
+    }
+    if at < n {
+        out.push_str(input[at..n])
+    }
+    std.bytes.Bytes.into_str(move out) catch {
+        Malformed => input.clone()
+    }
+}
+
+priv fn regex_replace_first_lit(input: str, pattern: str, repl: str) -> str {
+    let .Some(m) = compile_re(pattern) else {
+        return input.clone()
+    }
+    let .Some(sp) = regex.find(m, input) else {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len() + repl.len())
+    if sp.lo > 0u64 {
+        out.push_str(input[0u64..sp.lo])
+    }
+    out.push_str(repl)
+    if sp.hi < input.len() {
+        out.push_str(input[sp.hi..input.len()])
+    }
+    std.bytes.Bytes.into_str(move out) catch {
+        Malformed => input.clone()
+    }
+}
+
+priv fn replace_sensitive_field_values(input: str) -> str {
+    let pat = "(?im)^([^\\n]*(?:password|passwd|passcode|pin|cc-number|cc-csc|cc-exp|credit[- ]card|card[- ]number|cvv|cvc|secret|api[- ]key|token)[^\\n]*\\b(?:value|val)=)(\"[^\"]*\"|'[^']*'|\\S+)"
+    let .Some(m) = compile_re(pat) else {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let at: u64 = 0u64
+    let n = input.len()
+    while at < n {
+        let .Some(caps) = m.captures_at(input, at) else {
+            break
+        }
+        let .Some(whole) = caps.get(0u64) else {
+            break
+        }
+        let .Some(g1) = caps.get(1u64) else {
+            break
+        }
+        let .Some(g2) = caps.get(2u64) else {
+            break
+        }
+        if whole.lo > at {
+            out.push_str(input[at..whole.lo])
+        }
+        out.push_str(input[g1.lo..g1.hi])
+        let val_slice: view str = input[g2.lo..g2.hi]
+        if val_slice.starts_with("\"") {
+            out.push_str("\"[REDACTED]\"")
+        } else if val_slice.starts_with("'") {
+            out.push_str("'[REDACTED]'")
+        } else {
+            out.push_str("[REDACTED]")
+        }
+        at = if whole.hi > at { whole.hi } else { at + 1u64 }
+    }
+    if at < n {
+        out.push_str(input[at..n])
+    }
+    std.bytes.Bytes.into_str(move out) catch {
+        Malformed => input.clone()
+    }
+}
+
+priv fn replace_bearer_tokens(input: str) -> str {
+    let pat = "(?i)\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/-]+=*"
+    let .Some(m) = compile_re(pat) else {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let at: u64 = 0u64
+    let n = input.len()
+    while at < n {
+        let .Some(caps) = m.captures_at(input, at) else {
+            break
+        }
+        let .Some(whole) = caps.get(0u64) else {
+            break
+        }
+        let .Some(g1) = caps.get(1u64) else {
+            break
+        }
+        if whole.lo > at {
+            out.push_str(input[at..whole.lo])
+        }
+        out.push_str(input[g1.lo..g1.hi])
+        out.push_str(" [REDACTED]")
+        at = if whole.hi > at { whole.hi } else { at + 1u64 }
+    }
+    if at < n {
+        out.push_str(input[at..n])
+    }
+    std.bytes.Bytes.into_str(move out) catch {
+        Malformed => input.clone()
+    }
+}
+
+priv fn replace_auth_headers(input: str) -> str {
+    let pat = "(?i)\\b(authorization|x-api-key|api[-_]?key|set-cookie|cookie)\\b(\\s*[:=]\\s*)(?:\"[^\"]*\"|'[^']*'|[^\\s,;}\\]]+(?:\\s+[^\\s,;}\\]]+)?)"
+    let .Some(m) = compile_re(pat) else {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let at: u64 = 0u64
+    let n = input.len()
+    while at < n {
+        let .Some(caps) = m.captures_at(input, at) else {
+            break
+        }
+        let .Some(whole) = caps.get(0u64) else {
+            break
+        }
+        let .Some(g1) = caps.get(1u64) else {
+            break
+        }
+        let .Some(g2) = caps.get(2u64) else {
+            break
+        }
+        if whole.lo > at {
+            out.push_str(input[at..whole.lo])
+        }
+        out.push_str(input[g1.lo..g1.hi])
+        out.push_str(input[g2.lo..g2.hi])
+        out.push_str("[REDACTED]")
+        at = if whole.hi > at { whole.hi } else { at + 1u64 }
+    }
+    if at < n {
+        out.push_str(input[at..n])
+    }
+    std.bytes.Bytes.into_str(move out) catch {
+        Malformed => input.clone()
+    }
+}
+
+priv fn replace_sensitive_kv(input: str) -> str {
+    let pat = "(?i)\\b(password|passwd|pwd|secret|token|cc-number|cc-csc|cc-exp|cvv|cvc|credit[_-]?card)\\b(\\s*[:=]\\s*)(?:\"[^\"]*\"|'[^']*'|[^\\s,;}\\]]+)"
+    let .Some(m) = compile_re(pat) else {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let at: u64 = 0u64
+    let n = input.len()
+    while at < n {
+        let .Some(caps) = m.captures_at(input, at) else {
+            break
+        }
+        let .Some(whole) = caps.get(0u64) else {
+            break
+        }
+        let .Some(g1) = caps.get(1u64) else {
+            break
+        }
+        let .Some(g2) = caps.get(2u64) else {
+            break
+        }
+        if whole.lo > at {
+            out.push_str(input[at..whole.lo])
+        }
+        out.push_str(input[g1.lo..g1.hi])
+        out.push_str(input[g2.lo..g2.hi])
+        let val_slice: view str = input[g2.hi..whole.hi]
+        if val_slice.starts_with("\"") {
+            out.push_str("\"[REDACTED]\"")
+        } else if val_slice.starts_with("'") {
+            out.push_str("'[REDACTED]'")
+        } else {
+            out.push_str("[REDACTED]")
+        }
+        at = if whole.hi > at { whole.hi } else { at + 1u64 }
+    }
+    if at < n {
+        out.push_str(input[at..n])
+    }
+    std.bytes.Bytes.into_str(move out) catch {
+        Malformed => input.clone()
+    }
+}
+
+/// Scrub passwords, credit card inputs/PANs, Authorization/Cookie headers, JWTs, and API keys.
+pub fn redact_sensitive_browser_text(input: str) -> str {
+    if input.is_empty() {
+        return ""
+    }
+    let s0 = replace_sensitive_field_values(input)
+    let s1 = regex_replace_all_lit(s0, "\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b", "[REDACTED]")
+    let s2 = replace_bearer_tokens(s1)
+    let s3 = replace_auth_headers(s2)
+    let s4 = replace_sensitive_kv(s3)
+    let s5 = regex_replace_all_lit(s4, "\\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,})\\b", "[REDACTED]")
+    regex_replace_all_lit(s5, "\\b(?:\\d{4}[- ]?){3}\\d{4}\\b", "[REDACTED]")
+}
+
+priv fn is_sensitive_field_label(role: str, name: str) -> bool {
+    let lower_name = std.text.ascii_lower_str(name)
+    let lower_role = std.text.ascii_lower_str(role)
+    if lower_role.contains("password") {
+        return true
+    }
+    lower_name.contains("password")
+        || lower_name.contains("passcode")
+        || lower_name.contains("pin")
+        || lower_name.contains("cc-number")
+        || lower_name.contains("cc-csc")
+        || lower_name.contains("cc-exp")
+        || lower_name.contains("credit card")
+        || lower_name.contains("card number")
+        || lower_name.contains("cvv")
+        || lower_name.contains("cvc")
+        || lower_name.contains("secret")
+        || lower_name.contains("api key")
+        || lower_name.contains("token")
+}
+
+priv fn collapse_whitespace(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let in_ws = true
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n {
+        let dec = std.text.decode_char(s, at)
+        let is_ws = dec.c == ' ' || dec.c == '\t' || dec.c == '\n' || dec.c == '\r'
+        if is_ws {
+            if !in_ws {
+                out.push_byte(32u8)
+                in_ws = true
+            }
+        } else {
+            out.push_str(s[at..(at + dec.len)])
+            in_ws = false
+        }
+        at += dec.len
+    }
+    let res = std.bytes.Bytes.into_str(move out) catch {
+        Malformed => s.clone()
+    }
+    res.trim()
+}
+
+priv fn normalize_volatile_ax_text(text: str) -> str {
+    let s1 = regex_replace_all_lit(text, ":r[0-9a-zA-Z]{1,8}:", "")
+    let s2 = regex_replace_all_lit(s1, "\\bmui-[0-9a-zA-Z_-]+\\b", "")
+    let s3 = regex_replace_all_lit(s2, "\\bradix-[:0-9a-zA-Z_-]+\\b", "")
+    let s4 = regex_replace_all_lit(s3, "(?:^|\\s)\\[?(?:ref=)?@?[ea]\\d+\\]?(?:\\s|$)", " ")
+    collapse_whitespace(s4)
+}
+
+/// Compute a stable semantic key for an AX node ignoring volatile handles and framework IDs.
+pub fn AxNode.compute_stable_key(
+    frame_id: str,
+    landmark: Option<str>,
+    role: str,
+    name: str,
+    sibling_ordinal: u64,
+) -> str {
+    let norm_name = normalize_volatile_ax_text(name)
+    let lm = match landmark {
+        .Some(l) => l
+        .None => "root"
+    }
+    kite_ctx.core.short_hash("${frame_id}|${lm}|${role}|${norm_name}|${sibling_ordinal}")
+}
+
+priv fn find_any_char(s: str, c1: u8, c2: u8, c3: u8) -> u64 {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == c1 || b == c2 || b == c3 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn browser_now_unix_secs() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+}
+
+/// Extract normalized origin (`scheme://host[:port]`) from a URL.
+pub fn extract_origin(url: str) -> str {
+    let trimmed = url.trim()
+    let scheme_idx = trimmed.find("://") catch {
+        NotFound => return "local"
+    }
+    let scheme = std.text.ascii_lower_str(trimmed[0u64..scheme_idx].clone())
+    let rest = trimmed[(scheme_idx + 3u64)..trimmed.len()].clone()
+    let authority_end = find_any_char(rest, 47u8, 63u8, 35u8)
+    let authority = std.text.ascii_lower_str(rest[0u64..authority_end].clone())
+    let normalized_auth = if scheme == "http" && authority.ends_with(":80") {
+        authority[0u64..(authority.len() - 3u64)].clone()
+    } else if scheme == "https" && authority.ends_with(":443") {
+        authority[0u64..(authority.len() - 4u64)].clone()
+    } else {
+        move authority
+    }
+    if normalized_auth.is_empty() {
+        "local"
+    } else {
+        "${scheme}://${normalized_auth}"
+    }
+}
+
+priv fn is_volatile_query_param(key: str) -> bool {
+    let kl = std.text.ascii_lower_str(key)
+    kl == "t"
+        || kl == "ts"
+        || kl == "_"
+        || kl == "cb"
+        || kl == "cachebust"
+        || kl == "fbclid"
+        || kl == "gclid"
+        || kl == "mc_cid"
+        || kl == "mc_eid"
+        || kl.starts_with("utm_")
+}
+
+priv struct QueryPair {
+    key: str
+    val: str
+}
+
+priv fn query_pair_cmp(a: QueryPair, b: QueryPair) -> Ordering {
+    if a.key < b.key {
+        .Less
+    } else if a.key > b.key {
+        .Greater
+    } else if a.val < b.val {
+        .Less
+    } else if a.val > b.val {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Canonicalize a URL into a deterministic route key by normalizing origin casing,
+/// trimming trailing slashes, stripping volatile cache-buster/UTM params, and sorting queries.
+pub fn canonicalize_route(url: str) -> str {
+    let trimmed: view str = url.trim_view()
+    if trimmed.is_empty() {
+        return "/"
+    }
+
+    let hash_pos = trimmed.find("#") catch {
+        NotFound => trimmed.len()
+    }
+    let without_frag: view str = trimmed[0u64..hash_pos]
+    let hash_route: Option<str> = if hash_pos < trimmed.len() {
+        let frag: view str = trimmed[hash_pos..trimmed.len()]
+        if frag.starts_with("#/") || frag.starts_with("#!/") {
+            .Some(frag.to_owned())
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let origin_prefix: Option<str> = .None
+    let path_and_query: view str = without_frag
+    let scheme_check = without_frag.find("://") catch {
+        NotFound => without_frag.len()
+    }
+    if scheme_check < without_frag.len() {
+        let rest: view str = without_frag[(scheme_check + 3u64)..without_frag.len()]
+        let auth_end = find_any_char(rest, 47u8, 63u8, 35u8)
+        origin_prefix = .Some(extract_origin(without_frag))
+        path_and_query = rest[auth_end..rest.len()]
+    }
+
+    let q_pos = path_and_query.find("?") catch {
+        NotFound => path_and_query.len()
+    }
+    let raw_path: view str = path_and_query[0u64..q_pos]
+    let raw_query: Option<str> = if q_pos < path_and_query.len() {
+        .Some(path_and_query[(q_pos + 1u64)..path_and_query.len()].clone())
+    } else {
+        .None
+    }
+
+    // Collapse duplicate slashes and strip trailing slash except on root `/`.
+    let norm_buf = std.bytes.Bytes.with_capacity(raw_path.len() + 1u64)
+    let prev_slash = false
+    let i: u64 = 0u64
+    let rplen = raw_path.len()
+    while i < rplen {
+        let b = raw_path.byte(i)
+        if b == 47u8 {
+            if !prev_slash {
+                norm_buf.push_byte(47u8)
+            }
+            prev_slash = true
+        } else {
+            prev_slash = false
+            norm_buf.push_byte(b)
+        }
+        i += 1u64
+    }
+    let norm_path = std.bytes.Bytes.into_str(move norm_buf) catch {
+        Malformed => "/"
+    }
+    if norm_path.is_empty() {
+        norm_path = "/"
+    } else if !norm_path.starts_with("/") {
+        norm_path = "/${norm_path}"
+    }
+    while norm_path.len() > 1u64 && norm_path.ends_with("/") {
+        norm_path = norm_path[0u64..(norm_path.len() - 1u64)].clone()
+    }
+
+    let pairs: Vec<QueryPair> = []
+    if raw_query is .Some(q) {
+        let parts = q.split("&")
+        for pair in parts {
+            if pair.is_empty() {
+                continue
+            }
+            let eq_pos = pair.find("=") catch {
+                NotFound => pair.len()
+            }
+            let k: view str = pair[0u64..eq_pos]
+            let v: view str = if eq_pos < pair.len() {
+                pair[(eq_pos + 1u64)..pair.len()]
+            } else {
+                ""
+            }
+            if is_volatile_query_param(k) {
+                continue
+            }
+            pairs.push(QueryPair { key: k.to_owned(), val: v.to_owned() })
+        }
+    }
+    pairs.sort_by { a, b => query_pair_cmp(a, b) }
+
+    let out = match origin_prefix {
+        .Some(orig) => "${orig}${norm_path}"
+        .None => move norm_path
+    }
+    if !pairs.is_empty() {
+        let rendered: Vec<str> = []
+        for p in pairs {
+            if p.val.is_empty() {
+                rendered.push(p.key.clone())
+            } else {
+                rendered.push("${p.key}=${p.val}")
+            }
+        }
+        out.push("?")
+        out.push(std.text.join(rendered, "&"))
+    }
+    if hash_route is .Some(hr) {
+        out.push(hr)
+    }
+    out
+}
+
+priv fn is_interactive_role(role: str) -> bool {
+    let r = std.text.ascii_lower_str(role)
+    r == "button"
+        || r == "link"
+        || r == "textbox"
+        || r == "searchbox"
+        || r == "combobox"
+        || r == "listbox"
+        || r == "option"
+        || r == "checkbox"
+        || r == "radio"
+        || r == "switch"
+        || r == "slider"
+        || r == "spinbutton"
+        || r == "menuitem"
+        || r == "menuitemcheckbox"
+        || r == "menuitemradio"
+        || r == "tab"
+        || r == "treeitem"
+}
+
+priv fn canonical_landmark_role(role: str) -> Option<str> {
+    let r = std.text.ascii_lower_str(role)
+    match r {
+        "banner" | "header" => .Some("banner")
+        "navigation" | "nav" => .Some("navigation")
+        "main" => .Some("main")
+        "contentinfo" | "footer" => .Some("contentinfo")
+        "complementary" | "aside" => .Some("complementary")
+        "form" => .Some("form")
+        "search" => .Some("search")
+        "region" => .Some("region")
+        _ => .None
+    }
+}
+
+/// Returns true if `role` is one of the canonical ARIA landmark roles.
+pub fn is_known_landmark(role: str) -> bool {
+    canonical_landmark_role(role) is .Some(_)
+}
+
+priv fn is_chrome_landmark(landmark: Option<str>) -> bool {
+    match landmark {
+        .Some(lm) => lm == "banner" || lm == "navigation" || lm == "contentinfo" || lm == "complementary"
+        .None => false
+    }
+}
+
+priv fn make_ord_key(frame_id: str, landmark: Option<str>, role: str, norm_name: str) -> str {
+    let lm = match landmark {
+        .Some(l) => l
+        .None => ""
+    }
+    "${frame_id}\x00${lm}\x00${role}\x00${norm_name}"
+}
+
+priv fn next_ordinal(mut ordinals: Map<str, u64>, key: str) -> u64 {
+    let cur: u64 = match ordinals.get_view_str(key) {
+        .Some(v) => v.clone()
+        .None => 0u64
+    }
+    ordinals.insert(key.clone(), cur + 1u64)
+    cur
+}
+
+priv fn parse_ax_json(raw: str) -> Option<Vec<AxNode>> {
+    let val = std.json.Value.parse(raw.trim()) catch {
+        _ => return .None
+    }
+    let items_view: Option<view std.json.Value> = if val.is_array() {
+        .Some(val)
+    } else if val.is_object() {
+        val.get_view("nodes")
+    } else {
+        .None
+    }
+    let .Some(arr_val) = items_view else {
+        return .None
+    }
+    if !arr_val.is_array() {
+        return .None
+    }
+    let nodes: Vec<AxNode> = []
+    let ordinals: Map<str, u64> = Map.new<str, u64>()
+    let count = arr_val.len()
+    let i: u64 = 0u64
+    while i < count {
+        let .Some(obj) = arr_val.at_view(i) else {
+            i += 1u64
+            continue
+        }
+        if !obj.is_object() {
+            i += 1u64
+            continue
+        }
+        let role = match obj.get_view("role") {
+            .Some(v) => match v.as_str_view() { .Some(s) => s.to_owned(), .None => "generic" }
+            .None => "generic"
+        }
+        let raw_name = match obj.get_view("name") {
+            .Some(v) => match v.as_str_view() { .Some(s) => s.to_owned(), .None => "" }
+            .None => ""
+        }
+        let name = redact_sensitive_browser_text(raw_name)
+        let raw_value: Option<str> = match obj.get_view("value") {
+            .Some(v) => match v.as_str_view() { .Some(s) => .Some(redact_sensitive_browser_text(s.to_owned())), .None => .None }
+            .None => .None
+        }
+        let value: Option<str> = match raw_value {
+            .Some(v) => if is_sensitive_field_label(role, name) && !v.is_empty() {
+                .Some("[REDACTED]")
+            } else {
+                .Some(move v)
+            }
+            .None => .None
+        }
+        let frame_id = match obj.get_view("frame_id") {
+            .Some(v) => match v.as_str_view() { .Some(s) => s.to_owned(), .None => "main" }
+            .None => "main"
+        }
+        let landmark: Option<str> = match obj.get_view("landmark") {
+            .Some(v) => match v.as_str_view() { .Some(s) => .Some(s.to_owned()), .None => canonical_landmark_role(role) }
+            .None => canonical_landmark_role(role)
+        }
+        let ref_id: Option<str> = match obj.get_view("ref_id") {
+            .Some(v) => match v.as_str_view() { .Some(s) => .Some(s.to_owned()), .None => .None }
+            .None => match obj.get_view("ref") {
+                .Some(v2) => match v2.as_str_view() { .Some(s2) => .Some(s2.to_owned()), .None => .None }
+                .None => .None
+            }
+        }
+        let depth: u64 = match obj.get_view("depth") {
+            .Some(v) => match v.as_u64() { .Some(d) => d, .None => 0u64 }
+            .None => 0u64
+        }
+        let disabled: bool = match obj.get_view("disabled") {
+            .Some(v) => match v.as_bool() { .Some(b) => b, .None => false }
+            .None => false
+        }
+        let checked: Option<bool> = match obj.get_view("checked") {
+            .Some(v) => v.as_bool()
+            .None => .None
+        }
+        let expanded: Option<bool> = match obj.get_view("expanded") {
+            .Some(v) => v.as_bool()
+            .None => .None
+        }
+        let interactive: bool = match obj.get_view("interactive") {
+            .Some(v) => match v.as_bool() { .Some(b) => b, .None => is_interactive_role(role) }
+            .None => is_interactive_role(role)
+        }
+        let norm_name = normalize_volatile_ax_text(name)
+        let ord_key = make_ord_key(frame_id, landmark, role, norm_name)
+        let sibling_ordinal: u64 = match obj.get_view("sibling_ordinal") {
+            .Some(v) => match v.as_u64() { .Some(o) => o, .None => next_ordinal(mut ordinals, ord_key) }
+            .None => next_ordinal(mut ordinals, ord_key)
+        }
+        let stable_key = AxNode.compute_stable_key(frame_id, landmark, role, name, sibling_ordinal)
+        nodes.push(AxNode {
+            ref_id: move ref_id
+            role: move role
+            name: move name
+            value: move value
+            landmark: move landmark
+            frame_id: move frame_id
+            depth: depth
+            sibling_ordinal: sibling_ordinal
+            interactive: interactive
+            disabled: disabled
+            checked: checked
+            expanded: expanded
+            stable_key: move stable_key
+        })
+        i += 1u64
+    }
+    .Some(move nodes)
+}
+
+priv struct LandmarkFrame {
+    depth: u64
+    role: str
+}
+
+priv fn trim_role_token(tok: str) -> str {
+    let s: u64 = 0u64
+    let e: u64 = tok.len()
+    while s < e {
+        let b = tok.byte(s)
+        if b == 91u8 || b == 93u8 || b == 58u8 {
+            s += 1u64
+        } else {
+            break
+        }
+    }
+    while e > s {
+        let b = tok.byte(e - 1u64)
+        if b == 91u8 || b == 93u8 || b == 58u8 {
+            e -= 1u64
+        } else {
+            break
+        }
+    }
+    tok[s..e].clone()
+}
+
+priv fn strip_leading_dash_space(s: str) -> str {
+    let t = s.trim()
+    while t.starts_with("- ") {
+        t = t[2u64..t.len()].trim()
+    }
+    t
+}
+
+/// Parse indented or ref-tagged accessibility tree snapshots into canonical `AxNode` records.
+pub fn parse_ax_snapshot_text(raw: str) -> Vec<AxNode> {
+    let trimmed: view str = raw.trim_view()
+    if trimmed.is_empty() {
+        return []
+    }
+    if (trimmed.starts_with("[") || trimmed.starts_with("{")) && !trimmed.starts_with("[@e") {
+        if parse_ax_json(trimmed) is .Some(parsed) {
+            return parsed
+        }
+    }
+
+    let nodes: Vec<AxNode> = []
+    let landmark_stack: Vec<LandmarkFrame> = []
+    let ordinals: Map<str, u64> = Map.new<str, u64>()
+    let current_frame: str = "main"
+
+    let ref_re = compile_re("(?:\\[(?:ref=)?(@?[ea]\\d+)\\]|^(@[ea]\\d+)\\s+|\\((@[ea]\\d+)\\))")
+    let val_re = compile_re("\\b(?:value|val)=(\"([^\"]*)\"|'([^']*)'|(\\S+))")
+    let quote_re = compile_re("\"([^\"]*)\"")
+
+    let lines = raw.lines()
+    for raw_line in lines {
+        if raw_line.trim_view().is_empty() {
+            continue
+        }
+        let leading_ws: u64 = 0u64
+        let li: u64 = 0u64
+        let rllen = raw_line.len()
+        while li < rllen {
+            let b = raw_line.byte(li)
+            if b == 32u8 {
+                leading_ws += 1u64
+                li += 1u64
+            } else if b == 9u8 {
+                leading_ws += 2u64
+                li += 1u64
+            } else {
+                break
+            }
+        }
+        let depth = leading_ws / 2u64
+
+        let work = strip_leading_dash_space(raw_line)
+        if work.is_empty() || work.starts_with("[chrome:") {
+            continue
+        }
+        if work.starts_with("[frame:") {
+            let rest: view str = work[7u64..work.len()]
+            let end = rest.find("]") catch {
+                NotFound => rest.len()
+            }
+            if end < rest.len() {
+                current_frame = rest[0u64..end].trim()
+                continue
+            }
+        }
+
+        while !landmark_stack.is_empty() {
+            let last_idx = landmark_stack.len() - 1u64
+            if landmark_stack[last_idx].depth >= depth {
+                let _ = landmark_stack.pop() catch { NotFound => break }
+            } else {
+                break
+            }
+        }
+
+        let ref_id: Option<str> = .None
+        if ref_re is .Some(rm) {
+            if rm.captures(work) is .Some(caps) {
+                let tok_opt: Option<str> = match caps.text(work, 1u64) {
+                    .Some(t) => .Some(move t)
+                    .None => match caps.text(work, 2u64) {
+                        .Some(t2) => .Some(move t2)
+                        .None => caps.text(work, 3u64)
+                    }
+                }
+                if tok_opt is .Some(tok) {
+                    if !tok.is_empty() {
+                        ref_id = if tok.starts_with("@") {
+                            .Some(move tok)
+                        } else {
+                            .Some("@${tok}")
+                        }
+                    }
+                }
+                work = regex_replace_first_lit(work, "(?:\\[(?:ref=)?(@?[ea]\\d+)\\]|^(@[ea]\\d+)\\s+|\\((@[ea]\\d+)\\))", " ").trim()
+            }
+        }
+
+        let value: Option<str> = .None
+        if val_re is .Some(vm) {
+            if vm.captures(work) is .Some(caps) {
+                let raw_val: str = match caps.text(work, 2u64) {
+                    .Some(t) => move t
+                    .None => match caps.text(work, 3u64) {
+                        .Some(t2) => move t2
+                        .None => match caps.text(work, 4u64) {
+                            .Some(t3) => move t3
+                            .None => ""
+                        }
+                    }
+                }
+                value = .Some(redact_sensitive_browser_text(raw_val))
+                work = regex_replace_first_lit(work, "\\b(?:value|val)=(\"([^\"]*)\"|'([^']*)'|(\\S+))", " ").trim()
+            }
+        }
+
+        let lower_work = std.text.ascii_lower_str(work)
+        let disabled = lower_work.contains("[disabled]") || lower_work.contains(" disabled")
+        let checked: Option<bool> = if lower_work.contains("[checked=true]") || lower_work.contains("[checked]") {
+            .Some(true)
+        } else if lower_work.contains("[checked=false]") {
+            .Some(false)
+        } else {
+            .None
+        }
+        let expanded: Option<bool> = if lower_work.contains("[expanded=true]") || lower_work.contains("[expanded]") {
+            .Some(true)
+        } else if lower_work.contains("[expanded=false]") {
+            .Some(false)
+        } else {
+            .None
+        }
+
+        let cleaned = work
+            .replace("[disabled]", "")
+            .replace("[checked=true]", "")
+            .replace("[checked=false]", "")
+            .replace("[checked]", "")
+            .replace("[expanded=true]", "")
+            .replace("[expanded=false]", "")
+            .replace("[expanded]", "")
+
+        let name = ""
+        if quote_re is .Some(qm) {
+            if qm.captures(cleaned) is .Some(caps) {
+                if caps.text(cleaned, 1u64) is .Some(qtxt) {
+                    name = redact_sensitive_browser_text(qtxt)
+                }
+            }
+        }
+
+        let without_quotes = regex_replace_first_lit(cleaned, "\"([^\"]*)\"", " ")
+        let role_token = "generic"
+        let tokens = without_quotes.split(" ")
+        for tok in tokens {
+            let tt = tok.trim()
+            if !tt.is_empty() && !tt.starts_with("[") {
+                role_token = trim_role_token(tt)
+                if role_token.is_empty() {
+                    role_token = "generic"
+                }
+                break
+            }
+        }
+
+        if canonical_landmark_role(role_token) is .Some(lm) {
+            landmark_stack.push(LandmarkFrame { depth: depth, role: move lm })
+        }
+        let landmark: Option<str> = if !landmark_stack.is_empty() {
+            .Some(landmark_stack[landmark_stack.len() - 1u64].role.clone())
+        } else {
+            .None
+        }
+
+        if value is .Some(v) {
+            if is_sensitive_field_label(role_token, name) && !v.is_empty() {
+                value = .Some("[REDACTED]")
+            }
+        }
+
+        let norm_name = normalize_volatile_ax_text(name)
+        let ord_key = make_ord_key(current_frame, landmark, role_token, norm_name)
+        let sibling_ordinal = next_ordinal(mut ordinals, ord_key)
+        let stable_key = AxNode.compute_stable_key(current_frame, landmark, role_token, name, sibling_ordinal)
+
+        nodes.push(AxNode {
+            ref_id: move ref_id
+            interactive: is_interactive_role(role_token)
+            role: move role_token
+            name: move name
+            value: move value
+            landmark: move landmark
+            frame_id: current_frame.clone()
+            depth: depth
+            sibling_ordinal: sibling_ordinal
+            disabled: disabled
+            checked: checked
+            expanded: expanded
+            stable_key: move stable_key
+        })
+    }
+    nodes
+}
+
+priv fn fmt_opt_bool(ob: Option<bool>) -> str {
+    match ob {
+        .Some(true) => "Some(true)"
+        .Some(false) => "Some(false)"
+        .None => "None"
+    }
+}
+
+/// Compute `(full_hash, structure_hash)` over canonicalized AX nodes, ignoring volatile `@eN`
+/// handles and generated framework IDs (`:r1a:`, `mui-*`) so unchanged pages match reliably.
+pub fn compute_ax_hashes(nodes: [AxNode]) -> (str, str) {
+    let full_parts: Vec<str> = []
+    let struct_parts: Vec<str> = []
+    for n in nodes {
+        let key = if n.stable_key.is_empty() {
+            AxNode.compute_stable_key(n.frame_id, n.landmark, n.role, n.name, n.sibling_ordinal)
+        } else {
+            n.stable_key.clone()
+        }
+        let norm_name = normalize_volatile_ax_text(n.name)
+        let val_str = match n.value {
+            .Some(v) => v.clone()
+            .None => ""
+        }
+        let ck = fmt_opt_bool(n.checked)
+        let ex = fmt_opt_bool(n.expanded)
+        full_parts.push("${key}|${n.role}|${norm_name}|${val_str}|${n.disabled}|${ck}|${ex}")
+        struct_parts.push("${key}|${n.role}")
+    }
+    (
+        kite_ctx.core.short_hash(std.text.join(full_parts, "\n")),
+        kite_ctx.core.short_hash(std.text.join(struct_parts, "\n")),
+    )
+}
+
+/// Format a single `AxNode` into canonical text representation.
+pub fn format_ax_node_line(n: AxNode) -> str {
+    let indent_n = if n.depth < 8u64 { n.depth } else { 8u64 }
+    let line_buf = std.bytes.Bytes.with_capacity(indent_n * 2u64 + n.role.len() + n.name.len() + 32u64)
+    let k: u64 = 0u64
+    while k < indent_n {
+        line_buf.push_str("  ")
+        k += 1u64
+    }
+    line_buf.push_str(n.role)
+    if !n.name.is_empty() {
+        line_buf.push_str(" \"${n.name}\"")
+    }
+    if n.ref_id is .Some(rid) {
+        line_buf.push_str(" [${rid}]")
+    }
+    if n.value is .Some(val) {
+        if !val.is_empty() {
+            line_buf.push_str(" value=\"${val}\"")
+        }
+    }
+    if n.disabled {
+        line_buf.push_str(" [disabled]")
+    }
+    if n.checked is .Some(c) {
+        line_buf.push_str(" [checked=${c}]")
+    }
+    if n.expanded is .Some(e) {
+        line_buf.push_str(" [expanded=${e}]")
+    }
+    std.bytes.Bytes.into_str(move line_buf) catch {
+        Malformed => n.role.clone()
+    }
+}
+
+/// Render a slice of `AxNode`s into newline-joined canonical text.
+pub fn render_nodes_canonical(nodes: [AxNode]) -> str {
+    let lines: Vec<str> = []
+    for n in nodes {
+        lines.push(format_ax_node_line(n))
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn sanitize_and_key_nodes(raw_nodes: Vec<AxNode>) -> Vec<AxNode> {
+    let out: Vec<AxNode> = []
+    let ordinals: Map<str, u64> = Map.new<str, u64>()
+    for n in raw_nodes {
+        let name = redact_sensitive_browser_text(n.name)
+        let value: Option<str> = match n.value {
+            .Some(v) => {
+                let rv = redact_sensitive_browser_text(v)
+                if is_sensitive_field_label(n.role, name) && !rv.is_empty() {
+                    .Some("[REDACTED]")
+                } else {
+                    .Some(move rv)
+                }
+            }
+            .None => .None
+        }
+        let ord = n.sibling_ordinal
+        let stable_key = n.stable_key.clone()
+        if stable_key.is_empty() {
+            let norm_name = normalize_volatile_ax_text(name)
+            let key = make_ord_key(n.frame_id, n.landmark, n.role, norm_name)
+            if ord == 0u64 {
+                ord = next_ordinal(mut ordinals, key)
+            }
+            stable_key = AxNode.compute_stable_key(n.frame_id, n.landmark, n.role, name, ord)
+        }
+        out.push(AxNode {
+            ref_id: n.ref_id.clone()
+            role: n.role.clone()
+            name: move name
+            value: move value
+            landmark: n.landmark.clone()
+            frame_id: n.frame_id.clone()
+            depth: n.depth
+            sibling_ordinal: ord
+            interactive: n.interactive
+            disabled: n.disabled
+            checked: n.checked
+            expanded: n.expanded
+            stable_key: move stable_key
+        })
+    }
+    out
+}
+
+priv fn is_overlay_container_role(role: str) -> bool {
+    let r = std.text.ascii_lower_str(role)
+    r == "listbox" || r == "dialog" || r == "alertdialog" || r == "menu"
+}
+
+priv fn has_overlay_container(nodes: [AxNode]) -> bool {
+    for n in nodes {
+        if is_overlay_container_role(n.role) {
+            return true
+        }
+        if n.landmark is .Some(lm) {
+            if lm == "dialog" || lm == "alertdialog" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn node_changed(prev: view AxNode, cur: view AxNode) -> bool {
+    prev.name != cur.name
+        || prev.value != cur.value
+        || prev.disabled != cur.disabled
+        || prev.checked != cur.checked
+        || prev.expanded != cur.expanded
+}
+
+priv fn compute_overlay_only_delta(prior: [AxNode], current: [AxNode]) -> DeltaResult {
+    let prior_map: Map<str, u64> = Map.new<str, u64>()
+    let pi: u64 = 0u64
+    while pi < prior.len() {
+        prior_map.insert(prior[pi].stable_key.clone(), pi)
+        pi += 1u64
+    }
+    let current_keys: Set<str> = Set.new<str>()
+    let lines: Vec<str> = []
+    let added: u64 = 0u64
+    let modified: u64 = 0u64
+    let removed: u64 = 0u64
+
+    for node in current {
+        let _ = current_keys.insert(node.stable_key.clone())
+        match prior_map.get_view_str(node.stable_key) {
+            .None => {
+                added += 1u64
+                lines.push("+ ${format_ax_node_line(node).trim_view()}")
+            }
+            .Some(prev_idx) => {
+                if node_changed(prior[prev_idx.clone()], node) {
+                    modified += 1u64
+                    lines.push("~ ${format_ax_node_line(node).trim_view()}")
+                }
+            }
+        }
+    }
+    for prev in prior {
+        if !current_keys.contains(prev.stable_key) {
+            removed += 1u64
+        }
+    }
+    DeltaResult {
+        body: std.text.join(lines, "\n")
+        added: added
+        modified: modified
+        removed: removed
+    }
+}
+
+priv fn compute_semantic_delta(prior: [AxNode], current: [AxNode]) -> DeltaResult {
+    let prior_map: Map<str, u64> = Map.new<str, u64>()
+    let pi: u64 = 0u64
+    while pi < prior.len() {
+        prior_map.insert(prior[pi].stable_key.clone(), pi)
+        pi += 1u64
+    }
+    let current_keys: Set<str> = Set.new<str>()
+    let lines: Vec<str> = []
+    let added: u64 = 0u64
+    let modified: u64 = 0u64
+    let removed: u64 = 0u64
+
+    for node in current {
+        let _ = current_keys.insert(node.stable_key.clone())
+        match prior_map.get_view_str(node.stable_key) {
+            .None => {
+                added += 1u64
+                lines.push("+ ${format_ax_node_line(node).trim_view()}")
+            }
+            .Some(prev_idx) => {
+                if node_changed(prior[prev_idx.clone()], node) {
+                    modified += 1u64
+                    lines.push("~ ${format_ax_node_line(node).trim_view()}")
+                }
+            }
+        }
+    }
+    for prev in prior {
+        if !current_keys.contains(prev.stable_key) {
+            removed += 1u64
+            lines.push("- ${format_ax_node_line(prev).trim_view()}")
+        }
+    }
+    DeltaResult {
+        body: std.text.join(lines, "\n")
+        added: added
+        modified: modified
+        removed: removed
+    }
+}
+
+priv fn is_unlabeled_chrome_cluster(nodes: [AxNode]) -> bool {
+    if nodes.len() < 6u64 {
+        return false
+    }
+    let nav_like: u64 = 0u64
+    let nav_actions: u64 = 0u64
+    for n in nodes {
+        let r = std.text.ascii_lower_str(n.role)
+        if r == "link"
+            || r == "button"
+            || r == "menuitem"
+            || r == "menuitemcheckbox"
+            || r == "menuitemradio"
+            || r == "tab"
+            || r == "textbox"
+            || r == "searchbox"
+            || r == "clickable"
+            || r == "heading"
+        {
+            nav_like += 1u64
+        }
+        if r == "link" || r == "button" || r == "menuitem" || r == "tab" {
+            nav_actions += 1u64
+        }
+    }
+    nav_like * 2u64 >= nodes.len() && nav_actions >= 4u64
+}
+
+priv fn format_ref_range_hint(nodes: [AxNode]) -> str {
+    let first: Option<str> = .None
+    let last: Option<str> = .None
+    for n in nodes {
+        if n.ref_id is .Some(rid) {
+            if first is .None {
+                first = .Some(rid.clone())
+            }
+            last = .Some(rid.clone())
+        }
+    }
+    match first {
+        .Some(a) => match last {
+            .Some(b) => if a != b {
+                ", refs ${a}..${b}"
+            } else {
+                ", ref ${a}"
+            }
+            .None => ", ref ${a}"
+        }
+        .None => ""
+    }
+}
+
+priv fn filter_nodes_for_mode(nodes: [AxNode], mode: BrowserReadMode) -> Vec<AxNode> {
+    if mode == .InteractiveOnly {
+        let out: Vec<AxNode> = []
+        for n in nodes {
+            if n.interactive {
+                out.push(n.clone())
+            }
+        }
+        return out
+    }
+    let copy: Vec<AxNode> = []
+    for n in nodes {
+        copy.push(n.clone())
+    }
+    copy
+}
+
+priv struct SummarySection {
+    headings: Vec<str>
+    interactive_cnt: u64
+}
+
+priv fn render_summary_outline(nodes: [AxNode]) -> str {
+    let sections: Map<str, SummarySection> = Map.new<str, SummarySection>()
+    let keys: Vec<str> = []
+    for n in nodes {
+        let lm = match n.landmark {
+            .Some(l) => l.clone()
+            .None => "root"
+        }
+        if !sections.contains(lm) {
+            keys.push(lm.clone())
+            sections.insert(lm.clone(), SummarySection { headings: [], interactive_cnt: 0u64 })
+        }
+        if sections.get_view_str(lm) is .Some(sec) {
+            let new_headings: Vec<str> = []
+            for h in sec.headings {
+                new_headings.push(h.clone())
+            }
+            if n.role == "heading" && !n.name.is_empty() {
+                new_headings.push(n.name.clone())
+            }
+            let ic = sec.interactive_cnt + (if n.interactive { 1u64 } else { 0u64 })
+            sections.insert(lm.clone(), SummarySection { headings: move new_headings, interactive_cnt: ic })
+        }
+    }
+    keys.sort()
+    let lines: Vec<str> = []
+    for lm in keys {
+        if sections.get_view_str(lm) is .Some(sec) {
+            let h_str = if sec.headings.is_empty() {
+                ""
+            } else {
+                let joined = std.text.join(sec.headings, ", ")
+                " headings=[${joined}]"
+            }
+            lines.push("landmark:${lm} interactive=${sec.interactive_cnt}${h_str}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn take_chars_prefix(s: str, max_chars: u64) -> str {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n && count < max_chars {
+        let dec = std.text.decode_char(s, at)
+        count += 1u64
+        at += dec.len
+    }
+    s[0u64..at].clone()
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn clamp_u64_bc(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn opt_str_val(val: Option<str>) -> bsqlite.OwnedVal {
+    match val {
+        .Some(s) => bsqlite.OwnedVal.text(s)
+        .None => bsqlite.OwnedVal.Null
+    }
+}
+
+priv fn row_str(row: view bsqlite.OutRow, col: u64) -> str {
+    match row.vals.get_view(col) {
+        .Some(v) => match v.as_str() { .Some(s) => s.clone(), .None => "" }
+        .None => ""
+    }
+}
+
+priv fn row_opt_str(row: view bsqlite.OutRow, col: u64) -> Option<str> {
+    match row.vals.get_view(col) {
+        .Some(v) => match v.as_str() { .Some(s) => .Some(s.clone()), .None => .None }
+        .None => .None
+    }
+}
+
+priv fn row_i64(row: view bsqlite.OutRow, col: u64) -> i64 {
+    match row.vals.get_view(col) {
+        .Some(v) => match v.as_i64() { .Some(n) => n, .None => 0i64 }
+        .None => 0i64
+    }
+}
+
+priv fn decode_nodes_json(raw: str) -> Option<Vec<AxNode>> {
+    let nodes = std.json.decode<Vec<AxNode>>(raw) catch {
+        _ => return .None
+    }
+    .Some(move nodes)
+}
+
+/// Invalidate all fresh/stale snapshots for `(session_id, tab_id)` (e.g. on reload/navigation).
+pub fn invalidate_tab(mut db: bsqlite.Database, session_id: str, tab_id: str) -> i64 needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let sql = "UPDATE browser_snapshots SET status = 'invalidated' WHERE session_id = ?1 AND tab_id = ?2 AND status IN ('fresh', 'stale')"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.text(tab_id),
+    ]
+    db.exec_params(sql, params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+}
+
+priv fn mark_snapshot_status(mut db: bsqlite.Database, id: i64, status: str) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(status),
+        bsqlite.OwnedVal.Int(id),
+    ]
+    let _ = db.exec_params("UPDATE browser_snapshots SET status = ?1 WHERE id = ?2", params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+}
+
+priv fn insert_snapshot_row(
+    mut db: bsqlite.Database,
+    session_id: str,
+    tab_id: str,
+    origin: str,
+    canonical_route: str,
+    full_hash: str,
+    structure_hash: str,
+    chrome_hash: Option<str>,
+    turn_index: u64,
+    ccr_hash: Option<str>,
+    nodes: [AxNode],
+    tokens: u64,
+) needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let node_vec: Vec<AxNode> = []
+    for n in nodes {
+        node_vec.push(n.clone())
+    }
+    let nodes_json = std.json.encode(node_vec)
+    let now = browser_now_unix_secs()
+    let sql = "INSERT INTO browser_snapshots (session_id, tab_id, origin, canonical_route, full_hash, structure_hash, chrome_hash, turn_index, status, ccr_hash, nodes_json, tokens, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'fresh', ?9, ?10, ?11, ?12)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.text(tab_id),
+        bsqlite.OwnedVal.text(origin),
+        bsqlite.OwnedVal.text(canonical_route),
+        bsqlite.OwnedVal.text(full_hash),
+        bsqlite.OwnedVal.text(structure_hash),
+        opt_str_val(chrome_hash),
+        bsqlite.OwnedVal.Int(turn_index.to_i64()),
+        opt_str_val(ccr_hash),
+        bsqlite.OwnedVal.text(nodes_json),
+        bsqlite.OwnedVal.Int(tokens.to_i64()),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let _ = db.exec_params(sql, params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+}
+
+priv fn recent_route_snapshots(
+    mut db: bsqlite.Database,
+    session_id: str,
+    tab_id: str,
+    origin: str,
+    canonical_route: str,
+    limit: u64,
+) -> Vec<PriorSnapshot> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let cap = clamp_u64_bc(limit, 1u64, 8u64).to_i64()
+    let sql = "SELECT id, full_hash, turn_index, ccr_hash, nodes_json FROM browser_snapshots WHERE session_id = ?1 AND tab_id = ?2 AND origin = ?3 AND canonical_route = ?4 AND status IN ('fresh', 'stale') ORDER BY id DESC LIMIT ?5"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.text(tab_id),
+        bsqlite.OwnedVal.text(origin),
+        bsqlite.OwnedVal.text(canonical_route),
+        bsqlite.OwnedVal.Int(cap),
+    ]
+    let rs = db.query_params(sql, params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    let out: Vec<PriorSnapshot> = []
+    let r: u64 = 0u64
+    while r < rs.len() {
+        let row: view bsqlite.OutRow = rs.rows[r]
+        let ti = row_i64(row, 2u64)
+        out.push(PriorSnapshot {
+            id: row_i64(row, 0u64)
+            full_hash: row_str(row, 1u64)
+            turn_index: if ti < 0i64 { 0u64 } else { ti.to_u64() }
+            ccr_hash: row_opt_str(row, 3u64)
+            nodes_json: row_str(row, 4u64)
+        })
+        r += 1u64
+    }
+    if out.is_empty() {
+        let inv_sql = "SELECT EXISTS(SELECT 1 FROM browser_snapshots WHERE session_id = ?1 AND tab_id = ?2 AND origin = ?3 AND canonical_route = ?4 AND status = 'invalidated')"
+        let inv_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(session_id),
+            bsqlite.OwnedVal.text(tab_id),
+            bsqlite.OwnedVal.text(origin),
+            bsqlite.OwnedVal.text(canonical_route),
+        ]
+        let inv_rs = db.query_params(inv_sql, inv_params.view_of()) catch {
+            e => fail kite_ctx.store.map_sql_err(e)
+        }
+        let was_invalidated = if !inv_rs.is_empty() {
+            row_i64(inv_rs.rows[0u64], 0u64) != 0i64
+        } else {
+            false
+        }
+        if was_invalidated {
+            return []
+        }
+        let xtab_sql = "SELECT id, full_hash, turn_index, ccr_hash, nodes_json FROM browser_snapshots WHERE session_id = ?1 AND origin = ?2 AND canonical_route = ?3 AND status IN ('fresh', 'stale') ORDER BY id DESC LIMIT 2"
+        let xtab_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(session_id),
+            bsqlite.OwnedVal.text(origin),
+            bsqlite.OwnedVal.text(canonical_route),
+        ]
+        let xtab_rs = db.query_params(xtab_sql, xtab_params.view_of()) catch {
+            e => fail kite_ctx.store.map_sql_err(e)
+        }
+        let xr: u64 = 0u64
+        while xr < xtab_rs.len() {
+            let row: view bsqlite.OutRow = xtab_rs.rows[xr]
+            let ti = row_i64(row, 2u64)
+            out.push(PriorSnapshot {
+                id: row_i64(row, 0u64)
+                full_hash: row_str(row, 1u64)
+                turn_index: if ti < 0i64 { 0u64 } else { ti.to_u64() }
+                ccr_hash: row_opt_str(row, 3u64)
+                nodes_json: row_str(row, 4u64)
+            })
+            xr += 1u64
+        }
+    }
+    out
+}
+
+priv fn lookup_chrome(
+    mut db: bsqlite.Database,
+    session_id: str,
+    origin: str,
+    landmark_role: str,
+) -> Option<PriorChrome> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let sql = "SELECT chrome_hash, compact_text, summary_label FROM browser_chrome WHERE session_id = ?1 AND origin = ?2 AND landmark_role = ?3"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.text(origin),
+        bsqlite.OwnedVal.text(landmark_role),
+    ]
+    let rs = db.query_params(sql, params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rs.is_empty() {
+        return .None
+    }
+    let row: view bsqlite.OutRow = rs.rows[0u64]
+    .Some(PriorChrome {
+        chrome_hash: row_str(row, 0u64)
+        compact_text: row_str(row, 1u64)
+        summary_label: row_str(row, 2u64)
+    })
+}
+
+priv fn upsert_chrome(
+    mut db: bsqlite.Database,
+    session_id: str,
+    origin: str,
+    landmark_role: str,
+    chrome_hash: str,
+    ccr_hash: Option<str>,
+    compact_text: str,
+    summary_label: str,
+) needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = browser_now_unix_secs()
+    let sql = "INSERT INTO browser_chrome (session_id, origin, landmark_role, chrome_hash, ccr_hash, compact_text, summary_label, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(session_id, origin, landmark_role) DO UPDATE SET chrome_hash = excluded.chrome_hash, ccr_hash = excluded.ccr_hash, compact_text = excluded.compact_text, summary_label = excluded.summary_label, created_at = excluded.created_at"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.text(origin),
+        bsqlite.OwnedVal.text(landmark_role),
+        bsqlite.OwnedVal.text(chrome_hash),
+        opt_str_val(ccr_hash),
+        bsqlite.OwnedVal.text(compact_text),
+        bsqlite.OwnedVal.text(summary_label),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let _ = db.exec_params(sql, params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+}
+
+priv fn factor_chrome_run(
+    mut db: bsqlite.Database,
+    session_id: str,
+    origin: str,
+    role_key: str,
+    subtree: [AxNode],
+    mut out_lines: Vec<str>,
+    mut chrome_hashes: Vec<str>,
+) -> bool needs { std.sys.Clock, std.sys.Fs, kite_ctx.core.CcrSink } fails { kite_ctx.core.CtxError } {
+    let subtree_text = render_nodes_canonical(subtree)
+    let hashes = compute_ax_hashes(subtree)
+    let lm_hash = hashes.0
+    chrome_hashes.push("${role_key}:${lm_hash}")
+
+    let summary_label = role_key.clone()
+    for n in subtree {
+        if !n.name.is_empty() {
+            summary_label = n.name.clone()
+            break
+        }
+    }
+    let refs_hint = format_ref_range_hint(subtree)
+
+    let prior = lookup_chrome(mut db, session_id, origin, role_key)?
+    match prior {
+        .Some(prev) => {
+            if prev.chrome_hash == lm_hash {
+                out_lines.push("[chrome:${role_key}:${lm_hash} \"${prev.summary_label}\" (unchanged, ${subtree.len()} nodes${refs_hint})]")
+                return true
+            }
+            let prev_nodes = parse_ax_snapshot_text(prev.compact_text)
+            let delta = compute_semantic_delta(prev_nodes.view_of(), subtree)
+            let changed = delta.added + delta.modified + delta.removed
+            let chrome_ccr: Option<str> = if !subtree_text.is_empty() {
+                let h = kite_ctx.core.CcrSink.put(subtree_text, summary_label, "browser_chrome", origin) catch {
+                    _ => ""
+                }
+                if h.is_empty() { .None } else { .Some(move h) }
+            } else {
+                .None
+            }
+            upsert_chrome(mut db, session_id, origin, role_key, lm_hash, chrome_ccr, subtree_text, summary_label)?
+            let denom = max_u64(subtree.len(), 1u64)
+            if changed == 0u64 {
+                out_lines.push("[chrome:${role_key}:${lm_hash} \"${summary_label}\" (unchanged, ${subtree.len()} nodes${refs_hint})]")
+                true
+            } else if changed <= 2u64 && changed * 100u64 <= denom * 45u64 {
+                out_lines.push("[chrome:${role_key}:${lm_hash} \"${summary_label}\" delta]\n${delta.body}")
+                true
+            } else {
+                out_lines.push("[chrome:${role_key}:${lm_hash}]")
+                out_lines.push(move subtree_text)
+                false
+            }
+        }
+        .None => {
+            let chrome_ccr: Option<str> = if !subtree_text.is_empty() {
+                let h = kite_ctx.core.CcrSink.put(subtree_text, summary_label, "browser_chrome", origin) catch {
+                    _ => ""
+                }
+                if h.is_empty() { .None } else { .Some(move h) }
+            } else {
+                .None
+            }
+            upsert_chrome(mut db, session_id, origin, role_key, lm_hash, chrome_ccr, subtree_text, summary_label)?
+            out_lines.push("[chrome:${role_key}:${lm_hash}]")
+            out_lines.push(move subtree_text)
+            false
+        }
+    }
+}
+
+priv fn render_with_origin_chrome_factoring(
+    mut db: bsqlite.Database,
+    session_id: str,
+    origin: str,
+    nodes: [AxNode],
+) -> ChromeFactorResult needs { std.sys.Clock, std.sys.Fs, kite_ctx.core.CcrSink } fails { kite_ctx.core.CtxError } {
+    if nodes.is_empty() {
+        return ChromeFactorResult { text: "", chrome_hash: .None, stripped: false }
+    }
+    let out_lines: Vec<str> = []
+    let chrome_hashes: Vec<str> = []
+    let chrome_stripped = false
+    let unlabeled_slot: u64 = 0u64
+
+    let i: u64 = 0u64
+    let total = nodes.len()
+    while i < total {
+        let lm = nodes[i].landmark.clone()
+        if is_chrome_landmark(lm) {
+            let role = match lm { .Some(r) => move r, .None => "banner" }
+            let start = i
+            while i < total {
+                let cur_lm = nodes[i].landmark.clone()
+                if cur_lm == .Some(role.clone()) {
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            let run: Vec<AxNode> = []
+            let k = start
+            while k < i {
+                run.push(nodes[k].clone())
+                k += 1u64
+            }
+            if factor_chrome_run(mut db, session_id, origin, role, run.view_of(), mut out_lines, mut chrome_hashes)? {
+                chrome_stripped = true
+            }
+        } else if lm is .None {
+            let start = i
+            while i < total && (nodes[i].landmark is .None) {
+                let rl = std.text.ascii_lower_str(nodes[i].role)
+                if rl == "rootwebarea" || rl == "table" || rl == "alert" || rl == "progressbar" || rl == "dialog" || rl == "alertdialog" {
+                    break
+                }
+                i += 1u64
+            }
+            if i == start {
+                out_lines.push(format_ax_node_line(nodes[i]))
+                i += 1u64
+                continue
+            }
+            let run: Vec<AxNode> = []
+            let k = start
+            while k < i {
+                run.push(nodes[k].clone())
+                k += 1u64
+            }
+            if is_unlabeled_chrome_cluster(run.view_of()) {
+                let role_key = "unlabeled_nav:${unlabeled_slot}"
+                unlabeled_slot += 1u64
+                if factor_chrome_run(mut db, session_id, origin, role_key, run.view_of(), mut out_lines, mut chrome_hashes)? {
+                    chrome_stripped = true
+                }
+            } else {
+                for node in run {
+                    out_lines.push(format_ax_node_line(node))
+                }
+            }
+        } else {
+            out_lines.push(format_ax_node_line(nodes[i]))
+            i += 1u64
+        }
+    }
+
+    let combined: Option<str> = if chrome_hashes.is_empty() {
+        .None
+    } else {
+        .Some(kite_ctx.core.short_hash(std.text.join(chrome_hashes, "|")))
+    }
+
+    ChromeFactorResult {
+        text: std.text.join(out_lines, "\n")
+        chrome_hash: move combined
+        stripped: chrome_stripped
+    }
+}
+
+/// Ingest an accessibility snapshot for the `"browser"` channel, returning an unchanged/restored
+/// stub, semantic delta, overlay delta, chrome-stripped view, or full snapshot.
+pub fn ingest_snapshot(
+    mut db: bsqlite.Database,
+    input: BrowserSnapshotInput,
+) -> BrowserSnapshotResult needs { std.sys.Clock, std.sys.Fs, kite_ctx.core.CcrSink } fails { kite_ctx.core.CtxError } {
+    ingest_snapshot_for_channel(mut db, input, "browser", .None)?
+}
+
+/// Channel-aware snapshot ingestion (`"browser"` vs `"android"`).
+pub fn ingest_snapshot_for_channel(
+    mut db: bsqlite.Database,
+    input: BrowserSnapshotInput,
+    channel: str,
+    raw_tokens_override: Option<u64>,
+) -> BrowserSnapshotResult needs { std.sys.Clock, std.sys.Fs, kite_ctx.core.CcrSink } fails { kite_ctx.core.CtxError } {
+    let is_android = channel == "android"
+    let origin = extract_origin(input.url)
+    let canonical_route = canonicalize_route(input.url)
+    let redacted_raw = redact_sensitive_browser_text(input.raw_text)
+
+    let nodes: Vec<AxNode> = match input.nodes {
+        .Some(pre) => {
+            let copy: Vec<AxNode> = []
+            for p in pre { copy.push(p.clone()) }
+            sanitize_and_key_nodes(copy)
+        }
+        .None => parse_ax_snapshot_text(redacted_raw)
+    }
+
+    let canonical_text = if redacted_raw.trim_view().is_empty() {
+        render_nodes_canonical(nodes.view_of())
+    } else {
+        redacted_raw.clone()
+    }
+    let ax_tokens = kite_ctx.core.estimate_tokens(canonical_text)
+    let raw_tokens = match raw_tokens_override {
+        .Some(ov) => max_u64(ov, ax_tokens)
+        .None => ax_tokens
+    }
+    let hashes = compute_ax_hashes(nodes.view_of())
+    let full_hash = hashes.0
+    let structure_hash = hashes.1
+
+    let ccr_kind = if is_android { "android_layout" } else { "browser_snapshot" }
+    let ccr_hash: Option<str> = if !canonical_text.trim_view().is_empty() {
+        let preview = take_chars_prefix(canonical_text, 240u64)
+        let h = kite_ctx.core.CcrSink.put(canonical_text, preview, ccr_kind, canonical_route)?
+        .Some(move h)
+    } else {
+        .None
+    }
+
+    let recent = recent_route_snapshots(mut db, input.session_id, input.tab_id, origin, canonical_route, 4u64)?
+    let has_prior = !recent.is_empty()
+    let next_turn: u64 = if has_prior { recent[0u64].turn_index + 1u64 } else { 1u64 }
+
+    // 1. Unchanged or restored base-layer stub when full_hash matches any layer in the ring.
+    if !input.fresh && input.mode != .Full {
+        let ring_idx: u64 = 0u64
+        while ring_idx < recent.len() {
+            if recent[ring_idx].full_hash == full_hash {
+                let matched_id = recent[ring_idx].turn_index
+                let ccr_ref = match recent[ring_idx].ccr_hash {
+                    .Some(h) => h.clone()
+                    .None => match ccr_hash {
+                        .Some(ch) => ch.clone()
+                        .None => ""
+                    }
+                }
+                let hlen = if full_hash.len() < 8u64 { full_hash.len() } else { 8u64 }
+                let short_h: view str = full_hash[0u64..hlen]
+                let verb = if ring_idx == 0u64 { "Unchanged" } else { "Restored" }
+                let stub = if ccr_ref.is_empty() {
+                    "[${verb} #${matched_id} (${canonical_route}) h:${short_h}]"
+                } else {
+                    "[${verb} #${matched_id} (${canonical_route}) h:${short_h} — <<ccr:${ccr_ref}>>]"
+                }
+                let delivered_tokens = kite_ctx.core.estimate_tokens(stub)
+                let opt_ref: Option<str> = if ccr_ref.is_empty() { .None } else { .Some(move ccr_ref) }
+                if ring_idx > 0u64 {
+                    if has_prior {
+                        mark_snapshot_status(mut db, recent[0u64].id, "stale")?
+                    }
+                    insert_snapshot_row(mut db, input.session_id, input.tab_id, origin, canonical_route, full_hash, structure_hash, .None, next_turn, opt_ref, nodes.view_of(), delivered_tokens)?
+                }
+                let saved = if raw_tokens > delivered_tokens { raw_tokens - delivered_tokens } else { 0u64 }
+                return BrowserSnapshotResult {
+                    outcome: .UnchangedStub
+                    text: move stub
+                    origin: move origin
+                    canonical_route: move canonical_route
+                    full_hash: move full_hash
+                    structure_hash: move structure_hash
+                    chrome_hash: .None
+                    ccr_hash: move opt_ref
+                    raw_tokens: raw_tokens
+                    delivered_tokens: delivered_tokens
+                    tokens_saved: saved
+                    turn_index: if ring_idx == 0u64 { matched_id } else { next_turn }
+                    node_count: nodes.len()
+                }
+            }
+            ring_idx += 1u64
+        }
+    }
+
+    // 2. Overlay-aware semantic delta against best matching snapshot in the route ring.
+    if !input.fresh && (input.mode == .Auto || input.mode == .Diff) && has_prior {
+        let ccr_tag = match ccr_hash {
+            .Some(h) => " — <<ccr:${h}>>"
+            .None => ""
+        }
+        let best_text: Option<str> = .None
+        let best_tok: u64 = 0u64
+        let latest_prev_nodes: Option<Vec<AxNode>> = .None
+
+        let idx: u64 = 0u64
+        while idx < recent.len() {
+            if recent[idx].full_hash == full_hash {
+                idx += 1u64
+                continue
+            }
+            let .Some(prev_nodes) = decode_nodes_json(recent[idx].nodes_json) else {
+                idx += 1u64
+                continue
+            }
+            if idx == 0u64 {
+                let copy: Vec<AxNode> = []
+                for pn in prev_nodes { copy.push(pn.clone()) }
+                latest_prev_nodes = .Some(move copy)
+            }
+            let delta = compute_semantic_delta(prev_nodes.view_of(), nodes.view_of())
+            let changed = delta.added + delta.modified + delta.removed
+            let denom = max_u64(max_u64(prev_nodes.len(), nodes.len()), 1u64)
+            let delta_header = if is_android { "Layout delta" } else { "AX delta" }
+            let delta_text = "[${delta_header} vs #${recent[idx].turn_index} (${canonical_route}) +${delta.added} ~${delta.modified} -${delta.removed}${ccr_tag}]\n${delta.body}"
+            let delta_tokens = kite_ctx.core.estimate_tokens(delta_text)
+            if changed * 100u64 <= denom * 45u64 && delta_tokens < ax_tokens {
+                if (best_text is .None) || delta_tokens < best_tok {
+                    best_text = .Some(move delta_text)
+                    best_tok = delta_tokens
+                }
+            }
+            idx += 1u64
+        }
+
+        // Overlay-open fast path (Radix/Shadcn aria-hidden hides background while adding dropdown/dialog).
+        if (best_text is .None) && has_overlay_container(nodes.view_of()) {
+            if latest_prev_nodes is .Some(prev_nodes) {
+                let ov = compute_overlay_only_delta(prev_nodes.view_of(), nodes.view_of())
+                let denom = max_u64(prev_nodes.len(), 1u64)
+                let am = ov.added + ov.modified
+                if ov.removed * 100u64 >= denom * 45u64 && am > 0u64 && am <= 64u64 {
+                    let overlay_text = "[Overlay opened over #${recent[0u64].turn_index} (${canonical_route}) +${ov.added} ~${ov.modified} (background aria-hidden: ${ov.removed})${ccr_tag}]\n${ov.body}"
+                    let overlay_tokens = kite_ctx.core.estimate_tokens(overlay_text)
+                    if overlay_tokens < ax_tokens {
+                        best_text = .Some(move overlay_text)
+                        best_tok = overlay_tokens
+                    }
+                }
+            }
+        }
+
+        if best_text is .Some(dtext) {
+            mark_snapshot_status(mut db, recent[0u64].id, "stale")?
+            insert_snapshot_row(mut db, input.session_id, input.tab_id, origin, canonical_route, full_hash, structure_hash, .None, next_turn, ccr_hash, nodes.view_of(), best_tok)?
+            let saved = if raw_tokens > best_tok { raw_tokens - best_tok } else { 0u64 }
+            return BrowserSnapshotResult {
+                outcome: .SemanticDelta
+                text: move dtext
+                origin: move origin
+                canonical_route: move canonical_route
+                full_hash: move full_hash
+                structure_hash: move structure_hash
+                chrome_hash: .None
+                ccr_hash: move ccr_hash
+                raw_tokens: raw_tokens
+                delivered_tokens: best_tok
+                tokens_saved: saved
+                turn_index: next_turn
+                node_count: nodes.len()
+            }
+        }
+    }
+
+    // 3. Full / Summary / InteractiveOnly / Origin-Chrome-Stripped rendering.
+    let rendered = match input.mode {
+        .Full => ChromeFactorResult { text: move canonical_text, chrome_hash: .None, stripped: false }
+        .Summary => ChromeFactorResult { text: render_summary_outline(nodes.view_of()), chrome_hash: .None, stripped: false }
+        .InteractiveOnly => {
+            let filtered = filter_nodes_for_mode(nodes.view_of(), .InteractiveOnly)
+            ChromeFactorResult { text: render_nodes_canonical(filtered.view_of()), chrome_hash: .None, stripped: false }
+        }
+        .Auto | .Diff => render_with_origin_chrome_factoring(mut db, input.session_id, origin, nodes.view_of())?
+    }
+
+    if has_prior {
+        let status = if recent[0u64].full_hash == full_hash { "superseded" } else { "stale" }
+        mark_snapshot_status(mut db, recent[0u64].id, status)?
+    }
+
+    let delivered_tokens = kite_ctx.core.estimate_tokens(rendered.text)
+    insert_snapshot_row(mut db, input.session_id, input.tab_id, origin, canonical_route, full_hash, structure_hash, rendered.chrome_hash, next_turn, ccr_hash, nodes.view_of(), delivered_tokens)?
+
+    let outcome = if rendered.stripped && delivered_tokens < ax_tokens {
+        BrowserSnapshotOutcome.ChromeStrippedFull
+    } else {
+        BrowserSnapshotOutcome.Full
+    }
+    let saved = if raw_tokens > delivered_tokens { raw_tokens - delivered_tokens } else { 0u64 }
+
+    BrowserSnapshotResult {
+        outcome: outcome
+        text: move rendered.text
+        origin: move origin
+        canonical_route: move canonical_route
+        full_hash: move full_hash
+        structure_hash: move structure_hash
+        chrome_hash: move rendered.chrome_hash
+        ccr_hash: move ccr_hash
+        raw_tokens: raw_tokens
+        delivered_tokens: delivered_tokens
+        tokens_saved: saved
+        turn_index: next_turn
+        node_count: nodes.len()
+    }
+}

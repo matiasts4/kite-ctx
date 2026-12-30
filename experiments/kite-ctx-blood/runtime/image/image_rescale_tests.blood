@@ -1,0 +1,221 @@
+namespace kite_ctx.runtime.image_rescale
+
+priv fn make_noisy_png(width: u32, height: u32) -> Vec<u8> fails { image.Error } {
+    let total = width.to_u64() * height.to_u64() * 4u64
+    let pixels = Vec.with_capacity<u8>(total)
+    let state: u64 = 305419896u64
+    let y: u32 = 0u32
+    while y < height {
+        let x: u32 = 0u32
+        while x < width {
+            // Deterministic LCG + gradients so PNG isn't trivially 1-color.
+            state = (state * 1664525u64 + 1013904223u64) & 4294967295u64
+            let r = ((state >> 24u64) + x.to_u64()) & 255u64
+            let g = ((state >> 16u64) + y.to_u64()) & 255u64
+            let b = (state >> 8u64) & 255u64
+            pixels.push(r.to_u8())
+            pixels.push(g.to_u8())
+            pixels.push(b.to_u8())
+            pixels.push(255u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let img = image.Image { w: width, h: height, pixels: move pixels }
+    image.png_encode(img)?
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+test "decodes_png_bmp_and_jpeg_headers_safely" {
+    let png_bytes = make_noisy_png(32u32, 24u32)?
+    let png_dims = decode_image_dims(png_bytes.view_of())
+    assert png_dims is .Some(pd) && pd.width == 32u32 && pd.height == 24u32
+
+    // Minimal 40-byte BMP header (1600x-900 top-down)
+    let bmp = Vec.filled<u8>(54u64, 0u8)
+    bmp[0u64] = 66u8
+    bmp[1u64] = 77u8
+    bmp[14u64] = 40u8
+    // 1600 = 0x00000640 LE
+    bmp[18u64] = 64u8
+    bmp[19u64] = 6u8
+    // -900 = 0xFFFFFC7C LE
+    bmp[22u64] = 124u8
+    bmp[23u64] = 252u8
+    bmp[24u64] = 255u8
+    bmp[25u64] = 255u8
+    let bmp_dims = decode_image_dims(bmp.view_of())
+    assert bmp_dims is .Some(bd) && bd.width == 1600u32 && bd.height == 900u32
+
+    // Minimal JPEG with SOF0 (640x480)
+    let jpeg: Vec<u8> = [
+        255u8, 216u8,
+        255u8, 224u8, 0u8, 4u8, 0u8, 0u8,
+        255u8, 192u8, 0u8, 11u8, 8u8, 1u8, 224u8, 2u8, 128u8, 3u8, 1u8, 17u8, 0u8,
+        255u8, 217u8,
+    ]
+    let jpg_dims = decode_image_dims(jpeg.view_of())
+    assert jpg_dims is .Some(jd) && jd.width == 640u32 && jd.height == 480u32
+
+    // Malformed inputs fail open cleanly without panic.
+    let empty: Vec<u8> = []
+    assert decode_image_dims(empty.view_of()) is .None
+    let trunc: Vec<u8> = [255u8, 216u8, 255u8, 192u8, 0u8, 2u8]
+    assert decode_image_dims(trunc.view_of()) is .None
+}
+
+test "build_rescale_note_formats_with_and_without_hash" {
+    let with_hash = build_rescale_note(
+        640u32,
+        360u32,
+        12000u64,
+        1920u32,
+        1080u32,
+        240000u64,
+        .Some("abc123"),
+    )
+    assert with_hash.contains("1920x1080 (240000 B) -> 640x360 (12000 B)")
+    assert with_hash.contains(READ_ORIGINAL_IMAGE_TOOL)
+    assert with_hash.contains("abc123")
+
+    let without_hash = build_rescale_note(
+        640u32,
+        360u32,
+        12000u64,
+        1920u32,
+        1080u32,
+        240000u64,
+        .None,
+    )
+    assert without_hash == "[kite-ctx image rescaled: 1920x1080 (240000 B) -> 640x360 (12000 B)]"
+}
+
+test "rescale_png_roundtrip_deterministic_and_cached" {
+    provide { std.sys.Host } {
+    let td = std.r#test.TempDir.with_prefix("img-rescale-")?
+    defer std.r#test.TempDir.close(move td)?
+    let cache_dir = td.join("cache")?
+    clear_rescale_cache_at(cache_dir)
+
+    let png_bytes = make_noisy_png(640u32, 480u32)?
+    let b64 = std.enc.base64_str(png_bytes.view_of(), std.enc.Base64.Standard)
+
+    let first_opt = rescale_image_deterministic_at(
+        "image/png",
+        b64,
+        320u32,
+        .Some("deadbeef"),
+        false,
+        cache_dir,
+    )
+    let .Some(first) = first_opt else {
+        std.test.fail_msg("large noisy PNG should rescale with >=20% savings")
+        return
+    }
+    assert !first.cache_hit
+    std.test.assert_eq("orig_width", first.orig_width, 640u32)
+    std.test.assert_eq("orig_height", first.orig_height, 480u32)
+    std.test.assert_eq("width", first.width, 320u32)
+    std.test.assert_eq("height", first.height, 240u32)
+    std.test.assert_eq("mime", first.mime, "image/png")
+    let keep_limit = (first.orig_bytes.to_f64() * KEEP_RATIO).to_u64()
+    assert first.new_bytes < keep_limit
+    assert first.note.contains(READ_ORIGINAL_IMAGE_TOOL)
+    assert first.note.contains("deadbeef")
+
+    // Verify resized output is a valid PNG with the exact target dimensions.
+    let .Some(decoded_out_bytes) = decode_base64_str(first.base64) else {
+        std.test.fail_msg("rescaled output must be valid base64")
+        return
+    }
+    let out_dims = decode_image_dims(decoded_out_bytes.view_of())
+    assert out_dims is .Some(od) && od.width == 320u32 && od.height == 240u32
+
+    // Second call hits disk cache deterministically.
+    let second_opt = rescale_image_deterministic_at(
+        "image/png",
+        b64,
+        320u32,
+        .Some("deadbeef"),
+        false,
+        cache_dir,
+    )
+    let .Some(second) = second_opt else {
+        std.test.fail_msg("second call should return cached result")
+        return
+    }
+    assert second.cache_hit
+    std.test.assert_eq("cached_base64", second.base64, first.base64)
+    std.test.assert_eq("cached_note", second.note, first.note)
+
+    // Clearing cache forces a fresh miss.
+    clear_rescale_cache_at(cache_dir)
+    let third_opt = rescale_image_deterministic_at(
+        "image/png",
+        b64,
+        320u32,
+        .Some("deadbeef"),
+        false,
+        cache_dir,
+    )
+    let .Some(third) = third_opt else {
+        std.test.fail_msg("third call after clear should rescale")
+        return
+    }
+    assert !third.cache_hit
+    std.test.assert_eq("recomputed_base64", third.base64, first.base64)
+    }
+}
+
+test "enforces_loop_guard_and_fail_open_for_unsupported_or_small" {
+    provide { std.sys.Host } {
+    let png_bytes = make_noisy_png(400u32, 300u32)?
+    let b64 = std.enc.base64_str(png_bytes.view_of(), std.enc.Base64.Standard)
+
+    // Structural anti-loop guard: never re-shrink restored originals.
+    assert rescale_image_deterministic("image/png", b64, 200u32, .None, true) is .None
+
+    // Unsupported formats & malformed base64 fail open.
+    assert rescale_image_deterministic("image/webp", b64, 200u32, .None, false) is .None
+    assert rescale_image_deterministic("image/gif", b64, 200u32, .None, false) is .None
+    assert rescale_image_deterministic("image/png", "!!!invalid-base64!!!", 200u32, .None, false) is .None
+
+    // Small image under both thresholds passes through untouched.
+    let small = make_noisy_png(64u32, 64u32)?
+    let small_b64 = std.enc.base64_str(small.view_of(), std.enc.Base64.Standard)
+    assert rescale_image_deterministic("image/png", small_b64, DEFAULT_IMAGE_MAX_DIM, .None, false) is .None
+    }
+}
+
+priv fn mk_entry(tag: str) -> RescaledImage {
+    RescaledImage {
+        base64: tag.clone()
+        width: 10u32
+        height: 10u32
+        orig_width: 20u32
+        orig_height: 20u32
+        orig_bytes: 100u64
+        new_bytes: 50u64
+        mime: "image/png"
+        ccr_hash: .None
+        note: "n"
+        cache_hit: false
+    }
+}
+
+test "rescale_cache_lru_eviction" {
+    let c = RescaleCache.new()
+    c.insert("k1", mk_entry("b1"))
+    c.insert("k2", mk_entry("b2"))
+    std.test.assert_eq("len", c.len(), 2u64)
+    assert c.get("k1") is .Some(v1) && v1.base64 == "b1"
+    c.clear()
+    std.test.assert_eq("len_after_clear", c.len(), 0u64)
+    std.test.assert_eq("bytes_after_clear", c.total_bytes(), 0u64)
+}

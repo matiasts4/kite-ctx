@@ -1,0 +1,274 @@
+namespace kite_ctx.protocol.harness
+
+// Budget-safe `always_on` rule modules, host wrappers, idempotent block merging,
+// and per-host Turn-0 rule token-budget telemetry.
+
+/// Warning threshold (24 KiB) for a host's active `always_on` rule surface.
+pub const HOST_RULE_WARNING_BYTES: u64 = 24_576u64
+
+/// Over-budget threshold (40 KiB) where hosts begin truncating or dropping `always_on` rules.
+pub const HOST_RULE_OVER_BUDGET_BYTES: u64 = 40_960u64
+
+/// Compact (~3.3 KB) Kite Unified Memory protocol rule kept inline across hosts.
+pub const KITE_MEMORY_PROTOCOL_RULE: str = "## Kite Unified Memory — Session & Persistence Protocol\n\nUse Kite Unified Memory (`kite-memory` MCP tools) as the single persistent memory store across sessions, hosts, and compactions.\n\n### 1. Startup & Project Resolution (Mandatory)\n- Before any initial `mem_context`, `mem_search`, or `mem_review`, call `mem_current_project(cwd)` with the active workspace directory and wait for its result.\n- **Workspace check**: If `cwd` is missing, mismatches the workspace, or the tool fails, skip project-scoped reads and report the workspace mismatch.\n- **Ambiguity guard**: If `project_source` is `\"ambiguous\"` or `available_projects` is non-empty, NEVER guess and do not read memory yet. Ask the user to select one repository root; on retry of write tools pass `project`, `project_choice_reason=\"user_selected_after_ambiguous_project\"`, and `recovery_token`.\n- **Canonical key & auto-creation**: Once uniquely resolved, pass that exact `project` key to all memory reads and writes. Opening a brand-new repository auto-creates its project key cleanly on the first verified `mem_save`. Never invent unbacked project names or fall back to unscoped `all_projects` unless the user explicitly asks to search across projects.\n\n### 2. Proactive Save Triggers\nCall `mem_save` without waiting to be asked after:\n- Architectural or design decisions, established conventions, or workflow agreements.\n- Completed bug fixes (always capture root cause), non-obvious discoveries, or edge-case gotchas.\n- Tooling/config setup or durable user preferences (`scope: \"personal\"` for cross-project preferences; `\"project\"` default).\n- Format: short searchable `title` (verb + what), `type` (`bugfix|decision|architecture|discovery|pattern|config|preference`), stable `topic_key` for evolving topics (call `mem_suggest_topic_key` when unsure; use `mem_update` to edit an exact ID), and concise `content`:\n  `What: <one sentence> | Why: <motivation> | Where: <files/paths> | Learned: <gotchas>`\n\n### 3. Conflict Judgment & Lifecycle Review\n- When `mem_save` returns `judgment_required` with pending `candidates`, resolve them via parallel singular `mem_judge` calls (`supersedes | fixes | conflicts_with | compatible | related | not_conflict`), or compare proactively with `mem_compare`. Avoid `mem_judge_many` over tool-proxy bridges (known upstream HTTP 400 `INVALID_ARGUMENT` abort trigger).\n- Before architecture-sensitive work, call `mem_review(action=\"list\")`. Treat `needs_review` memories as stale context and verify them against current code before relying on them. NEVER call `mark_reviewed` automatically without explicit user confirmation.\n\n### 4. Delivery Guarantee (Saving Is Not Replying)\n- Saving to memory is internal bookkeeping; the user never sees memory writes as an answer.\n- Run `mem_save` / `mem_judge` BEFORE composing your final reply, and always end with the complete user-facing response. A failed or slow memory call never blocks or truncates the reply.\n\n### 5. Compaction Recovery & Session Close\n- After compaction, immediately call `mem_session_summary` with the compacted summary, then call `mem_context` before resuming work.\n- Before ending a session or declaring completion, persist a structured `mem_session_summary` covering: `Goal`, `Instructions`, `Discoveries`, `Accomplished`, `Next Steps`, and `Relevant Files`."
+
+/// Compact (~3.3 KB) Organic Driven Development (ODD) default workflow rule.
+pub const KITE_ODD_WORKFLOW_RULE: str = "## Kite Organic Driven Development (ODD) — Default Execution Workflow\n\nFollow Organic Driven Development as the default engineering loop so requirements, risk, and verification stay grounded in observed evidence.\n\n### 1. Authorize & Explore Proportionately\n- Do not write or mutate code until scope and intent are clear. Ask at most one focused question when a real ambiguity or architectural fork exists, then wait.\n- Explore only in proportion to task size: inspect the owning modules, callers, and tests needed to define the change boundary, then move to tracking or implementation.\n\n### 2. Classify Using the Resume Test\n- **Small / Bounded**: Self-contained fix or micro-change (1–2 files, no cross-module risk, trivially resumable in one turn) -> implement directly with focused verification.\n- **Large / Tracked**: Multi-file feature, schema/API/IPC change, external config mutation, or multi-step work that must survive compaction or handoff -> track in ODD before the first code edit.\n\n### 3. Track Before First Write\n- Author or update `odd/tasks/<slug>.md` AND mirror live task state in Kite Unified Memory (`topic_key: \"odd/<slug>/tasks\"`).\n- Required document structure:\n  `Header (Slug, Status, Module, Scope Tier, Risk, Test runner) -> ## Specs -> ## Tasks -> ## Log`\n- Record user requirements verbatim (sanitized of external donor names) under `## Specs` and `## Log`. When a user corrects behavior or adds scope mid-flight, update `## Log`, rewrite affected `S#` specs, and add or reopen linked tasks in the same change.\n\n### 4. Mandatory `Risk:` Line (6 High-Risk Items)\nEvery tracked spec and task MUST evaluate these 6 risk categories and state `Risk: none` or `Risk: item N (...)`:\n1. **Data / Schema**: Storage migrations, destructive writes, or conflict/versioning integrity.\n2. **Security / Safety**: Secret redaction, permissions, sandboxing, auth, or symlink/path traversal guards.\n3. **Public Contracts**: Exported library APIs, MCP tool schemas, CLI flags, or desktop IPC contracts.\n4. **Concurrency / Sync**: Multi-process SQLite WAL contention, locking, or bidirectional sync races.\n5. **Host / Process Hygiene**: External host config backups/rollback and zero hidden-console regressions.\n6. **Verification Gates**: Cross-view UI/E2E matrices, sabotage checks, or release-critical sign-off.\n\n### 5. Task-by-Task RED / GREEN Execution\n- Work one task slice at a time: write or run a failing test/reproduction first (RED), implement the minimal clean solution (GREEN), then simplify without behavior drift.\n- Never silently swallow errors, invent fallbacks that hide broken contracts, or edit outside declared ownership.\n\n### 6. Evidence-Based Closeout\n- Mark a task `[x]` only after running its declared verification commands and directly observing passing output.\n- Group changes into reviewable Conventional Commits with zero AI attribution trailers."
+
+/// Compact (~1.5 KB) Kite Context Engine (`kite ctx`) hybrid routing and cache hygiene rule.
+pub const KITE_CTX_ROUTING_RULE: str = "## Kite Context Engine (`kite ctx`) — Hybrid Routing & Cache Hygiene\n\n- **Tier-1 native reads first**: Keep 1–2 small files (`<= 800` lines) and known line ranges on built-in `read_file` for lowest latency. Do not shell out `kite ctx read` for single small files.\n- **Semantic graph first**: Use native `kite_ctx(action=\"capsule\"|\"explore\"|\"impact\"|\"affected\")` or `kite_batch_search(type=\"graph\")` for symbol exploration, blast-radius analysis, and affected-test discovery before reading raw files.\n- **Batch multi-op work (`1/N` turns)**:\n  - `>= 2` text/regex/glob/fuzzy/git/graph queries -> `kite_batch_search` (or `kite ctx tool search`).\n  - Unknown file `> 800` lines or `>= 3` unknown `> 300`-line files -> `kite_outline` / `kite_read_slices` (with session `read_cache` deduplication; or `kite ctx tool outline|slice`).\n  - `>= 2` independent build/lint/test commands or noisy `> 10 KB` logs -> `kite_run_checks` (compact pass summaries + head-tail failure folding; or `kite ctx tool check`).\n- **Multimodal & cache hygiene**: In `>= 150k`-token sessions or bulk UI QA, delegate screenshot inspection to a subagent returning text-only findings so prompt caches stay warm. Read the `SessionStart` workspace snapshot before running `ls` or `git status`.\n- **Noisy shell & CCR**: Wrap noisy commands with `kite ctx exec -- <cmd>` and retrieve `<<ccr:HASH>>` blocks with `kite ctx retrieve <hash> [--search <term>] [--lines N-M]`.\n- **Local overrides preserved**: User-authored `AGENTS.local.md` files and custom prose outside `<!-- kite-harness:* -->` blocks are always preserved across `kite harness sync`."
+
+/// Descriptor for one managed Kite Harness `always_on` rule module.
+@derive(Eq, Show)
+pub struct RuleModuleSpec {
+    pub id: str
+    pub antigravity_file: str
+    pub cursor_file: str
+    pub description: str
+    pub body: str
+}
+
+/// Return all 3 managed `always_on` rule modules in canonical order.
+pub fn managed_rule_modules() -> Vec<RuleModuleSpec> {
+    [
+        RuleModuleSpec {
+            id: "memory"
+            antigravity_file: "kite-01-memory.md"
+            cursor_file: "kite-memory.mdc"
+            description: "Kite Unified Memory session, persistence, conflict judgment, and compaction protocol."
+            body: KITE_MEMORY_PROTOCOL_RULE
+        },
+        RuleModuleSpec {
+            id: "odd"
+            antigravity_file: "kite-02-odd.md"
+            cursor_file: "kite-odd.mdc"
+            description: "Kite Organic Driven Development (ODD) default engineering workflow and risk discipline."
+            body: KITE_ODD_WORKFLOW_RULE
+        },
+        RuleModuleSpec {
+            id: "ctx"
+            antigravity_file: "kite-03-ctx.md"
+            cursor_file: "kite-ctx.mdc"
+            description: "Kite Context Engine hybrid tool routing, CCR retrieval, and prompt cache hygiene."
+            body: KITE_CTX_ROUTING_RULE
+        },
+    ]
+}
+
+/// Total raw byte length across the 3 managed rule bodies.
+pub fn total_managed_rule_bytes() -> u64 {
+    let total: u64 = 0u64
+    for module in managed_rule_modules() {
+        total += module.body.len()
+    }
+    total
+}
+
+/// Render an Antigravity `always_on` rule file with YAML frontmatter.
+pub fn render_antigravity_rule(module: RuleModuleSpec) -> str {
+    let body = module.body.trim()
+    "---\ntrigger: always_on\n---\n\n$body\n"
+}
+
+/// Render a Cursor `.mdc` rule file with `alwaysApply: true` YAML frontmatter.
+pub fn render_cursor_rule(module: RuleModuleSpec) -> str {
+    let desc = module.description
+    let body = module.body.trim()
+    "---\ndescription: $desc\nalwaysApply: true\n---\n\n$body\n"
+}
+
+/// Render a single idempotent delimited block for single-file hosts (`CLAUDE.md`, `AGENTS.md`, etc.).
+pub fn render_delimited_block(id: str, body: str) -> str {
+    let trimmed = body.trim()
+    "<!-- kite-harness:$id:start -->\n$trimmed\n<!-- kite-harness:$id:end -->"
+}
+
+/// Insert or replace a single `<!-- kite-harness:<id>:start -->` .. `<!-- kite-harness:<id>:end -->`
+/// block inside `existing`, preserving all user-authored content outside the markers.
+pub fn upsert_delimited_block(existing: str, id: str, body: str) -> str {
+    let start_marker = "<!-- kite-harness:$id:start -->"
+    let end_marker = "<!-- kite-harness:$id:end -->"
+    let block = render_delimited_block(id, body)
+
+    let start_opt: Option<u64> = try {
+        let idx = existing.find(start_marker)?
+        .Some(idx)
+    } catch {
+        _ => .None
+    }
+    let end_opt: Option<u64> = try {
+        let idx = existing.find(end_marker)?
+        .Some(idx)
+    } catch {
+        _ => .None
+    }
+
+    if start_opt is .Some(start_idx) && end_opt is .Some(end_rel) {
+        if start_idx <= end_rel {
+            let end_idx = end_rel + end_marker.len()
+            let prefix: view str = existing[0u64..start_idx]
+            let suffix: view str = existing[end_idx..existing.len()]
+            let out = "$prefix$block$suffix"
+            if !out.ends_with("\n") {
+                out.push("\n")
+            }
+            return out
+        }
+    }
+
+    let trimmed = trim_end_ws(existing)
+    if trimmed.is_empty() {
+        "$block\n"
+    } else {
+        "$trimmed\n\n$block\n"
+    }
+}
+
+/// Upsert all 3 managed Kite Harness rule blocks (`memory`, `odd`, `ctx`) into a single-file
+/// host instruction document while preserving all user-authored text.
+pub fn upsert_all_managed_blocks(existing: str) -> str {
+    let current = existing.clone()
+    for module in managed_rule_modules() {
+        current = upsert_delimited_block(current, module.id, module.body)
+    }
+    current
+}
+
+/// Return true if a filename represents a Kite Harness managed rule file.
+pub fn is_kite_managed_rule_path(path: str) -> bool {
+    let name = std.text.ascii_lower_str(fs_file_name(path))
+    if name.starts_with("kite-") || name == "kite-harness.md" {
+        return true
+    }
+    let norm = std.text.ascii_lower_str(fs_normalize_path(path))
+    norm.contains("/kite-harness/")
+}
+
+/// Return the canonical active rule directory or single rule file root for a host.
+pub fn host_rule_root(host: HarnessHost, home: str) -> str {
+    match host {
+        .Antigravity => fs_join(fs_join(fs_join(home, ".gemini"), "config"), "rules")
+        .Claude => fs_join(fs_join(home, ".claude"), "CLAUDE.md")
+        .OpenCode => fs_join(fs_join(fs_join(home, ".config"), "opencode"), "AGENTS.md")
+        .Cursor => fs_join(fs_join(home, ".cursor"), "rules")
+        .Codex => fs_join(fs_join(home, ".codex"), "AGENTS.md")
+        .Gemini => fs_join(fs_join(home, ".gemini"), "GEMINI.md")
+        .Copilot => fs_join(fs_join(home, ".copilot"), "instructions")
+        .Grok => fs_join(fs_join(home, ".grok"), "GROK.md")
+    }
+}
+
+/// Compute `always_on` rule budget telemetry for a host, incorporating optional planned
+/// content overrides (`.Some(content)` for Create/Update, `.None` for Disable/removal).
+pub fn compute_host_rule_budget(
+    host: HarnessHost,
+    home: str,
+    planned_overrides: Map<str, Option<str>>,
+) -> HostRuleBudget needs { HarnessFs } {
+    let root = host_rule_root(host, home)
+    let candidate_set: Set<str> = Set.new<str>()
+
+    match host {
+        .Antigravity => {
+            collect_dir_rule_candidates(root, planned_overrides, mut candidate_set)
+        }
+        .Cursor => {
+            collect_dir_rule_candidates(root, planned_overrides, mut candidate_set)
+        }
+        .Copilot => {
+            collect_dir_rule_candidates(root, planned_overrides, mut candidate_set)
+        }
+        _ => {
+            if HarnessFs.is_file(root) || planned_overrides.contains(root) {
+                candidate_set.insert(root.clone())
+            }
+        }
+    }
+
+    let paths: Vec<str> = Vec.new<str>()
+    let items = candidate_set.items_view()
+    for p in items {
+        paths.push(p.clone())
+    }
+    paths.sort()
+
+    let files: Vec<RuleFileStat> = Vec.new<RuleFileStat>()
+    let total_bytes: u64 = 0u64
+    let total_tokens: u64 = 0u64
+
+    for path in paths {
+        let content_opt: Option<str> = match planned_overrides.get_view_str(path) {
+            .Some(override_val) => match override_val {
+                .Some(text) => .Some(text.clone())
+                .None => .None
+            }
+            .None => try {
+                let text = HarnessFs.read_file(path)?
+                .Some(move text)
+            } catch {
+                _ => .None
+            }
+        }
+
+        if content_opt is .Some(content) {
+            let bytes = content.len()
+            let tokens = kite_ctx.core.estimate_tokens(content)
+            total_bytes += bytes
+            total_tokens += tokens
+            let managed = is_kite_managed_rule_path(path)
+                || content.contains("<!-- kite-harness:memory:start -->")
+            files.push(RuleFileStat {
+                path: path.clone()
+                bytes: bytes
+                estimated_tokens: tokens
+                managed_by_kite: managed
+            })
+        }
+    }
+
+    HostRuleBudget {
+        host: host
+        rule_dir: root
+        total_bytes: total_bytes
+        estimated_tokens: total_tokens
+        warning_threshold_bytes: HOST_RULE_WARNING_BYTES
+        over_budget_threshold_bytes: HOST_RULE_OVER_BUDGET_BYTES
+        warning: total_bytes > HOST_RULE_WARNING_BYTES
+        over_budget: total_bytes > HOST_RULE_OVER_BUDGET_BYTES
+        files: move files
+    }
+}
+
+priv fn collect_dir_rule_candidates(
+    root: str,
+    planned_overrides: Map<str, Option<str>>,
+    mut candidate_set: Set<str>,
+) needs { HarnessFs } {
+    if HarnessFs.is_dir(root) {
+        for p in HarnessFs.list_dir(root) {
+            let ext = std.text.ascii_lower_str(fs_extension(p))
+            let ext_ok = ext == "md" || ext == "mdc"
+            if HarnessFs.is_file(p) && ext_ok {
+                candidate_set.insert(p.clone())
+            }
+        }
+    }
+    planned_overrides.for_each { path, desired =>
+        if fs_starts_with_path(path, root) && desired is .Some(_) {
+            let _ = candidate_set.insert(path.clone())
+        }
+    }
+}
+
+priv fn trim_end_ws(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end].clone()
+}

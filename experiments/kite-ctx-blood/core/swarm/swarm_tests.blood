@@ -1,0 +1,284 @@
+namespace kite_ctx.core.swarm
+
+test "singleflight keys are deterministic and domain separated" {
+    let k1 = check_singleflight_key("/repo", "abc123", "cargo check -p kite-ctx")
+    let k2 = check_singleflight_key("/repo", "abc123", "cargo check -p kite-ctx")
+    let k3 = check_singleflight_key("/repo", "abc124", "cargo check -p kite-ctx")
+    assert k1 == k2
+    assert k1 != k3
+    assert k1.starts_with("sf_chk_")
+
+    let s1 = search_singleflight_key("/repo", 7u64, "SingleflightGroup")
+    let s2 = search_singleflight_key("/repo", 7u64, "SingleflightGroup")
+    let s3 = search_singleflight_key("/repo", 8u64, "SingleflightGroup")
+    assert s1 == s2
+    assert s1 != s3
+    assert s1.starts_with("sf_srch_")
+    assert k1 != s1
+
+    let cmd = canonicalize_singleflight_cmd("  cargo   check\t-p\nkite-ctx  ")
+    assert cmd == "cargo check -p kite-ctx"
+    let q = canonicalize_singleflight_query("  foo   bar\tbaz ")
+    assert q == "foo bar baz"
+}
+
+test "singleflight coalesces waiters and deduplicates repeat callers" {
+    let g = SingleflightGroup.new()
+    let d0 = g.begin("same-key", "w-1", 100u64)
+    assert d0 is .Leader { .. }
+    assert g.in_flight_count() == 1u64
+
+    // Duplicate leader registration is deduped.
+    let d_dup_leader = g.begin("same-key", "w-1", 105u64)
+    assert d_dup_leader is .AlreadyWaiter { .. }
+    assert g.waiter_count("same-key") == 0u64
+
+    // Distinct followers coalesce.
+    let d1 = g.begin("same-key", "w-2", 110u64)
+    let d2 = g.begin("same-key", "w-3", 120u64)
+    assert d1 is .Follower { .. }
+    assert d2 is .Follower { .. }
+    assert g.waiter_count("same-key") == 2u64
+
+    // Duplicate follower registration is deduped.
+    let d_dup = g.begin("same-key", "w-2", 125u64)
+    assert d_dup is .AlreadyWaiter { .. }
+    assert g.waiter_count("same-key") == 2u64
+    assert g.has_waiter("same-key", "w-3")
+
+    let outcomes = g.complete("same-key", "shared-ok", false, 180u64)
+    assert outcomes.len() == 3u64
+    assert outcomes[0u64].value == "shared-ok"
+    assert !outcomes[0u64].shared
+    assert outcomes[0u64].waited_ms == 0u64
+    assert outcomes[1u64].shared
+    assert outcomes[1u64].waited_ms == 80u64
+    assert outcomes[2u64].shared
+    assert outcomes[2u64].waited_ms == 80u64
+
+    let stats = g.stats()
+    assert stats.executions == 1u64
+    assert stats.coalesced_followers == 2u64
+    assert stats.in_flight == 0u64
+    assert stats.errors == 0u64
+    assert stats.wait_ms_saved == 160u64
+
+    let json = g.stats_json()
+    assert json.contains("\"coalesced_followers\":2")
+}
+
+test "singleflight panic and error clear slot and allow retry" {
+    let hub = SingleflightHub.new()
+    let d1 = hub.checks.begin("panic-key", "w-1", 10u64)
+    let d2 = hub.checks.begin("panic-key", "w-2", 15u64)
+    assert d1 is .Leader { .. }
+    assert d2 is .Follower { .. }
+
+    let (msg, outcomes) = hub.checks.fail_leader_panic("panic-key", 60u64)
+    assert msg == LEADER_PANICKED_MSG
+    assert outcomes.len() == 2u64
+    assert outcomes[1u64].value == LEADER_PANICKED_MSG
+    assert outcomes[1u64].waited_ms == 50u64
+    assert hub.checks.in_flight_count() == 0u64
+    assert hub.checks.stats().errors == 1u64
+
+    // Retry after panic succeeds as a fresh leader.
+    let retry_disp = hub.checks.begin("panic-key", "w-3", 70u64)
+    assert retry_disp is .Leader { .. }
+    let _ = hub.checks.complete("panic-key", "recovered", false, 80u64)
+    assert hub.checks.stats().executions == 2u64
+
+    let _ = hub.searches.begin("q1", "s-1", 0u64)
+    let _ = hub.searches.begin("q1", "s-2", 5u64)
+    let _ = hub.searches.complete("q1", "hits", false, 30u64)
+
+    let combined = hub.combined_stats()
+    assert combined.total_coalesced_followers == 2u64
+    assert combined.total_wait_ms_saved == 80u64
+    assert hub.combined_stats_json().contains("\"total_coalesced_followers\":2")
+}
+
+priv fn shuffled_tools(seed: u64) -> Vec<std.json.Value> {
+    let t_read = try { std.json.Value.parse("{\"name\":\"read_file\",\"description\":\"Read a file\"}")? } catch { _ => .Null }
+    let t_edit = try { std.json.Value.parse("{\"description\":\"Edit a file\",\"name\":\"edit_file\"}")? } catch { _ => .Null }
+    let t_run = try { std.json.Value.parse("{\"name\":\"run_command\",\"description\":\"Run cmd\"}")? } catch { _ => .Null }
+    let out = Vec.new<std.json.Value>()
+    let rem = seed % 3u64
+    if rem == 0u64 {
+        out.push(move t_read)
+        out.push(move t_edit)
+        out.push(move t_run)
+    } else if rem == 1u64 {
+        out.push(move t_run)
+        out.push(move t_read)
+        out.push(move t_edit)
+    } else {
+        out.push(move t_edit)
+        out.push(move t_run)
+        out.push(move t_read)
+    }
+    out
+}
+
+priv fn make_worker(id: str, assignment: str) -> WorkerTailSpec {
+    WorkerTailSpec {
+        worker_id: id.clone()
+        role: "backend"
+        assignment: assignment.clone()
+        extra_metadata: Map.new<str, str>()
+        ambient_peer_radar: .None
+    }
+}
+
+test "swarm_kv canonical json and provider parse" {
+    assert KvProvider.parse("Anthropic") == .Anthropic
+    assert KvProvider.parse("codex") == .OpenAi
+    assert KvProvider.parse("antigravity") == .Gemini
+    assert KvProvider.parse("unknown") == .Anthropic
+    assert KvProvider.as_str(.OpenAi) == "openai"
+
+    let v1 = try { std.json.Value.parse("{\"z\":1,\"a\":{\"d\":4,\"b\":2}}")? } catch { _ => .Null }
+    let v2 = try { std.json.Value.parse("{\"a\":{\"b\":2,\"d\":4},\"z\":1}")? } catch { _ => .Null }
+    assert canonical_json_string(v1) == "{\"a\":{\"b\":2,\"d\":4},\"z\":1}"
+    assert canonical_json_string(v1) == canonical_json_string(v2)
+}
+
+test "swarm_kv prefixes are byte identical and relocate volatiles" {
+    let base = "You are a disciplined backend engineer working in a shared swarm workspace.\r\nSession 550e8400-e29b-41d4-a716-446655440001 at 2026-12-23T11:20:00Z   "
+    let base2 = "You are a disciplined backend engineer working in a shared swarm workspace.\nSession 9f1c2e3d-1122-4a5b-8c9d-001122334455 at 2026-12-23T12:45:30Z"
+
+    let spec_a = SwarmPrefixSpec {
+        swarm_id: "swarm-alpha"
+        provider: .Anthropic
+        base_instructions: base
+        repo_capsule: "Module map: core/swarm"
+        active_odd_excerpt: "ODD S1: byte-identical shared prefix"
+        shared_tool_schemas: shuffled_tools(0u64)
+    }
+    let spec_b = SwarmPrefixSpec {
+        swarm_id: "swarm-alpha"
+        provider: .Anthropic
+        base_instructions: base2
+        repo_capsule: "Module map: core/swarm"
+        active_odd_excerpt: "ODD S1: byte-identical shared prefix"
+        shared_tool_schemas: shuffled_tools(2u64)
+    }
+
+    let out_a = compile_swarm_worker_prefix(spec_a, make_worker("w-1", "Task A"))
+    let out_b = compile_swarm_worker_prefix(spec_b, make_worker("w-2", "Task B"))
+
+    assert out_a.prefix_blake3 == out_b.prefix_blake3
+    assert out_a.prefix_sha256 == out_b.prefix_sha256
+    assert out_a.shared_prefix_json == out_b.shared_prefix_json
+    assert out_a.prompt_cache_key == out_b.prompt_cache_key
+    assert out_a.prompt_cache_key.starts_with("kite-swarm-swarm-alpha-")
+    assert !out_a.shared_prefix_text.contains("550e8400-e29b-41d4-a716-446655440001")
+    assert out_a.shared_prefix_text.contains(VOLATILE_PLACEHOLDER)
+    assert out_a.worker_tail_text.contains("550e8400-e29b-41d4-a716-446655440001")
+    assert out_b.worker_tail_text.contains("9f1c2e3d-1122-4a5b-8c9d-001122334455")
+    assert out_a.relocated_volatiles.len() == 2u64
+    assert out_b.relocated_volatiles.len() == 2u64
+}
+
+test "swarm_kv ledger warms and tracks hits and drift" {
+    let ledger = SwarmPrefixLedger.new()
+    let spec = SwarmPrefixSpec {
+        swarm_id: "swarm-alpha"
+        provider: .Anthropic
+        base_instructions: "Shared instructions for all workers in the cohort."
+        repo_capsule: "Capsule text"
+        active_odd_excerpt: "Active ODD excerpt"
+        shared_tool_schemas: shuffled_tools(0u64)
+    }
+
+    let c1 = compile_swarm_worker_prefix(spec, make_worker("w-1", "Slice 1"))
+    let r1 = ledger.register_worker(c1, "w-1")
+    assert !r1.is_cache_warm
+    assert !r1.prefix_matched
+    assert r1.estimated_cached_tokens == 0u64
+
+    let c2 = compile_swarm_worker_prefix(spec, make_worker("w-2", "Slice 2"))
+    let r2 = ledger.register_worker(c2, "w-2")
+    assert r2.is_cache_warm
+    assert r2.prefix_matched
+    assert r2.estimated_cached_tokens == c2.shared_prefix_tokens
+    assert r2.estimated_fresh_tokens == c2.worker_tail_tokens
+
+    let drifted = SwarmPrefixSpec {
+        swarm_id: "swarm-alpha"
+        provider: .Anthropic
+        base_instructions: "Mutated prefix instructions."
+        repo_capsule: "Capsule text"
+        active_odd_excerpt: "Active ODD excerpt"
+        shared_tool_schemas: shuffled_tools(0u64)
+    }
+    let c3 = compile_swarm_worker_prefix(drifted, make_worker("w-3", "Slice 3"))
+    let r3 = ledger.register_worker(c3, "w-3")
+    assert r3.is_cache_warm
+    assert !r3.prefix_matched
+    assert r3.estimated_cached_tokens == 0u64
+
+    let .Some(snap) = ledger.snapshot("swarm-alpha") else {
+        assert false
+        return
+    }
+    assert snap.workers_registered.len() == 3u64
+    assert snap.turn1_hits == 1u64
+    assert snap.turn1_misses == 1u64
+    assert ledger.all_records().len() == 1u64
+    ledger.clear()
+    assert ledger.all_records().len() == 0u64
+}
+
+test "swarm_kv ambient peer radar stays post breakpoint" {
+    let base_spec = SwarmPrefixSpec {
+        swarm_id: "swarm-radar"
+        provider: .Gemini
+        base_instructions: "Shared instructions"
+        repo_capsule: "Capsule"
+        active_odd_excerpt: "ODD excerpt"
+        shared_tool_schemas: shuffled_tools(1u64)
+    }
+    let leaked_spec = SwarmPrefixSpec {
+        swarm_id: "swarm-radar"
+        provider: .Gemini
+        base_instructions: "Shared instructions"
+        repo_capsule: "Capsule"
+        active_odd_excerpt: "ODD excerpt\n\n## Active Peer Radar (KiteSpace Level 0)\nleaked_tx=tx-0004"
+        shared_tool_schemas: shuffled_tools(2u64)
+    }
+    let w1 = WorkerTailSpec.with_ambient_peer_radar(make_worker("w-1", "Slice 1"), "peer=a tx=tx-0001")
+    let w2 = WorkerTailSpec.with_ambient_peer_radar(make_worker("w-2", "Slice 2"), "peer=b tx=tx-0002")
+
+    let c1 = compile_swarm_worker_prefix(base_spec, w1)
+    let c2 = compile_swarm_worker_prefix(leaked_spec, w2)
+    assert c1.prefix_blake3 == c2.prefix_blake3
+    assert !c2.shared_prefix_text.contains("Active Peer Radar")
+    assert !c2.shared_prefix_text.contains("leaked_tx=tx-0004")
+    assert c2.worker_tail_text.contains(AMBIENT_PEER_RADAR_HEADER)
+    assert c2.worker_tail_text.contains("leaked_tx=tx-0004")
+}
+
+test "swarm_kv wire json injects breakpoints and sorts tools" {
+    let anth_a = "{\"system\":\"Shared sys\",\"tools\":[{\"z\":1,\"name\":\"zebra\"},{\"name\":\"alpha\"}],\"messages\":[]}"
+    let anth_b = "{\"system\":\"Shared sys\",\"tools\":[{\"name\":\"alpha\"},{\"name\":\"zebra\",\"z\":1}],\"messages\":[]}"
+    let .Some((out_a, da)) = apply_swarm_coalescing_to_wire_json(.Anthropic, anth_a, "s1") else {
+        assert false
+        return
+    }
+    let .Some((_, db)) = apply_swarm_coalescing_to_wire_json(.Anthropic, anth_b, "s1") else {
+        assert false
+        return
+    }
+    assert da == db
+    assert out_a.contains("\"ephemeral\"")
+
+    let openai = "{\"messages\":[{\"role\":\"system\",\"content\":\"Sys\"},{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"zeta\"}},{\"type\":\"function\",\"function\":{\"name\":\"beta\"}}]}"
+    let .Some((oai_out, oai_digest)) = apply_swarm_coalescing_to_wire_json(.OpenAi, openai, "s2") else {
+        assert false
+        return
+    }
+    let prefix: view str = oai_digest[0u64..16u64]
+    assert oai_out.contains("kite-swarm-s2-${prefix}")
+    assert oai_out.contains("beta")
+}

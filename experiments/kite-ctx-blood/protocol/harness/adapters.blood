@@ -1,0 +1,2003 @@
+namespace kite_ctx.protocol.harness
+
+// 8-host configuration adapters for the Kite Multi-Host Harness Manager.
+// 100% pure (`caps: []` in `kite_ctx.protocol`): reads via `HarnessFs` and returns
+// `DesiredFilePlan` values without mutating host state directly.
+
+pub const CODEX_MCP_START: str = "# kite-harness:memory-mcp:start"
+pub const CODEX_MCP_END: str = "# kite-harness:memory-mcp:end"
+pub const HARNESS_PLUGIN_VERSION: str = "0.1.0"
+
+/// Sensitive file patterns blocked when `PermissionGuardrails` is enabled.
+pub fn sensitive_file_patterns() -> Vec<str> {
+    [
+        ".env",
+        ".env.*",
+        "**/*.pem",
+        "**/*.key",
+        "**/id_rsa",
+        "**/id_ed25519",
+    ]
+}
+
+// ============================================================================
+// Host Detection & Config Paths
+// ============================================================================
+
+/// Detect coding-agent hosts installed under `home` (strictly read-only).
+pub fn detect_installed_hosts(home: str) -> Vec<HarnessHost> needs { HarnessFs } {
+    let found: Vec<HarnessHost> = Vec.new<HarnessHost>()
+    for host in all_harness_hosts() {
+        let installed = match host {
+            .Antigravity => {
+                HarnessFs.exists(fs_join(fs_join(home, ".gemini"), "config"))
+                    || HarnessFs.exists(fs_join(fs_join(home, ".gemini"), "antigravity"))
+                    || HarnessFs.exists(fs_join(fs_join(home, ".gemini"), "antigravity-cli"))
+            }
+            .Claude => {
+                HarnessFs.exists(fs_join(home, ".claude"))
+                    || HarnessFs.exists(fs_join(home, ".claude.json"))
+            }
+            .OpenCode => HarnessFs.exists(fs_join(fs_join(home, ".config"), "opencode"))
+            .Cursor => HarnessFs.exists(fs_join(home, ".cursor"))
+            .Codex => HarnessFs.exists(fs_join(home, ".codex"))
+            .Gemini => {
+                HarnessFs.exists(fs_join(fs_join(home, ".gemini"), "settings.json"))
+                    || HarnessFs.exists(fs_join(fs_join(home, ".gemini"), "GEMINI.md"))
+                    || HarnessFs.exists(fs_join(fs_join(home, ".gemini"), "skills"))
+            }
+            .Copilot => HarnessFs.exists(fs_join(home, ".copilot"))
+            .Grok => HarnessFs.exists(fs_join(home, ".grok"))
+        }
+        if installed {
+            found.push(host)
+        }
+    }
+    found
+}
+
+/// Primary MCP configuration file path for a host.
+pub fn host_mcp_config_path(host: HarnessHost, home: str) -> str needs { HarnessFs } {
+    match host {
+        .Antigravity => fs_join(fs_join(fs_join(home, ".gemini"), "config"), "mcp_config.json")
+        .Claude => fs_join(home, ".claude.json")
+        .OpenCode => {
+            let dir = fs_join(fs_join(home, ".config"), "opencode")
+            let json_path = fs_join(dir, "opencode.json")
+            let jsonc_path = fs_join(dir, "opencode.jsonc")
+            if !HarnessFs.exists(json_path) && HarnessFs.is_file(jsonc_path) {
+                jsonc_path
+            } else {
+                json_path
+            }
+        }
+        .Cursor => fs_join(fs_join(home, ".cursor"), "mcp.json")
+        .Codex => fs_join(fs_join(home, ".codex"), "config.toml")
+        .Gemini => fs_join(fs_join(home, ".gemini"), "settings.json")
+        .Copilot => fs_join(fs_join(home, ".copilot"), "mcp-config.json")
+        .Grok => fs_join(fs_join(home, ".grok"), "settings.json")
+    }
+}
+
+/// Primary hooks / plugin configuration file path for a host.
+pub fn host_hooks_config_path(host: HarnessHost, home: str) -> str {
+    match host {
+        .Antigravity => fs_join(
+            fs_join(fs_join(fs_join(home, ".gemini"), "config"), "plugins"),
+            "kite-harness/hooks.json",
+        )
+        .Claude => fs_join(fs_join(home, ".claude"), "settings.json")
+        .OpenCode => fs_join(fs_join(fs_join(home, ".config"), "opencode"), "plugins/kite-harness.ts")
+        .Cursor => fs_join(fs_join(home, ".cursor"), "hooks.json")
+        .Codex => fs_join(fs_join(home, ".codex"), "hooks.json")
+        .Gemini => fs_join(fs_join(home, ".gemini"), "settings.json")
+        .Copilot => fs_join(fs_join(home, ".copilot"), "hooks.json")
+        .Grok => fs_join(fs_join(home, ".grok"), "settings.json")
+    }
+}
+
+// ============================================================================
+// Pure Inspection Helpers
+// ============================================================================
+
+/// Check whether `kite-memory` MCP is currently wired for `host` under `home` (read-only).
+pub fn host_has_kite_memory_mcp(host: HarnessHost, home: str) -> bool needs { HarnessFs } {
+    let path = host_mcp_config_path(host, home)
+    let raw = read_text_or_empty(path)
+    if raw.is_empty() {
+        return false
+    }
+    match host {
+        .Codex => toml_has_kite_memory_mcp(raw)
+        .Grok => {
+            let settings_ok = json_has_kite_memory_key(raw, ["mcpServers"])
+            let toml_path = fs_join(fs_join(home, ".grok"), "config.toml")
+            if HarnessFs.is_file(toml_path) {
+                let toml_raw = read_text_or_empty(toml_path)
+                settings_ok && toml_has_kite_memory_mcp(toml_raw)
+            } else {
+                settings_ok
+            }
+        }
+        .OpenCode => json_has_kite_memory_key(raw, ["mcp", "mcpServers"])
+        _ => json_has_kite_memory_key(raw, ["mcpServers", "mcp_servers"])
+    }
+}
+
+/// Check whether Kite lifecycle hooks are currently installed for `host` under `home` (read-only).
+pub fn host_has_kite_hooks(host: HarnessHost, home: str) -> bool needs { HarnessFs } {
+    let primary = host_hooks_config_path(host, home)
+    let raw = read_text_or_empty(primary)
+    if !raw.is_empty() && raw_contains_kite_ctx_hook(raw) {
+        return true
+    }
+    if host == HarnessHost.Antigravity {
+        let legacy_ctx = fs_join(home, ".gemini/config/plugins/kite-ctx/hooks.json")
+        let lraw = read_text_or_empty(legacy_ctx)
+        if !lraw.is_empty() && (raw_contains_kite_ctx_hook(lraw) || lraw.contains("kite ctx ")) {
+            return true
+        }
+    }
+    false
+}
+
+/// Return true if raw hook config text contains a Kite Context hook invocation.
+pub fn raw_contains_kite_ctx_hook(raw: str) -> bool {
+    raw.contains("ctx session-start")
+        || raw.contains("ctx hook-rewrite")
+        || raw.contains("ctx hook-event")
+        || raw.contains("kite-harness")
+}
+
+/// Return all detected legacy external memory MCP entries for `host` as `(file_path, server_key)`.
+pub fn find_legacy_external_memory_entries(
+    host: HarnessHost,
+    home: str,
+) -> Vec<(str, str)> needs { HarnessFs } {
+    let findings: Vec<(str, str)> = Vec.new<(str, str)>()
+    let primary = host_mcp_config_path(host, home)
+    collect_legacy_mcp_entries_from_file(host, primary, mut findings)
+
+    if host == HarnessHost.Antigravity {
+        let plugins_dir = fs_join(home, ".gemini/config/plugins")
+        if HarnessFs.is_dir(plugins_dir) {
+            for entry in HarnessFs.list_dir(plugins_dir) {
+                let name = std.text.ascii_lower_str(fs_file_name(entry))
+                if HarnessFs.is_dir(entry) && !name.starts_with("kite-") {
+                    let mcp_file = fs_join(entry, "mcp_config.json")
+                    if HarnessFs.is_file(mcp_file) {
+                        collect_legacy_mcp_entries_from_file(host, mcp_file, mut findings)
+                    }
+                }
+            }
+        }
+    } else if host == HarnessHost.Grok {
+        let grok_toml = fs_join(fs_join(home, ".grok"), "config.toml")
+        let raw = read_text_or_empty(grok_toml)
+        if !raw.is_empty() {
+            for section in extract_legacy_toml_mcp_sections(raw) {
+                findings.push((grok_toml.clone(), section.clone()))
+            }
+        }
+    }
+    findings
+}
+
+priv fn collect_legacy_mcp_entries_from_file(
+    host: HarnessHost,
+    path: str,
+    mut out: Vec<(str, str)>,
+) needs { HarnessFs } {
+    let raw = read_text_or_empty(path)
+    if raw.is_empty() {
+        return
+    }
+    if host == HarnessHost.Codex {
+        for section_name in extract_legacy_toml_mcp_sections(raw) {
+            out.push((path.clone(), section_name.clone()))
+        }
+        return
+    }
+    let val_opt: Option<std.json.Value> = try {
+        let v = parse_json_str(raw)?
+        .Some(move v)
+    } catch {
+        _ => .None
+    }
+    if val_opt is .Some(val) {
+        let containers = ["mcpServers", "mcp_servers", "mcp"]
+        for container_key in containers {
+            if json_obj_get(val, container_key) is .Some(map_val) {
+                match map_val {
+                    .Object { keys, values } => {
+                        let i: u64 = 0u64
+                        let n = keys.len()
+                        while i < n {
+                            let k = keys[i]
+                            let entry = values[i]
+                            if is_legacy_external_memory_mcp_entry(k, entry) {
+                                out.push((path.clone(), k.clone()))
+                            }
+                            i += 1u64
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Desired File Plan Builder
+// ============================================================================
+
+/// Compute all desired file mutations for `host` under `home` without writing to disk.
+pub fn build_host_desired_files(
+    host: HarnessHost,
+    home: str,
+    options: HarnessOptions,
+) -> Vec<DesiredFilePlan> needs { HarnessFs } fails { kite_ctx.core.CtxError } {
+    let components = effective_components(options)
+    let has_mcp = vec_contains_component(components, .MemoryMcp)
+    let has_rules = vec_contains_component(components, .AlwaysOnRules)
+    let has_hooks = vec_contains_component(components, .Hooks)
+    let has_guardrails = vec_contains_component(components, .PermissionGuardrails)
+    let bin = effective_kite_bin(options)
+    let plans: Vec<DesiredFilePlan> = Vec.new<DesiredFilePlan>()
+
+    match host {
+        .Antigravity => {
+            if has_mcp || options.replace_external_memory {
+                let p = host_mcp_config_path(host, home)
+                plan_standard_mcp_file(host, p, has_mcp, options, mut plans)?
+            }
+            if has_hooks {
+                let plugin_dir = fs_join(home, ".gemini/config/plugins/kite-harness")
+                let plugin_obj = json_obj_set(
+                    json_empty_object(),
+                    "name",
+                    json_str("kite-harness"),
+                )
+                plugin_obj = json_obj_set(plugin_obj, "version", json_str(HARNESS_PLUGIN_VERSION))
+                plugin_obj = json_obj_set(
+                    plugin_obj,
+                    "description",
+                    json_str("Kite Unified Memory & Harness fail-open lifecycle hooks for Antigravity"),
+                )
+                plugin_obj = json_obj_set(plugin_obj, "hooks", json_str("./hooks.json"))
+                plans.push(DesiredFilePlan {
+                    host: host
+                    component: .Hooks
+                    path: fs_join(plugin_dir, "plugin.json")
+                    desired_content: .Some(pretty_json(plugin_obj)?)
+                    force_disable_kind: false
+                    summary: "register kite-harness plugin manifest"
+                })
+                let hooks_path = fs_join(plugin_dir, "hooks.json")
+                let root = read_json_object_or_empty(hooks_path)?
+                root = apply_antigravity_hooks(root, bin)
+                plans.push(DesiredFilePlan {
+                    host: host
+                    component: .Hooks
+                    path: hooks_path
+                    desired_content: .Some(pretty_json(root)?)
+                    force_disable_kind: false
+                    summary: "configure Antigravity fail-open lifecycle hooks"
+                })
+            }
+            let rules_dir = fs_join(home, ".gemini/config/rules")
+            if has_rules {
+                for module in managed_rule_modules() {
+                    plans.push(DesiredFilePlan {
+                        host: host
+                        component: .AlwaysOnRules
+                        path: fs_join(rules_dir, module.antigravity_file)
+                        desired_content: .Some(render_antigravity_rule(module))
+                        force_disable_kind: false
+                        summary: "sync always_on rule ${module.antigravity_file}"
+                    })
+                }
+            }
+            if options.replace_external_memory {
+                plan_legacy_rule_disables(host, rules_dir, mut plans)
+            }
+            if has_guardrails {
+                let gp = fs_join(home, ".gemini/config/kite-harness-guardrails.json")
+                plan_standalone_guardrails_file(host, gp, mut plans)?
+            }
+        }
+
+        .Claude => {
+            if has_mcp || options.replace_external_memory {
+                let p = host_mcp_config_path(host, home)
+                plan_standard_mcp_file(host, p, has_mcp, options, mut plans)?
+            }
+            if has_hooks || has_guardrails {
+                let settings_path = fs_join(home, ".claude/settings.json")
+                let root = read_json_object_or_empty(settings_path)?
+                let parts: Vec<str> = Vec.new<str>()
+                if has_hooks {
+                    root = apply_nested_pascal_hooks(root, "claude", bin, "Bash|PowerShell")
+                    parts.push("configure Claude fail-open lifecycle hooks")
+                }
+                if has_guardrails {
+                    root = merge_claude_permission_guardrails(root)
+                    parts.push("merge sensitive-file permissions.deny guardrails")
+                }
+                let comp: HarnessComponent = if has_hooks { .Hooks } else { .PermissionGuardrails }
+                plans.push(DesiredFilePlan {
+                    host: host
+                    component: comp
+                    path: settings_path
+                    desired_content: .Some(pretty_json(root)?)
+                    force_disable_kind: false
+                    summary: std.text.join(parts, "; ")
+                })
+            }
+            if has_rules || options.replace_external_memory {
+                plan_single_file_rules(
+                    host,
+                    fs_join(home, ".claude/CLAUDE.md"),
+                    "CLAUDE.md",
+                    has_rules,
+                    options.replace_external_memory,
+                    mut plans,
+                )
+            }
+        }
+
+        .OpenCode => {
+            if has_mcp || has_guardrails || options.replace_external_memory {
+                let path = host_mcp_config_path(host, home)
+                let root = read_json_object_or_empty(path)?
+                let parts: Vec<str> = Vec.new<str>()
+                if has_mcp {
+                    let servers = json_get_or_empty_obj(root, "mcp")
+                    servers = json_obj_set(servers, "kite-memory", opencode_mcp_entry(options))
+                    root = json_obj_set(root, "mcp", servers)
+                    parts.push("wire kite-memory MCP in opencode.json")
+                }
+                if options.replace_external_memory {
+                    let (next_root, removed) = remove_legacy_mcp_servers(root, ["mcp", "mcpServers", "mcp_servers"])
+                    root = next_root
+                    if !removed.is_empty() {
+                        let joined = std.text.join(removed, ", ")
+                        parts.push("disable legacy external memory MCP ($joined)")
+                    }
+                }
+                if has_guardrails {
+                    root = merge_opencode_permission_guardrails(root)
+                    parts.push("merge sensitive-file read deny guardrails")
+                }
+                if !parts.is_empty() {
+                    let desired = pretty_json_preserving_comments(path, root)?
+                    let comp: HarnessComponent = if has_mcp || options.replace_external_memory {
+                        .MemoryMcp
+                    } else {
+                        .PermissionGuardrails
+                    }
+                    plans.push(DesiredFilePlan {
+                        host: host
+                        component: comp
+                        path: path.clone().clone()
+                        desired_content: .Some(desired)
+                        force_disable_kind: !has_mcp && !has_guardrails && options.replace_external_memory
+                        summary: std.text.join(parts, "; ")
+                    })
+                }
+            }
+            if has_hooks {
+                plans.push(DesiredFilePlan {
+                    host: host
+                    component: .Hooks
+                    path: host_hooks_config_path(host, home)
+                    desired_content: .Some(render_opencode_harness_plugin(bin))
+                    force_disable_kind: false
+                    summary: "install OpenCode kite-harness.ts fail-open plugin"
+                })
+            }
+            if has_rules || options.replace_external_memory {
+                plan_single_file_rules(
+                    host,
+                    fs_join(home, ".config/opencode/AGENTS.md"),
+                    "OpenCode AGENTS.md",
+                    has_rules,
+                    options.replace_external_memory,
+                    mut plans,
+                )
+            }
+        }
+
+        .Cursor => {
+            if has_mcp || options.replace_external_memory {
+                let p = host_mcp_config_path(host, home)
+                plan_standard_mcp_file(host, p, has_mcp, options, mut plans)?
+            }
+            if has_hooks {
+                let path = host_hooks_config_path(host, home)
+                let root = read_json_object_or_empty(path)?
+                root = apply_cursor_hooks(root, bin)
+                plans.push(DesiredFilePlan {
+                    host: host
+                    component: .Hooks
+                    path: path.clone().clone()
+                    desired_content: .Some(pretty_json(root)?)
+                    force_disable_kind: false
+                    summary: "configure Cursor fail-open lifecycle hooks"
+                })
+            }
+            let rules_dir = fs_join(home, ".cursor/rules")
+            if has_rules {
+                for module in managed_rule_modules() {
+                    plans.push(DesiredFilePlan {
+                        host: host
+                        component: .AlwaysOnRules
+                        path: fs_join(rules_dir, module.cursor_file)
+                        desired_content: .Some(render_cursor_rule(module))
+                        force_disable_kind: false
+                        summary: "sync Cursor alwaysApply rule ${module.cursor_file}"
+                    })
+                }
+            }
+            if options.replace_external_memory {
+                plan_legacy_rule_disables(host, rules_dir, mut plans)
+            }
+            if has_guardrails {
+                let gp = fs_join(home, ".cursor/permissions.json")
+                plan_standalone_guardrails_file(host, gp, mut plans)?
+            }
+        }
+
+        .Codex => {
+            if has_mcp || options.replace_external_memory {
+                let path = host_mcp_config_path(host, home)
+                let existing = read_text_or_empty(path)
+                let (desired, removed) = update_codex_config_toml(
+                    existing,
+                    has_mcp,
+                    options.replace_external_memory,
+                    options,
+                )
+                let parts: Vec<str> = Vec.new<str>()
+                if has_mcp {
+                    parts.push("wire [mcp_servers.kite-memory] in Codex config.toml")
+                }
+                if !removed.is_empty() {
+                    let joined = std.text.join(removed, ", ")
+                    parts.push("disable legacy external memory TOML sections ($joined)")
+                }
+                if !parts.is_empty() {
+                    plans.push(DesiredFilePlan {
+                        host: host
+                        component: .MemoryMcp
+                        path: path.clone().clone()
+                        desired_content: .Some(desired)
+                        force_disable_kind: !has_mcp && options.replace_external_memory
+                        summary: std.text.join(parts, "; ")
+                    })
+                }
+            }
+            if has_hooks {
+                let path = host_hooks_config_path(host, home)
+                let root = read_json_object_or_empty(path)?
+                root = apply_nested_pascal_hooks(root, "codex", bin, "Bash")
+                plans.push(DesiredFilePlan {
+                    host: host
+                    component: .Hooks
+                    path: path.clone().clone()
+                    desired_content: .Some(pretty_json(root)?)
+                    force_disable_kind: false
+                    summary: "configure Codex fail-open lifecycle hooks"
+                })
+            }
+            if has_rules || options.replace_external_memory {
+                plan_single_file_rules(
+                    host,
+                    fs_join(home, ".codex/AGENTS.md"),
+                    "Codex AGENTS.md",
+                    has_rules,
+                    options.replace_external_memory,
+                    mut plans,
+                )
+            }
+            if has_guardrails {
+                let gp = fs_join(home, ".codex/permissions.json")
+                plan_standalone_guardrails_file(host, gp, mut plans)?
+            }
+        }
+
+        .Gemini => {
+            if has_mcp || has_hooks || has_guardrails || options.replace_external_memory {
+                let p = host_mcp_config_path(host, home)
+                plan_combined_settings_host(
+                    host,
+                    p,
+                    has_mcp,
+                    has_hooks,
+                    has_guardrails,
+                    options,
+                    true,
+                    mut plans,
+                )?
+            }
+            let emit_rules = has_rules && !HarnessFs.is_dir(fs_join(home, ".gemini/config/rules"))
+            if emit_rules || options.replace_external_memory {
+                plan_single_file_rules(
+                    host,
+                    fs_join(home, ".gemini/GEMINI.md"),
+                    "GEMINI.md",
+                    emit_rules,
+                    options.replace_external_memory,
+                    mut plans,
+                )
+            }
+        }
+
+        .Copilot => {
+            if has_mcp || options.replace_external_memory {
+                let p = host_mcp_config_path(host, home)
+                plan_standard_mcp_file(host, p, has_mcp, options, mut plans)?
+            }
+            if has_hooks {
+                let path = host_hooks_config_path(host, home)
+                let root = read_json_object_or_empty(path)?
+                root = apply_copilot_hooks(root, bin)
+                plans.push(DesiredFilePlan {
+                    host: host
+                    component: .Hooks
+                    path: path.clone().clone()
+                    desired_content: .Some(pretty_json(root)?)
+                    force_disable_kind: false
+                    summary: "configure Copilot CLI fail-open lifecycle hooks"
+                })
+            }
+            if has_rules {
+                plan_single_file_rules(
+                    host,
+                    fs_join(home, ".copilot/instructions/kite-harness.md"),
+                    "Copilot kite-harness.md",
+                    true,
+                    options.replace_external_memory,
+                    mut plans,
+                )
+            }
+            if has_guardrails {
+                let gp = fs_join(home, ".copilot/permissions.json")
+                plan_standalone_guardrails_file(host, gp, mut plans)?
+            }
+        }
+
+        .Grok => {
+            if has_mcp || has_hooks || has_guardrails || options.replace_external_memory {
+                let p = host_mcp_config_path(host, home)
+                plan_combined_settings_host(
+                    host,
+                    p,
+                    has_mcp,
+                    has_hooks,
+                    has_guardrails,
+                    options,
+                    false,
+                    mut plans,
+                )?
+            }
+            if has_rules || options.replace_external_memory {
+                plan_single_file_rules(
+                    host,
+                    fs_join(home, ".grok/GROK.md"),
+                    "GROK.md",
+                    has_rules,
+                    options.replace_external_memory,
+                    mut plans,
+                )
+            }
+        }
+    }
+
+    plans
+}
+
+priv fn plan_standard_mcp_file(
+    host: HarnessHost,
+    path: str,
+    has_mcp: bool,
+    options: HarnessOptions,
+    mut plans: Vec<DesiredFilePlan>,
+) needs { HarnessFs } fails { kite_ctx.core.CtxError } {
+    let root = read_json_object_or_empty(path)?
+    let parts: Vec<str> = Vec.new<str>()
+    if has_mcp {
+        let servers = json_get_or_empty_obj(root, "mcpServers")
+        servers = json_obj_set(servers, "kite-memory", standard_mcp_entry(options))
+        root = json_obj_set(root, "mcpServers", servers)
+        parts.push("wire kite-memory MCP")
+    }
+    if options.replace_external_memory {
+        let (next_root, removed) = remove_legacy_mcp_servers(root, ["mcpServers", "mcp_servers"])
+        root = next_root
+        if !removed.is_empty() {
+            let joined = std.text.join(removed, ", ")
+            parts.push("disable legacy external memory MCP ($joined)")
+        }
+    }
+    if !parts.is_empty() {
+        let desired = pretty_json_preserving_comments(path, root)?
+        plans.push(DesiredFilePlan {
+            host: host
+            component: .MemoryMcp
+            path: path.clone().clone()
+            desired_content: .Some(desired)
+            force_disable_kind: !has_mcp && options.replace_external_memory
+            summary: std.text.join(parts, "; ")
+        })
+    }
+}
+
+priv fn plan_combined_settings_host(
+    host: HarnessHost,
+    path: str,
+    has_mcp: bool,
+    has_hooks: bool,
+    has_guardrails: bool,
+    options: HarnessOptions,
+    use_gemini_hooks: bool,
+    mut plans: Vec<DesiredFilePlan>,
+) needs { HarnessFs } fails { kite_ctx.core.CtxError } {
+    let root = read_json_object_or_empty(path)?
+    let parts: Vec<str> = Vec.new<str>()
+    if has_mcp {
+        let servers = json_get_or_empty_obj(root, "mcpServers")
+        servers = json_obj_set(servers, "kite-memory", standard_mcp_entry(options))
+        root = json_obj_set(root, "mcpServers", servers)
+        parts.push("wire kite-memory MCP")
+    }
+    if options.replace_external_memory {
+        let (next_root, removed) = remove_legacy_mcp_servers(root, ["mcpServers", "mcp_servers"])
+        root = next_root
+        if !removed.is_empty() {
+            let joined = std.text.join(removed, ", ")
+            parts.push("disable legacy external memory MCP ($joined)")
+        }
+    }
+    if has_hooks {
+        let bin = effective_kite_bin(options)
+        if use_gemini_hooks {
+            root = apply_gemini_hooks(root, bin)
+        } else {
+            root = apply_nested_pascal_hooks(root, "grok", bin, "Bash|PowerShell")
+        }
+        let dname = harness_host_display_name(host)
+        parts.push("configure $dname fail-open lifecycle hooks")
+    }
+    if has_guardrails {
+        root = merge_generic_permission_guardrails(root)
+        parts.push("merge sensitive-file permissions.deny guardrails")
+    }
+    if !parts.is_empty() {
+        let comp: HarnessComponent = if has_mcp || options.replace_external_memory {
+            .MemoryMcp
+        } else if has_hooks {
+            .Hooks
+        } else {
+            .PermissionGuardrails
+        }
+        plans.push(DesiredFilePlan {
+            host: host
+            component: comp
+            path: path.clone().clone()
+            desired_content: .Some(pretty_json(root)?)
+            force_disable_kind: !has_mcp && !has_hooks && !has_guardrails && options.replace_external_memory
+            summary: std.text.join(parts, "; ")
+        })
+    }
+}
+
+priv fn plan_single_file_rules(
+    host: HarnessHost,
+    path: str,
+    label: str,
+    sync_managed_blocks: bool,
+    strip_legacy_blocks: bool,
+    mut plans: Vec<DesiredFilePlan>,
+) needs { HarnessFs } {
+    if !sync_managed_blocks && !HarnessFs.is_file(path) {
+        return
+    }
+    let existing = read_text_or_empty(path)
+    let (base, stripped) = if strip_legacy_blocks {
+        strip_legacy_memory_protocol_blocks(existing)
+    } else {
+        (existing.clone(), false)
+    }
+    if !sync_managed_blocks && !stripped {
+        return
+    }
+    let desired = if sync_managed_blocks {
+        upsert_all_managed_blocks(base)
+    } else {
+        base
+    }
+    let summary = if sync_managed_blocks && stripped {
+        "sync delimited always_on rules and strip legacy memory block in $label"
+    } else if sync_managed_blocks {
+        "sync delimited always_on rules in $label"
+    } else {
+        "strip duplicate legacy external memory protocol block in $label"
+    }
+    plans.push(DesiredFilePlan {
+        host: host
+        component: .AlwaysOnRules
+        path: path.clone()
+        desired_content: .Some(desired)
+        force_disable_kind: !sync_managed_blocks && stripped
+        summary: summary
+    })
+}
+
+priv fn plan_standalone_guardrails_file(
+    host: HarnessHost,
+    path: str,
+    mut plans: Vec<DesiredFilePlan>,
+) needs { HarnessFs } fails { kite_ctx.core.CtxError } {
+    let root = read_json_object_or_empty(path)?
+    root = merge_generic_permission_guardrails(root)
+    let dname = harness_host_display_name(host)
+    plans.push(DesiredFilePlan {
+        host: host
+        component: .PermissionGuardrails
+        path: path.clone().clone()
+        desired_content: .Some(pretty_json(root)?)
+        force_disable_kind: false
+        summary: "configure $dname sensitive-file permission guardrails"
+    })
+}
+
+priv fn plan_legacy_rule_disables(
+    host: HarnessHost,
+    rules_dir: str,
+    mut plans: Vec<DesiredFilePlan>,
+) needs { HarnessFs } {
+    if !HarnessFs.is_dir(rules_dir) {
+        return
+    }
+    let legacy: Vec<str> = Vec.new<str>()
+    for p in HarnessFs.list_dir(rules_dir) {
+        if HarnessFs.is_file(p) && is_legacy_conflicting_rule_file(p) {
+            legacy.push(p.clone())
+        }
+    }
+    legacy.sort()
+    for path in legacy {
+        let name = fs_file_name(path)
+        plans.push(DesiredFilePlan {
+            host: host
+            component: .AlwaysOnRules
+            path: path.clone().clone()
+            desired_content: .None
+            force_disable_kind: true
+            summary: "archive and disable legacy conflicting rule $name (backed up for rollback)"
+        })
+    }
+}
+
+/// Index desired file content overrides by path for projected rule-budget calculation.
+pub fn index_planned_overrides(plans: Vec<DesiredFilePlan>) -> Map<str, Option<str>> {
+    let map: Map<str, Option<str>> = Map.new<str, Option<str>>()
+    for p in plans {
+        map.insert(p.path.clone(), p.desired_content.clone())
+    }
+    map
+}
+
+// ============================================================================
+// Legacy Detection Helpers
+// ============================================================================
+
+/// Return true if a rule filename belongs to a legacy conflicting external memory protocol
+/// or superseded orchestrator rule (never matches Kite rules, `AGENTS.local.md`, or persona rules).
+pub fn is_legacy_conflicting_rule_file(path: str) -> bool {
+    let name = fs_file_name(path)
+    if name.is_empty() {
+        return false
+    }
+    let lower = std.text.ascii_lower_str(name)
+    if lower.starts_with("kite-") || lower == "agents.local.md" || lower.contains("persona") {
+        return false
+    }
+    if !(lower.ends_with(".md") || lower.ends_with(".mdc")) {
+        return false
+    }
+    lower.contains("engram")
+        || lower.contains("memory-protocol")
+        || lower == "gentle-ai.mdc"
+        || lower.starts_with("gentle-ai-02-")
+        || lower.starts_with("gentle-ai-03-")
+        || lower.starts_with("gentle-ai-04-")
+}
+
+/// Return true if an MCP server entry corresponds to a duplicate legacy external memory MCP.
+pub fn is_legacy_external_memory_mcp_entry(key: str, entry: std.json.Value) -> bool {
+    let lower_key = std.text.ascii_lower_str(key.trim())
+    if lower_key == "kite-memory" || lower_key == "kite-dispatch" || lower_key.starts_with("kite-") {
+        return false
+    }
+    if entry_invokes_kite_binary(entry) && !entry_is_kite_mcp_proxy(entry) {
+        return false
+    }
+    if is_legacy_external_memory_key(lower_key) {
+        return true
+    }
+    if json_obj_get_str(entry, "command") is .Some(cmd) {
+        if is_legacy_external_memory_binary(cmd) {
+            return true
+        }
+    }
+    if json_obj_get(entry, "command") is .Some(cmd_val) {
+        match cmd_val {
+            .List { items } => {
+                if items.len() > 0u64 {
+                    if json_as_str(items[0u64]) is .Some(first) {
+                        if is_legacy_external_memory_binary(first) {
+                            return true
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if json_obj_get(entry, "args") is .Some(args_val) {
+        match args_val {
+            .List { items } => {
+                for arg_val in items.view_of() {
+                    if json_as_str(arg_val) is .Some(arg) {
+                        let tok = std.text.ascii_lower_str(arg.trim())
+                        if tok == "engram"
+                            || tok.ends_with("/engram")
+                            || tok.ends_with("\\engram")
+                            || tok.ends_with("engram.exe")
+                            || tok == "mcp-memory"
+                            || tok == "memory-mcp"
+                        {
+                            return true
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn is_legacy_external_memory_key(lower_key: str) -> bool {
+    lower_key.contains("engram")
+        || lower_key == "memory"
+        || lower_key == "mcp-memory"
+        || lower_key == "memory-mcp"
+        || lower_key == "external-memory"
+}
+
+priv fn is_legacy_external_memory_binary(raw_cmd: str) -> bool {
+    let base = std.text.ascii_lower_str(fs_file_name(raw_cmd.trim()))
+    base == "engram"
+        || base == "engram.exe"
+        || base == "mcp-memory"
+        || base == "mcp-memory.exe"
+        || base == "memory-mcp"
+        || base == "memory-mcp.exe"
+}
+
+priv fn is_kite_or_ctx_binary_name(raw_cmd: str) -> bool {
+    let base = std.text.ascii_lower_str(fs_file_name(raw_cmd.trim()))
+    base == "kite" || base == "kite.exe" || base == "kite-ctx" || base == "kite-ctx.exe"
+}
+
+priv fn entry_is_kite_mcp_proxy(entry: std.json.Value) -> bool {
+    if json_obj_get(entry, "args") is .Some(args_val) {
+        match args_val {
+            .List { items } => {
+                if std.buf.len(items) > 0u64 {
+                    if json_as_str(items[0u64]) is .Some(first) {
+                        return std.text.eq_ignore_ascii_case(first.trim(), "mcp-proxy")
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn entry_invokes_kite_binary(entry: std.json.Value) -> bool {
+    if json_obj_get_str(entry, "command") is .Some(cmd) {
+        return is_kite_or_ctx_binary_name(cmd)
+    }
+    if json_obj_get(entry, "command") is .Some(cmd_val) {
+        match cmd_val {
+            .List { items } => {
+                if std.buf.len(items) > 0u64 {
+                    if json_as_str(items[0u64]) is .Some(first) {
+                        return is_kite_or_ctx_binary_name(first)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Strip duplicate legacy external memory protocol marker blocks (`<!-- engram:* -->`).
+pub fn strip_legacy_memory_protocol_blocks(existing: str) -> (str, bool) {
+    let start_m = "<!-- engram:start -->"
+    let end_m = "<!-- engram:end -->"
+    let s_opt: Option<u64> = try {
+        let idx = existing.find(start_m)?
+        .Some(idx)
+    } catch {
+        _ => .None
+    }
+    let e_opt: Option<u64> = try {
+        let idx = existing.find(end_m)?
+        .Some(idx)
+    } catch {
+        _ => .None
+    }
+    if s_opt is .Some(si) && e_opt is .Some(ei) {
+        if si <= ei {
+            let end_pos = ei + end_m.len()
+            let pre: view str = existing[0u64..si]
+            let post: view str = existing[end_pos..existing.len()]
+            let combined = "$pre$post"
+            while combined.contains("\n\n\n") {
+                combined = combined.replace("\n\n\n", "\n\n")
+            }
+            return (combined, true)
+        }
+    }
+    (existing.clone(), false)
+}
+
+// ============================================================================
+// MCP Entry & Hook Builders
+// ============================================================================
+
+pub fn format_fail_open_hook_command(cmd: str, fallback_json: Option<str>) -> str {
+    match fallback_json {
+        .Some(fb) => "sh -c '$cmd 2>/dev/null || printf %s $fb'"
+        .None => "sh -c '$cmd 2>/dev/null || true'"
+    }
+}
+
+priv fn format_harness_hook_cmd(kite_bin: str, sub_args: str, fallback_json: Option<str>) -> str {
+    let bin = kite_bin.trim()
+    let eff = if bin.is_empty() { "kite" } else { bin }
+    format_fail_open_hook_command("$eff $sub_args", fallback_json)
+}
+
+priv fn standard_mcp_entry(options: HarnessOptions) -> std.json.Value {
+    if options.memory_http_url is .Some(raw_url) {
+        let url = raw_url.trim()
+        if !url.is_empty() {
+            let obj = json_empty_object()
+            obj = json_obj_set(obj, "type", json_str("http"))
+            obj = json_obj_set(obj, "url", json_str(url))
+            if options.memory_http_token is .Some(raw_tok) {
+                let tok = raw_tok.trim()
+                if !tok.is_empty() {
+                    let headers = json_obj_set(json_empty_object(), "Authorization", json_str("Bearer $tok"))
+                    obj = json_obj_set(obj, "headers", headers)
+                }
+            }
+            return obj
+        }
+    }
+    let bin = effective_kite_bin(options)
+    let args = json_list([json_str("ctx"), json_str("memory-mcp")])
+    let obj = json_empty_object()
+    obj = json_obj_set(obj, "command", json_str(bin))
+    obj = json_obj_set(obj, "args", args)
+    obj
+}
+
+priv fn opencode_mcp_entry(options: HarnessOptions) -> std.json.Value {
+    if options.memory_http_url is .Some(raw_url) {
+        let url = raw_url.trim()
+        if !url.is_empty() {
+            let obj = json_empty_object()
+            obj = json_obj_set(obj, "type", json_str("remote"))
+            obj = json_obj_set(obj, "url", json_str(url))
+            obj = json_obj_set(obj, "enabled", json_bool(true))
+            if options.memory_http_token is .Some(raw_tok) {
+                let tok = raw_tok.trim()
+                if !tok.is_empty() {
+                    let headers = json_obj_set(json_empty_object(), "Authorization", json_str("Bearer $tok"))
+                    obj = json_obj_set(obj, "headers", headers)
+                }
+            }
+            return obj
+        }
+    }
+    let bin = effective_kite_bin(options)
+    let cmd = json_list([json_str(bin), json_str("ctx"), json_str("memory-mcp")])
+    let obj = json_empty_object()
+    obj = json_obj_set(obj, "type", json_str("local"))
+    obj = json_obj_set(obj, "command", cmd)
+    obj = json_obj_set(obj, "enabled", json_bool(true))
+    obj
+}
+
+priv fn make_hook_item(cmd: str, timeout_secs: u64) -> std.json.Value {
+    let item = json_empty_object()
+    item = json_obj_set(item, "type", json_str("command"))
+    item = json_obj_set(item, "timeout", json_u64(timeout_secs))
+    item = json_obj_set(item, "command", json_str(cmd))
+    item
+}
+
+priv fn apply_antigravity_hooks(root: std.json.Value, kite_bin: str) -> std.json.Value {
+    let section = json_get_or_empty_obj(root, "kite-harness")
+    let ss_cmd = format_harness_hook_cmd(kite_bin, "ctx session-start", .Some("{}"))
+    section = json_obj_set(section, "SessionStart", json_list([make_hook_item(ss_cmd, 5u64)]))
+
+    let pre_cmd = format_harness_hook_cmd(
+        kite_bin,
+        "ctx hook-rewrite --agent antigravity",
+        .Some("{\"decision\":\"allow\"}"),
+    )
+    let pre_group = json_empty_object()
+    pre_group = json_obj_set(pre_group, "matcher", json_str("run_command"))
+    pre_group = json_obj_set(pre_group, "hooks", json_list([make_hook_item(pre_cmd, 5u64)]))
+    section = json_obj_set(section, "PreToolUse", json_list([pre_group]))
+
+    let events = ["PostToolUse", "PreCompact", "Stop", "SessionEnd"]
+    for event in events {
+        let cmd = format_harness_hook_cmd(
+            kite_bin,
+            "ctx hook-event --agent antigravity --event $event",
+            .Some("{}"),
+        )
+        section = json_obj_set(section, event, json_list([make_hook_item(cmd, 5u64)]))
+    }
+    json_obj_set(root, "kite-harness", section)
+}
+
+priv fn apply_nested_pascal_hooks(
+    root: std.json.Value,
+    agent: str,
+    kite_bin: str,
+    pre_matcher: str,
+) -> std.json.Value {
+    let hooks = json_get_or_empty_obj(root, "hooks")
+    let ss_cmd = format_harness_hook_cmd(kite_bin, "ctx session-start", .Some("{}"))
+    hooks = upsert_nested_hook(hooks, "SessionStart", "*", ss_cmd, "ctx session-start", 5u64)
+
+    let pre_cmd = format_harness_hook_cmd(kite_bin, "ctx hook-rewrite --agent $agent", .None)
+    hooks = upsert_nested_hook(hooks, "PreToolUse", pre_matcher, pre_cmd, "ctx hook-rewrite", 5u64)
+
+    let events = ["PostToolUse", "PreCompact", "Stop", "SessionEnd"]
+    for event in events {
+        let cmd = format_harness_hook_cmd(
+            kite_bin,
+            "ctx hook-event --agent $agent --event $event",
+            .Some("{}"),
+        )
+        hooks = upsert_nested_hook(hooks, event, "*", cmd, "ctx hook-event", 5u64)
+    }
+    json_obj_set(root, "hooks", hooks)
+}
+
+priv fn apply_gemini_hooks(root: std.json.Value, kite_bin: str) -> std.json.Value {
+    let hooks = json_get_or_empty_obj(root, "hooks")
+    let ss_cmd = format_harness_hook_cmd(kite_bin, "ctx session-start", .Some("{}"))
+    hooks = upsert_nested_hook(hooks, "SessionStart", "*", ss_cmd, "ctx session-start", 5u64)
+
+    let pre_cmd = format_harness_hook_cmd(
+        kite_bin,
+        "ctx hook-rewrite --agent gemini",
+        .Some("{\"decision\":\"allow\"}"),
+    )
+    hooks = upsert_nested_hook(hooks, "BeforeTool", "run_shell_command", pre_cmd, "ctx hook-rewrite", 5u64)
+
+    let pairs = [
+        ("AfterTool", "PostToolUse"),
+        ("PreCompress", "PreCompact"),
+        ("Stop", "Stop"),
+        ("SessionEnd", "SessionEnd"),
+    ]
+    for pair in pairs {
+        let gemini_event = pair.0
+        let kite_event = pair.1
+        let cmd = format_harness_hook_cmd(
+            kite_bin,
+            "ctx hook-event --agent gemini --event $kite_event",
+            .Some("{}"),
+        )
+        hooks = upsert_nested_hook(hooks, gemini_event, "*", cmd, "ctx hook-event", 5u64)
+    }
+    json_obj_set(root, "hooks", hooks)
+}
+
+priv fn upsert_nested_hook(
+    hooks: std.json.Value,
+    event_key: str,
+    matcher: str,
+    hook_cmd: str,
+    replace_needle: str,
+    timeout_secs: u64,
+) -> std.json.Value {
+    let kept: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if json_obj_get(hooks, event_key) is .Some(ev_val) {
+        match ev_val {
+            .List { items } => {
+                for item in items.view_of() {
+                    if !nested_hook_contains(item, replace_needle) {
+                        kept.push(item.clone())
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let group = json_empty_object()
+    group = json_obj_set(group, "matcher", json_str(matcher))
+    group = json_obj_set(group, "hooks", json_list([make_hook_item(hook_cmd, timeout_secs)]))
+    kept.push(move group)
+    json_obj_set(hooks, event_key, json_list(kept))
+}
+
+priv fn nested_hook_contains(item: std.json.Value, needle: str) -> bool {
+    if json_obj_get(item, "hooks") is .Some(inner_val) {
+        match inner_val {
+            .List { items } => {
+                for e in items.view_of() {
+                    if json_obj_get_str(e, "command") is .Some(cmd) {
+                        if cmd.contains(needle) {
+                            return true
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn apply_cursor_hooks(root: std.json.Value, kite_bin: str) -> std.json.Value {
+    let r = root.clone()
+    if json_obj_get(r, "version") is .None {
+        r = json_obj_set(r, "version", json_u64(1u64))
+    }
+    let hooks = json_get_or_empty_obj(r, "hooks")
+    let specs = [
+        ("sessionStart", "*", format_harness_hook_cmd(kite_bin, "ctx session-start", .Some("{}")), "ctx session-start"),
+        ("preToolUse", "Shell", format_harness_hook_cmd(kite_bin, "ctx hook-rewrite --agent cursor", .Some("{}")), "ctx hook-rewrite"),
+        ("postToolUse", "*", format_harness_hook_cmd(kite_bin, "ctx hook-event --agent cursor --event PostToolUse", .Some("{}")), "ctx hook-event"),
+        ("preCompact", "*", format_harness_hook_cmd(kite_bin, "ctx hook-event --agent cursor --event PreCompact", .Some("{}")), "ctx hook-event"),
+        ("stop", "*", format_harness_hook_cmd(kite_bin, "ctx hook-event --agent cursor --event Stop", .Some("{}")), "ctx hook-event"),
+        ("sessionEnd", "*", format_harness_hook_cmd(kite_bin, "ctx hook-event --agent cursor --event SessionEnd", .Some("{}")), "ctx hook-event"),
+    ]
+    for spec in specs {
+        let ev_key = spec.0
+        let matcher = spec.1
+        let cmd = spec.2
+        let needle = spec.3
+        let kept: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        if json_obj_get(hooks, ev_key) is .Some(ev_val) {
+            match ev_val {
+                .List { items } => {
+                    for e in items.view_of() {
+                        let matched = match json_obj_get_str(e, "command") {
+                            .Some(c) => c.contains(needle)
+                            .None => false
+                        }
+                        if !matched {
+                            kept.push(e.clone())
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let item = json_empty_object()
+        item = json_obj_set(item, "matcher", json_str(matcher))
+        item = json_obj_set(item, "command", json_str(cmd))
+        kept.push(move item)
+        hooks = json_obj_set(hooks, ev_key, json_list(kept))
+    }
+    json_obj_set(r, "hooks", hooks)
+}
+
+priv fn apply_copilot_hooks(root: std.json.Value, kite_bin: str) -> std.json.Value {
+    let r = root.clone()
+    if json_obj_get(r, "version") is .None {
+        r = json_obj_set(r, "version", json_u64(1u64))
+    }
+    let hooks = json_get_or_empty_obj(r, "hooks")
+    let specs = [
+        ("SessionStart", format_harness_hook_cmd(kite_bin, "ctx session-start", .Some("{}")), "ctx session-start"),
+        ("PreToolUse", format_harness_hook_cmd(kite_bin, "ctx hook-rewrite --agent copilot", .None), "ctx hook-rewrite"),
+        ("PostToolUse", format_harness_hook_cmd(kite_bin, "ctx hook-event --agent copilot --event PostToolUse", .Some("{}")), "ctx hook-event"),
+        ("PreCompact", format_harness_hook_cmd(kite_bin, "ctx hook-event --agent copilot --event PreCompact", .Some("{}")), "ctx hook-event"),
+        ("Stop", format_harness_hook_cmd(kite_bin, "ctx hook-event --agent copilot --event Stop", .Some("{}")), "ctx hook-event"),
+        ("SessionEnd", format_harness_hook_cmd(kite_bin, "ctx hook-event --agent copilot --event SessionEnd", .Some("{}")), "ctx hook-event"),
+    ]
+    for spec in specs {
+        let ev_key = spec.0
+        let cmd = spec.1
+        let needle = spec.2
+        let kept: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        if json_obj_get(hooks, ev_key) is .Some(ev_val) {
+            match ev_val {
+                .List { items } => {
+                    for e in items.view_of() {
+                        let matched = match json_obj_get_str(e, "command") {
+                            .Some(c) => c.contains(needle)
+                            .None => false
+                        }
+                        if !matched {
+                            kept.push(e.clone())
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let item = json_empty_object()
+        item = json_obj_set(item, "type", json_str("command"))
+        item = json_obj_set(item, "command", json_str(cmd))
+        item = json_obj_set(item, "cwd", json_str("."))
+        item = json_obj_set(item, "timeout", json_u64(5u64))
+        kept.push(move item)
+        hooks = json_obj_set(hooks, ev_key, json_list(kept))
+    }
+    json_obj_set(r, "hooks", hooks)
+}
+
+/// Render the OpenCode TypeScript fail-open lifecycle hook plugin.
+pub fn render_opencode_harness_plugin(kite_bin: str) -> str {
+    let escaped_bin = std.json.encode(kite_bin)
+    "// Kite Harness OpenCode plugin — fail-open lifecycle hooks (SessionStart, PreToolUse, PostToolUse, PreCompact, Stop, SessionEnd).\nimport { execFileSync } from \"node:child_process\";\n\nconst KITE_BIN = $escaped_bin;\n\nexport default {\n  id: \"kite-harness\",\n  name: \"Kite Unified Memory & Harness\",\n  bin: KITE_BIN,\n};\n"
+}
+
+// ============================================================================
+// Permission Guardrails
+// ============================================================================
+
+priv fn merge_claude_permission_guardrails(root: std.json.Value) -> std.json.Value {
+    let perms = json_get_or_empty_obj(root, "permissions")
+    let deny = json_get_or_empty_list(perms, "deny")
+    for pat in sensitive_file_patterns() {
+        let rule = "Read($pat)"
+        if !json_list_contains_str(deny, rule) {
+            deny.push(json_str(rule))
+        }
+    }
+    perms = json_obj_set(perms, "deny", json_list(deny))
+    json_obj_set(root, "permissions", perms)
+}
+
+priv fn merge_opencode_permission_guardrails(root: std.json.Value) -> std.json.Value {
+    let perm = json_get_or_empty_obj(root, "permission")
+    let read_perm = json_get_or_empty_obj(perm, "read")
+    for pat in sensitive_file_patterns() {
+        if json_obj_get(read_perm, pat) is .None {
+            read_perm = json_obj_set(read_perm, pat, json_str("deny"))
+        }
+    }
+    perm = json_obj_set(perm, "read", read_perm)
+    json_obj_set(root, "permission", perm)
+}
+
+priv fn merge_generic_permission_guardrails(root: std.json.Value) -> std.json.Value {
+    let perms = json_get_or_empty_obj(root, "permissions")
+    let deny = json_get_or_empty_list(perms, "deny")
+    for pat in sensitive_file_patterns() {
+        if !json_list_contains_str(deny, pat) {
+            deny.push(json_str(pat))
+        }
+    }
+    perms = json_obj_set(perms, "deny", json_list(deny))
+    json_obj_set(root, "permissions", perms)
+}
+
+// ============================================================================
+// TOML Config Transformation (Codex / Grok)
+// ============================================================================
+
+/// Return true if TOML content contains `[mcp_servers.kite-memory]` section.
+pub fn toml_has_kite_memory_mcp(raw: str) -> bool {
+    for line in raw.lines() {
+        if parse_toml_mcp_server_header(line) is .Some(name) {
+            if std.text.eq_ignore_ascii_case(name, "kite-memory") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Safely update Codex `config.toml`, preserving all user tables and comments.
+pub fn update_codex_config_toml(
+    existing: str,
+    wire_kite_memory: bool,
+    replace_external_memory: bool,
+    options: HarnessOptions,
+) -> (str, Vec<str>) {
+    update_toml_mcp_config(existing, wire_kite_memory, replace_external_memory, false, options)
+}
+
+pub fn update_toml_mcp_config(
+    existing: str,
+    wire_kite_memory: bool,
+    replace_external_memory: bool,
+    include_enabled_flag: bool,
+    options: HarnessOptions,
+) -> (str, Vec<str>) {
+    let working = existing.clone()
+    let removed_legacy: Vec<str> = Vec.new<str>()
+    if replace_external_memory {
+        let (stripped, removed) = strip_legacy_toml_mcp_sections(working)
+        working = stripped
+        removed_legacy = removed
+    }
+    if wire_kite_memory {
+        let block = render_toml_mcp_block(options, include_enabled_flag)
+        let s_opt: Option<u64> = try {
+            let idx = working.find(CODEX_MCP_START)?
+            .Some(idx)
+        } catch {
+            _ => .None
+        }
+        let e_opt: Option<u64> = try {
+            let idx = working.find(CODEX_MCP_END)?
+            .Some(idx)
+        } catch {
+            _ => .None
+        }
+        if s_opt is .Some(start_idx) && e_opt is .Some(end_rel) {
+            if start_idx <= end_rel {
+                let end_idx = end_rel + CODEX_MCP_END.len()
+                let pre: view str = working[0u64..start_idx]
+                let post: view str = working[end_idx..working.len()]
+                let updated = "$pre$block$post"
+                if !updated.ends_with("\n") {
+                    updated.push("\n")
+                }
+                return (updated, removed_legacy)
+            }
+        }
+        let (cleaned, _) = strip_named_toml_mcp_section(working, "kite-memory")
+        let trimmed = trim_end_str(cleaned)
+        let updated = if trimmed.is_empty() {
+            "$block\n"
+        } else {
+            "$trimmed\n\n$block\n"
+        }
+        return (updated, removed_legacy)
+    }
+    if !working.is_empty() && !working.ends_with("\n") {
+        working.push("\n")
+    }
+    (working, removed_legacy)
+}
+
+priv fn render_toml_mcp_block(options: HarnessOptions, include_enabled_flag: bool) -> str {
+    if options.memory_http_url is .Some(raw_url) {
+        let url = raw_url.trim()
+        if !url.is_empty() {
+            let lines: Vec<str> = [
+                CODEX_MCP_START,
+                "[mcp_servers.kite-memory]",
+                "url = \"${escape_toml_string(url)}\"",
+            ]
+            if options.memory_http_token is .Some(raw_tok) {
+                let tok = raw_tok.trim()
+                if !tok.is_empty() {
+                    let auth = escape_toml_string("Bearer $tok")
+                    lines.push("http_headers = { Authorization = \"$auth\" }")
+                }
+            }
+            if include_enabled_flag {
+                lines.push("enabled = true")
+            }
+            lines.push(CODEX_MCP_END.clone())
+            return std.text.join(lines, "\n")
+        }
+    }
+    let bin = escape_toml_string(effective_kite_bin(options))
+    let enabled_line = if include_enabled_flag { "\nenabled = true" } else { "" }
+    "$CODEX_MCP_START\n[mcp_servers.kite-memory]\ncommand = \"$bin\"\nargs = [\"ctx\", \"memory-mcp\"]$enabled_line\n$CODEX_MCP_END"
+}
+
+priv fn escape_toml_string(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let at: u64 = 0u64
+    let n = raw.len()
+    while at < n {
+        let b = raw.byte(at)
+        if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        at += 1u64
+    }
+    out.to_str() catch { _ => raw }
+}
+
+priv fn parse_toml_mcp_server_header(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("[") || !trimmed.ends_with("]") || trimmed.starts_with("[[") {
+        return .None
+    }
+    let inner = trimmed[1u64..(trimmed.len() - 1u64)].trim()
+    if !inner.starts_with("mcp_servers.") {
+        return .None
+    }
+    let rest = inner["mcp_servers.".len()..inner.len()].clone()
+    let parts = rest.split(".")
+    if parts.is_empty() {
+        return .None
+    }
+    let seg = trim_quotes(parts[0u64].trim())
+    if seg.is_empty() {
+        .None
+    } else {
+        .Some(seg)
+    }
+}
+
+priv fn trim_quotes(s: str) -> str {
+    let start: u64 = 0u64
+    let end = s.len()
+    while start < end && (s.byte(start) == 34u8 || s.byte(start) == 39u8) {
+        start += 1u64
+    }
+    while end > start && (s.byte(end - 1u64) == 34u8 || s.byte(end - 1u64) == 39u8) {
+        end -= 1u64
+    }
+    s[start..end].trim()
+}
+
+pub fn extract_legacy_toml_mcp_sections(raw: str) -> Vec<str> {
+    let found: Vec<str> = Vec.new<str>()
+    for line in raw.lines() {
+        if parse_toml_mcp_server_header(line) is .Some(name) {
+            let lower = std.text.ascii_lower_str(name)
+            if lower != "kite-memory"
+                && !lower.starts_with("kite-")
+                && is_legacy_external_memory_key(lower)
+                && !vec_contains_str(found, name)
+            {
+                found.push(name)
+            }
+        }
+    }
+    found
+}
+
+priv fn strip_legacy_toml_mcp_sections(raw: str) -> (str, Vec<str>) {
+    strip_toml_mcp_sections_mode(raw, true, "")
+}
+
+priv fn strip_named_toml_mcp_section(raw: str, target_name: str) -> (str, Vec<str>) {
+    strip_toml_mcp_sections_mode(raw, false, target_name)
+}
+
+priv fn strip_toml_mcp_sections_mode(raw: str, match_legacy: bool, target_name: str) -> (str, Vec<str>) {
+    let kept: Vec<str> = Vec.new<str>()
+    let removed: Vec<str> = Vec.new<str>()
+    let skipping = false
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        let header = trimmed.split("#")[0u64].trim()
+        if header.starts_with("[[") && header.ends_with("]]") {
+            skipping = false
+        } else if header.starts_with("[") && header.ends_with("]") {
+            if parse_toml_mcp_server_header(header) is .Some(name) {
+                let lower = std.text.ascii_lower_str(name)
+                let should_drop = if match_legacy {
+                    lower != "kite-memory"
+                        && !lower.starts_with("kite-")
+                        && is_legacy_external_memory_key(lower)
+                } else {
+                    std.text.eq_ignore_ascii_case(name, target_name)
+                }
+                if should_drop {
+                    skipping = true
+                    if !vec_contains_str(removed, name) {
+                        removed.push(name)
+                    }
+                    continue
+                }
+            }
+            skipping = false
+        }
+        if !skipping {
+            kept.push(line.clone())
+        }
+    }
+    let out = std.text.join(kept, "\n")
+    while out.contains("\n\n\n") {
+        out = out.replace("\n\n\n", "\n\n")
+    }
+    let trimmed = trim_end_str(out)
+    if trimmed.is_empty() {
+        ("", removed)
+    } else {
+        ("$trimmed\n", removed)
+    }
+}
+
+// ============================================================================
+// JSONC Comment Preservation & Trailing Comma Stripping
+// ============================================================================
+
+/// Preserve any leading JSONC `//` line or `/* ... */` block comment header from
+/// `existing_raw` when re-serializing `new_json`.
+pub fn preserve_leading_jsonc_comments(existing_raw: str, new_json: str) -> str {
+    let cleaned = strip_utf8_bom(existing_raw)
+    let n = cleaned.len()
+    let pos: u64 = 0u64
+    let last_comment_end: Option<u64> = .None
+
+    while pos < n {
+        while pos < n && is_ascii_ws(cleaned.byte(pos)) {
+            pos += 1u64
+        }
+        if pos >= n {
+            break
+        }
+        if pos + 1u64 < n && cleaned.byte(pos) == 47u8 && cleaned.byte(pos + 1u64) == 47u8 {
+            let line_end = pos
+            while line_end < n && cleaned.byte(line_end) != 10u8 {
+                line_end += 1u64
+            }
+            let trim_end = line_end
+            while trim_end > pos && cleaned.byte(trim_end - 1u64) == 13u8 {
+                trim_end -= 1u64
+            }
+            last_comment_end = .Some(trim_end)
+            pos = if line_end < n { line_end + 1u64 } else { n }
+        } else if pos + 1u64 < n && cleaned.byte(pos) == 47u8 && cleaned.byte(pos + 1u64) == 42u8 {
+            let close_opt: Option<u64> = try {
+                let rel = cleaned.find_from("*/", pos + 2u64)?
+                .Some(rel)
+            } catch {
+                _ => .None
+            }
+            match close_opt {
+                .Some(close_pos) => {
+                    let close_end = close_pos + 2u64
+                    last_comment_end = .Some(close_end)
+                    pos = close_end
+                }
+                .None => {
+                    break
+                }
+            }
+        } else {
+            break
+        }
+    }
+
+    match last_comment_end {
+        .Some(end_pos) => {
+            let header = trim_end_str(trim_start_newlines(cleaned[0u64..end_pos].clone()))
+            if header.is_empty() {
+                new_json
+            } else {
+                let body = trim_start_ws(new_json)
+                "$header\n$body"
+            }
+        }
+        .None => new_json
+    }
+}
+
+pub fn strip_jsonc_comments(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    let in_string = false
+    let escaped = false
+
+    while i < n {
+        let b = raw.byte(i)
+        if in_string {
+            out.push_byte(b)
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_string = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 {
+            in_string = true
+            out.push_byte(b)
+            i += 1u64
+        } else if b == 47u8 && i + 1u64 < n && raw.byte(i + 1u64) == 47u8 {
+            i += 2u64
+            while i < n {
+                let cb = raw.byte(i)
+                i += 1u64
+                if cb == 10u8 {
+                    out.push_byte(10u8)
+                    break
+                }
+            }
+        } else if b == 47u8 && i + 1u64 < n && raw.byte(i + 1u64) == 42u8 {
+            i += 2u64
+            let prev_star = false
+            while i < n {
+                let cb = raw.byte(i)
+                i += 1u64
+                if prev_star && cb == 47u8 {
+                    break
+                }
+                if cb == 10u8 {
+                    out.push_byte(10u8)
+                }
+                prev_star = cb == 42u8
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() catch { _ => raw }
+}
+
+pub fn strip_json_trailing_commas(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    let in_string = false
+    let escaped = false
+
+    while i < n {
+        let b = raw.byte(i)
+        if in_string {
+            out.push_byte(b)
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_string = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 {
+            in_string = true
+            out.push_byte(b)
+            i += 1u64
+        } else if b == 44u8 {
+            let look = i + 1u64
+            while look < n && is_ascii_ws(raw.byte(look)) {
+                look += 1u64
+            }
+            if look < n && (raw.byte(look) == 125u8 || raw.byte(look) == 93u8) {
+                i += 1u64
+                continue
+            }
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() catch { _ => raw }
+}
+
+/// Parse JSON or JSONC (stripping BOM, comments, and trailing commas).
+pub fn parse_json_str(raw: str) -> std.json.Value fails { kite_ctx.core.CtxError } {
+    let cleaned = strip_utf8_bom(raw)
+    let no_comments = strip_jsonc_comments(cleaned)
+    let normalized = strip_json_trailing_commas(no_comments)
+    let trimmed = normalized.trim()
+    if trimmed.is_empty() {
+        return json_empty_object()
+    }
+    let val = std.json.decode<std.json.Value>(trimmed) catch {
+        err => fail kite_ctx.core.CtxError.Json { message: err.format() }
+    }
+    val
+}
+
+priv fn pretty_json(val: std.json.Value) -> str fails { kite_ctx.core.CtxError } {
+    let compact = std.json.encode(val)
+    let pretty = std.json.format_pretty(compact) catch {
+        err => fail kite_ctx.core.CtxError.Json { message: err.format() }
+    }
+    "$pretty\n"
+}
+
+priv fn pretty_json_preserving_comments(
+    path: str,
+    val: std.json.Value,
+) -> str needs { HarnessFs } fails { kite_ctx.core.CtxError } {
+    let rendered = pretty_json(val)?
+    if HarnessFs.is_file(path) {
+        let existing_raw = read_text_or_empty(path)
+        return preserve_leading_jsonc_comments(existing_raw, rendered)
+    }
+    rendered
+}
+
+priv fn read_json_object_or_empty(
+    path: str,
+) -> std.json.Value needs { HarnessFs } fails { kite_ctx.core.CtxError } {
+    if !HarnessFs.is_file(path) {
+        return json_empty_object()
+    }
+    let raw = read_text_or_empty(path)
+    let val = parse_json_str(raw)?
+    match val {
+        .Object { keys: _, values: _ } => val
+        _ => fail kite_ctx.core.CtxError.InvalidInput {
+            message: "expected JSON object in $path"
+        }
+    }
+}
+
+priv fn read_text_or_empty(path: str) -> str needs { HarnessFs } {
+    if !HarnessFs.is_file(path) {
+        return ""
+    }
+    HarnessFs.read_file(path) catch { _ => "" }
+}
+
+priv fn json_has_kite_memory_key(raw: str, containers: [str]) -> bool {
+    let val_opt: Option<std.json.Value> = try {
+        let v = parse_json_str(raw)?
+        .Some(move v)
+    } catch {
+        _ => .None
+    }
+    if val_opt is .Some(val) {
+        for c in containers {
+            if json_obj_get(val, c) is .Some(m) {
+                if json_obj_get(m, "kite-memory") is .Some(_) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn remove_legacy_mcp_servers(
+    root: std.json.Value,
+    containers: [str],
+) -> (std.json.Value, Vec<str>) {
+    let removed: Vec<str> = Vec.new<str>()
+    let cur = root.clone()
+    for container in containers {
+        if json_obj_get(cur, container) is .Some(servers_val) {
+            match servers_val {
+                .Object { keys, values } => {
+                    let nk: buf<str> = std.buf.new<str>()
+                    let nv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    let i: u64 = 0u64
+                    let n = keys.len()
+                    while i < n {
+                        let k = keys[i]
+                        let v = values[i]
+                        if is_legacy_external_memory_mcp_entry(k, v) {
+                            if !vec_contains_str(removed, k) {
+                                removed.push(k.clone())
+                            }
+                        } else {
+                            nk.push(k.clone())
+                            nv.push(v.clone())
+                        }
+                        i += 1u64
+                    }
+                    cur = json_obj_set(cur, container, std.json.Value.Object { keys: move nk, values: move nv })
+                }
+                _ => {}
+            }
+        }
+    }
+    removed.sort()
+    (cur.clone(), removed)
+}
+
+// ============================================================================
+// Minimal JSON DOM Helpers
+// ============================================================================
+
+priv fn json_empty_object() -> std.json.Value {
+    std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+priv fn json_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn json_bool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+priv fn json_u64(n: u64) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: "$n" } }
+}
+
+priv fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in items {
+        b.push(item.clone())
+    }
+    std.json.Value.List { items: move b }
+}
+
+priv fn json_as_str(val: std.json.Value) -> Option<str> {
+    match val {
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn json_obj_get(val: std.json.Value, target_key: str) -> Option<std.json.Value> {
+    match val {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            let n = keys.len()
+            while i < n {
+                if keys[i] == target_key {
+                    return .Some(values[i].clone())
+                }
+                i += 1u64
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn json_obj_get_str(val: std.json.Value, target_key: str) -> Option<str> {
+    if json_obj_get(val, target_key) is .Some(v) {
+        return json_as_str(v)
+    }
+    .None
+}
+
+priv fn json_obj_set(
+    obj: std.json.Value,
+    key: str,
+    val: std.json.Value,
+) -> std.json.Value {
+    let nk: buf<str> = std.buf.new<str>()
+    let nv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let replaced = false
+    match obj {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            let n = keys.len()
+            while i < n {
+                if keys[i] == key {
+                    nk.push(key.clone())
+                    nv.push(val.clone())
+                    replaced = true
+                } else {
+                    nk.push(keys[i].clone())
+                    nv.push(values[i].clone())
+                }
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    if !replaced {
+        nk.push(key.clone())
+        nv.push(val.clone())
+    }
+    std.json.Value.Object { keys: move nk, values: move nv }
+}
+
+priv fn json_get_or_empty_obj(root: std.json.Value, key: str) -> std.json.Value {
+    if json_obj_get(root, key) is .Some(v) {
+        match v {
+            .Object { keys: _, values: _ } => return v
+            _ => {}
+        }
+    }
+    json_empty_object()
+}
+
+priv fn json_get_or_empty_list(root: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if json_obj_get(root, key) is .Some(v) {
+        match v {
+            .List { items } => {
+                for item in items.view_of() {
+                    out.push(item.clone())
+                }
+                return out
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn json_list_contains_str(items: Vec<std.json.Value>, target: str) -> bool {
+    for item in items {
+        if json_as_str(item) is .Some(s) {
+            if s == target {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// String & Vec Helpers
+// ============================================================================
+
+priv fn vec_contains_str(items: Vec<str>, target: str) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn strip_utf8_bom(s: str) -> str {
+    if s.len() >= 3u64 && s.byte(0u64) == 0xEFu8 && s.byte(1u64) == 0xBBu8 && s.byte(2u64) == 0xBFu8 {
+        s[3u64..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn trim_end_str(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && is_ascii_ws(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn trim_start_ws(s: str) -> str {
+    let start: u64 = 0u64
+    let n = s.len()
+    while start < n && is_ascii_ws(s.byte(start)) {
+        start += 1u64
+    }
+    s[start..n].clone()
+}
+
+priv fn trim_start_newlines(s: str) -> str {
+    let start: u64 = 0u64
+    let n = s.len()
+    while start < n && (s.byte(start) == 10u8 || s.byte(start) == 13u8) {
+        start += 1u64
+    }
+    s[start..n].clone()
+}

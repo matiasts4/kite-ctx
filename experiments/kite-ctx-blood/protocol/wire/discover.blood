@@ -1,0 +1,379 @@
+namespace kite_ctx.protocol.wire
+
+/// Aggregated missed-savings candidate for one command family.
+/// Mirrors Rust `kite_ctx::discover::DiscoverCandidate`.
+@derive(Eq, Show, std.Json)
+pub struct DiscoverCandidate {
+    pub command: str
+    pub count: u64
+    pub estimated_missed_tokens: u64
+}
+
+/// Summary produced by auditing raw shell command strings.
+/// Mirrors Rust `kite_ctx::discover::DiscoverySummary`.
+@derive(Eq, Show, std.Json)
+pub struct DiscoverySummary {
+    pub scanned_commands: u64
+    pub already_optimized: u64
+    pub missed_commands: u64
+    pub estimated_missed_tokens: u64
+    pub top_candidates: Vec<DiscoverCandidate>
+}
+
+priv struct CandidateStats {
+    pub count: u64
+    pub tokens: u64
+}
+
+/// Strip surrounding JSON string quotes when transcript arguments were double-encoded.
+pub fn unquote_command_string(raw: str) -> str {
+    let trimmed: view str = raw.trim_view()
+    let n = trimmed.len()
+    if n >= 2u64 && trimmed.starts_with("\"") && trimmed.ends_with("\"") {
+        let parsed = std.json.Value.parse(trimmed.to_owned()) catch {
+            std.json.Bad => {
+                let inner: view str = trimmed[1u64..(n - 1u64)]
+                return inner.to_owned()
+            }
+        }
+        if parsed.as_str_view() is .Some(decoded) {
+            return decoded.to_owned()
+        }
+        let inner2: view str = trimmed[1u64..(n - 1u64)]
+        return inner2.to_owned()
+    }
+    trimmed.to_owned()
+}
+
+/// Split a shell command line into non-empty segments delimited by `;` or `&`.
+priv fn split_shell_segments(cmd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = cmd.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = cmd.byte(i)
+        if b == 59u8 || b == 38u8 {
+            if i > start {
+                let seg: view str = cmd[start..i]
+                let t: view str = seg.trim_view()
+                if !t.is_empty() {
+                    out.push(t.to_owned())
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        let tail: view str = cmd[start..n]
+        let t: view str = tail.trim_view()
+        if !t.is_empty() {
+            out.push(t.to_owned())
+        }
+    }
+    out
+}
+
+/// Split a single shell segment into whitespace-separated tokens.
+priv fn split_words(seg: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = seg.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (seg.byte(i) == 32u8 || seg.byte(i) == 9u8 || seg.byte(i) == 13u8 || seg.byte(i) == 10u8) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && seg.byte(i) != 32u8 && seg.byte(i) != 9u8 && seg.byte(i) != 13u8 && seg.byte(i) != 10u8 {
+            i += 1u64
+        }
+        if i > start {
+            let w: view str = seg[start..i]
+            out.push(w.to_owned())
+        }
+    }
+    out
+}
+
+/// Pure eligibility check matching `kite-ctx` hook rewriting rules.
+/// Returns `Option.Some("kite ctx exec -- <cmd>")` when at least one segment is eligible.
+pub fn rewrite_hook_command(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if is_already_optimized(trimmed) {
+        return .None
+    }
+    let segments = split_shell_segments(trimmed)
+    let i: u64 = 0u64
+    while i < segments.len() {
+        let words = split_words(segments[i])
+        if !words.is_empty() {
+            let bin = kite_ctx.core.cmd_filters.normalize_bin_name(words[0u64])
+            if is_eligible_bin(bin) {
+                return .Some("kite ctx exec -- ${trimmed}")
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn is_already_optimized(trimmed: str) -> bool {
+    trimmed.contains("kite ctx ")
+        || trimmed.contains("kite.exe ctx ")
+        || trimmed.starts_with("kite ctx")
+        || trimmed.contains("kite-ctx exec")
+        || trimmed.starts_with("kite-ctx ")
+        || trimmed.starts_with("kite-ctx.exe ")
+}
+
+priv fn is_eligible_bin(bin: str) -> bool {
+    bin == "cargo"
+        || bin == "git"
+        || bin == "vitest"
+        || bin == "jest"
+        || bin == "pytest"
+        || bin == "tsc"
+        || bin == "rg"
+        || bin == "grep"
+        || bin == "npx"
+        || bin == "npm"
+        || bin == "pnpm"
+        || bin == "yarn"
+        || bin == "bun"
+        || bin == "tree"
+        || bin == "find"
+        || bin == "ls"
+        || bin == "dir"
+}
+
+/// Classify a missed command into `(label, estimated_missed_tokens)`.
+/// Mirrors Rust `kite_ctx::discover::classify_missed_command`.
+pub fn classify_missed_command(cmd: str) -> (str, u64) {
+    let segments = split_shell_segments(cmd)
+    let idx: u64 = 0u64
+    while idx < segments.len() {
+        let words = split_words(segments[idx])
+        if !words.is_empty() {
+            let bin = kite_ctx.core.cmd_filters.normalize_bin_name(words[0u64])
+            let rest: Vec<str> = []
+            let j: u64 = 1u64
+            while j < words.len() {
+                rest.push(words[j].clone())
+                j += 1u64
+            }
+            let sub = match kite_ctx.core.cmd_filters.resolve_subcommand_for_bin(bin, rest.view_of()) {
+                .Some((_, s)) => s
+                .None => if !rest.is_empty() { rest[0u64].clone() } else { "" }
+            }
+            if bin == "cargo" {
+                let s = if sub.is_empty() { "build" } else { sub }
+                let est: u64 = if s == "test" || s == "nextest" {
+                    1200u64
+                } else if s == "clippy" || s == "check" || s == "build" {
+                    750u64
+                } else {
+                    500u64
+                }
+                return ("cargo ${s}", est)
+            }
+            if bin == "git" {
+                let s = if sub.is_empty() { "status" } else { sub }
+                let est: u64 = if s == "diff" || s == "show" || s == "grep" {
+                    900u64
+                } else if s == "log" {
+                    650u64
+                } else if s == "status" {
+                    260u64
+                } else {
+                    300u64
+                }
+                return ("git ${s}", est)
+            }
+            if bin == "vitest" || bin == "jest" || bin == "pytest" {
+                return (move bin, 1100u64)
+            }
+            if bin == "tsc" {
+                return ("tsc", 700u64)
+            }
+            if bin == "rg" || bin == "grep" {
+                return (move bin, 600u64)
+            }
+            if bin == "npx" || bin == "npm" || bin == "pnpm" || bin == "yarn" || bin == "bun" {
+                let s = if sub.is_empty() { "test" } else { sub }
+                return ("${bin} ${s}", 950u64)
+            }
+            if bin == "tree" || bin == "find" || bin == "ls" || bin == "dir" {
+                return (move bin, 350u64)
+            }
+        }
+        idx += 1u64
+    }
+    ("shell command", 400u64)
+}
+
+/// Audit a slice of raw shell command strings and compute missed token savings.
+/// Mirrors Rust `kite_ctx::discover::scan_command_strings`.
+pub fn scan_command_strings(commands: [str]) -> DiscoverySummary {
+    let scanned_commands: u64 = 0u64
+    let already_optimized: u64 = 0u64
+    let missed_commands: u64 = 0u64
+    let estimated_missed_tokens: u64 = 0u64
+    let grouped: Map<str, CandidateStats> = Map.new<str, CandidateStats>()
+
+    let i: u64 = 0u64
+    while i < commands.len() {
+        let unquoted = unquote_command_string(commands[i])
+        let trimmed = unquoted.trim()
+        if !trimmed.is_empty() {
+            scanned_commands += 1u64
+            if is_already_optimized(trimmed) {
+                already_optimized += 1u64
+            } else {
+                if rewrite_hook_command(trimmed) is .Some(rewritten) {
+                    if rewritten != trimmed {
+                        missed_commands += 1u64
+                        let (label, est_tokens) = classify_missed_command(trimmed)
+                        estimated_missed_tokens += est_tokens
+                        let prev = match grouped.get_view_str(label) {
+                            .Some(st) => CandidateStats { count: st.count + 1u64, tokens: st.tokens + est_tokens }
+                            .None => CandidateStats { count: 1u64, tokens: est_tokens }
+                        }
+                        grouped.insert(move label, move prev)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    let top_candidates: Vec<DiscoverCandidate> = []
+    grouped.for_each { k, v =>
+        top_candidates.push(DiscoverCandidate {
+            command: k.clone()
+            count: v.count
+            estimated_missed_tokens: v.tokens
+        })
+    }
+
+    top_candidates.sort_by { a, b =>
+        if a.estimated_missed_tokens != b.estimated_missed_tokens {
+            if a.estimated_missed_tokens > b.estimated_missed_tokens { .Less } else { .Greater }
+        } else if a.count != b.count {
+            if a.count > b.count { .Less } else { .Greater }
+        } else {
+            a.command.cmp(b.command)
+        }
+    }
+    if top_candidates.len() > 10u64 {
+        top_candidates.truncate(10u64)
+    }
+
+    DiscoverySummary {
+        scanned_commands: scanned_commands
+        already_optimized: already_optimized
+        missed_commands: missed_commands
+        estimated_missed_tokens: estimated_missed_tokens
+        top_candidates: move top_candidates
+    }
+}
+
+/// Extract commands from an Antigravity-style JSONL transcript text while honoring
+/// pre-tool hook rewrite notices.
+pub fn extract_antigravity_commands_from_jsonl_text(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pending_calls: Vec<Option<str>> = []
+    let pending_cursor: u64 = 0u64
+
+    let at: u64 = 0u64
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line_v: view str = text[start..end]
+        let trimmed: view str = line_v.trim_view()
+        if !trimmed.is_empty() && trimmed.starts_with("{") {
+            let parsed_opt: Option<std.json.Value> = .None
+            let parsed = std.json.Value.parse(trimmed.to_owned()) catch {
+                std.json.Bad => .Null
+            }
+            if parsed.is_object() {
+                let step_type = match parsed.get_view("type") {
+                    .Some(tv) => match tv.as_str_view() {
+                        .Some(s) => s.to_owned()
+                        .None => ""
+                    }
+                    .None => ""
+                }
+                if step_type == "PLANNER_RESPONSE" {
+                    let p: u64 = 0u64
+                    while p < pending_calls.len() {
+                        if pending_calls[p] is .Some(cmd) {
+                            out.push(cmd.clone())
+                        }
+                        p += 1u64
+                    }
+                    pending_calls.clear()
+                    pending_cursor = 0u64
+                    if parsed.get_view("tool_calls") is .Some(tc_val) {
+                        let n_tc = tc_val.len()
+                        let ti: u64 = 0u64
+                        while ti < n_tc {
+                            let cmd_opt: Option<str> = .None
+                            if tc_val.at_view(ti) is .Some(call) {
+                                if call.get_view("args") is .Some(args) {
+                                    let raw_cmd_v: Option<view std.json.Value> = match args.get_view("CommandLine") {
+                                        .Some(v) => .Some(v)
+                                        .None => args.get_view("command")
+                                    }
+                                    if raw_cmd_v is .Some(cv) {
+                                        if cv.as_str_view() is .Some(cs) {
+                                            let uq = unquote_command_string(cs.to_owned())
+                                            if !uq.trim().is_empty() {
+                                                cmd_opt = .Some(move uq)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            pending_calls.push(move cmd_opt)
+                            ti += 1u64
+                        }
+                    }
+                } else if step_type == "GENERIC" && pending_cursor < pending_calls.len() {
+                    let maybe_cmd = pending_calls[pending_cursor].clone()
+                    pending_calls[pending_cursor] = .None
+                    pending_cursor += 1u64
+                    if maybe_cmd is .Some(cmd) {
+                        let content = match parsed.get_view("content") {
+                            .Some(cv) => match cv.as_str_view() {
+                                .Some(s) => s.to_owned()
+                                .None => ""
+                            }
+                            .None => ""
+                        }
+                        let rewritten = content.contains(
+                            "A pre-tool hook changed the arguments of this tool call before it ran"
+                        )
+                        if rewritten && (rewrite_hook_command(cmd) is .Some(_)) {
+                            out.push("kite ctx exec -- ${cmd}")
+                        } else {
+                            out.push(move cmd)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let p2: u64 = 0u64
+    while p2 < pending_calls.len() {
+        if pending_calls[p2] is .Some(cmd) {
+            out.push(cmd.clone())
+        }
+        p2 += 1u64
+    }
+    out
+}

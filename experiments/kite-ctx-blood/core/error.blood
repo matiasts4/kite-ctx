@@ -1,0 +1,11 @@
+namespace kite_ctx.core
+
+/// Unified error type for the Blood port of `kite-ctx`.
+@derive(Eq, Show)
+pub enum CtxError {
+    Io { message: str }
+    Sqlite { message: str }
+    Json { message: str }
+    InvalidInput { message: str }
+    NotFound { message: str }
+}

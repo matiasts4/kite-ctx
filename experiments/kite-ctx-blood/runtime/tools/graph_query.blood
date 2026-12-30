@@ -1,0 +1,129 @@
+namespace kite_ctx.runtime.tools_read
+
+// Native semantic graph query request/response JSON parsing and workspace fallback
+// for `batch_search` (`codegraph` | `graph` | `explore`).
+
+@derive(Eq, Show, std.Json)
+pub struct GraphExploreRequest {
+    pub cwd: str
+    pub query: str
+    pub limit: Option<u64> = .None
+    pub budget_tokens: Option<u64> = .None
+    pub session_id: Option<str> = .None
+    pub swarm_id: Option<str> = .None
+    pub fresh: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GraphExploreResponse {
+    pub text: str
+    pub symbol_count: u64 = 0u64
+    pub edge_count: u64 = 0u64
+    pub cache_hit: bool = false
+    pub elapsed_ms: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct GraphQueryOutcome {
+    pub text: str
+    pub timed_out: bool
+}
+
+/// Build the JSON payload sent to a warm `kite-ctxd` daemon for `graph_explore`.
+pub fn build_graph_explore_rpc_json(cwd: str, query: str, limit: u64) -> str {
+    let req = GraphExploreRequest {
+        cwd: cwd.clone()
+        query: query.clone()
+        limit: .Some(clamp_u64(limit, 1u64, 50u64))
+    }
+    std.json.encode(req)
+}
+
+/// Parse a `GraphExploreRequest` from JSON.
+pub fn parse_graph_explore_request_json(raw: str) -> Result<GraphExploreRequest, str> {
+    try {
+        .Ok(std.json.decode<GraphExploreRequest>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .Err("invalid graph_explore request JSON".clone())
+    }
+}
+
+/// Parse a `GraphExploreResponse` from JSON.
+pub fn parse_graph_explore_response_json(raw: str) -> Result<GraphExploreResponse, str> {
+    try {
+        .Ok(std.json.decode<GraphExploreResponse>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .Err("invalid graph_explore response JSON".clone())
+    }
+}
+
+/// Extract `result.text` from a `kite-ctxd` RPC response envelope when `ok == true`.
+pub fn parse_daemon_graph_text(raw: str) -> Option<str> {
+    let val = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let ok_val = val.get_view("ok")
+    let .Some(ok_v) = ok_val else {
+        return .None
+    }
+    if ok_v.as_bool() != .Some(true) {
+        return .None
+    }
+    let .Some(result_v) = val.get_view("result") else {
+        return .None
+    }
+    let .Some(text_v) = result_v.get_view("text") else {
+        return .None
+    }
+    let .Some(text_s) = text_v.as_str_view() else {
+        return .None
+    }
+    let trimmed: view str = text_s.trim_view()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(text_s.to_owned())
+    }
+}
+
+/// Execute a native semantic graph query (`codegraph`, `graph`, or `explore`).
+/// Never spawns an external `codegraph` CLI subprocess and never requires `.codegraph/` on disk.
+pub fn execute_native_graph_query(target: str, item: SearchQueryItem) -> GraphQueryOutcome needs { std.sys.Fs } {
+    let pattern: view str = item.pattern.trim_view()
+    if pattern.is_empty() {
+        return GraphQueryOutcome {
+            text: "Empty graph query pattern.".clone()
+            timed_out: false
+        }
+    }
+
+    let st_kind = try {
+        std.sys.Fs.stat(target)?.kind
+    } catch {
+        _ => std.sys.FileKind.Other
+    }
+    let target_dir = match st_kind {
+        .File => parent_dir(target)
+        _ => target.clone()
+    }
+    let limit = clamp_u64(item.max_results ?? 10u64, 1u64, 50u64)
+
+    let search_item = SearchQueryItem {
+        query_type: "text".clone()
+        pattern: pattern.to_owned()
+        path: .Some(target_dir)
+        case_sensitive: .Some(false)
+        max_results: .Some(limit)
+    }
+    let out = search_text_or_regex(search_item.path ?? target, search_item, false)
+    if out == "(no matches)" {
+        return GraphQueryOutcome {
+            text: "(no graph results)".clone()
+            timed_out: false
+        }
+    }
+    GraphQueryOutcome {
+        text: move out
+        timed_out: false
+    }
+}

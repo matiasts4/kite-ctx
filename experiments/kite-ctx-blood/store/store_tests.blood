@@ -1,0 +1,37 @@
+namespace kite_ctx.store
+
+test "full kite-ctx v1.0 schema (30+ tables, 3 FTS5, 9 triggers, pricing seeds) initializes cleanly in bsqlite" {
+    provide { std.sys.Host } {
+        let db = open_memory_ctx_db()?
+        defer bsqlite.Database.close(move db)
+
+        // Verify seeded model_pricing rows
+        let pricing = db.query("SELECT COUNT(*) FROM model_pricing")?
+        assert pricing.rows.len() == 1u64
+        assert pricing.rows[0u64].vals[0u64].as_i64() == .Some(15i64)
+
+        // Verify external-content FTS5 trigger on ccr_chunks -> ccr_chunks_fts!
+        let _ = db.exec("INSERT INTO ccr_chunks (hash, start_line, end_line, content) VALUES ('abc123', 1, 20, 'zero ml context compression engine')")?
+        let fts_ccr = db.query("SELECT c.hash FROM ccr_chunks_fts f JOIN ccr_chunks c ON c.id = f.rowid WHERE ccr_chunks_fts MATCH 'compression' ORDER BY bm25(ccr_chunks_fts)")?
+        assert fts_ccr.rows.len() == 1u64
+
+        // Verify external-content FTS5 trigger on pm_observations -> pm_observations_fts!
+        let _ = db.exec("INSERT INTO pm_observations (sync_id, project_key, obs_type, title, content, created_at, updated_at) VALUES ('s1', 'kite', 'decision', 'Blood Port', 'Testing bsqlite porter unicode61 triggers on Windows', 100, 100)")?
+        let fts_pm = db.query("SELECT o.sync_id FROM pm_observations_fts f JOIN pm_observations o ON o.id = f.rowid WHERE pm_observations_fts MATCH 'trigger' ORDER BY bm25(pm_observations_fts)")?
+        assert fts_pm.rows.len() == 1u64
+    }
+}
+
+test "full kite-ctx v1.0 schema initializes on disk in WAL mode on Windows" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("kite-ctx-full-wal-")?
+        defer std.r#test.TempDir.close(move td)?
+        let db_path = td.join("ctx.db")?
+        let scratch = td.join("scratch")?
+        std.sys.Fs.make_dir_all(scratch)?
+        let db = open_disk_ctx_db(db_path, scratch)?
+        defer bsqlite.Database.close(move db)
+        let res = db.query("SELECT COUNT(*) FROM model_pricing")?
+        assert res.rows[0u64].vals[0u64].as_i64() == .Some(15i64)
+    }
+}

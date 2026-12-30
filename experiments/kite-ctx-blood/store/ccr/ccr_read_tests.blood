@@ -1,0 +1,267 @@
+namespace kite_ctx.store.ccr
+
+test "ccr stores retrieves slices and searches entries" {
+    provide { std.sys.Host } {
+        let db = kite_ctx.store.open_memory_ctx_db()?
+        defer bsqlite.Database.close(move db)
+
+        let raw = "line one alpha\nline two beta\nline three alpha\nline four gamma\n"
+        let hash = ccr_put(mut db, raw, "preview", "crusher", "search", DEFAULT_CCR_TTL_SECS, DEFAULT_CCR_MAX_ENTRIES)?
+        assert hash.len() == 16u64
+
+        let full = ccr_retrieve(mut db, hash)?
+        assert full.original_text == raw
+
+        let sliced = ccr_retrieve_filtered(mut db, hash, .Some((2u64, 3u64)), .None)?
+        assert sliced.returned_lines == 2u64
+        assert sliced.content == "line two beta\nline three alpha"
+
+        let searched = ccr_retrieve_filtered(mut db, hash, .None, .Some("ALPHA"))?
+        assert searched.returned_lines == 2u64
+        assert searched.content.contains("1: line one alpha")
+        assert searched.content.contains("3: line three alpha")
+    }
+}
+
+test "ccr rejects bare markers and enforces lru cap" {
+    provide { std.sys.Host } {
+        let db = kite_ctx.store.open_memory_ctx_db()?
+        defer bsqlite.Database.close(move db)
+
+        let failed = false
+        let _ = ccr_put(mut db, "<<ccr:0123456789abcdef>>", "p", "test", "tool", 3600i64, 2u64) catch {
+            _ => {
+                failed = true
+                ""
+            }
+        }
+        assert failed
+
+        let h1 = ccr_put(mut db, "payload-one-abc", "p1", "test", "t", 3600i64, 2u64)?
+        let h2 = ccr_put(mut db, "payload-two-def", "p2", "test", "t", 3600i64, 2u64)?
+        let _ = ccr_retrieve(mut db, h1)?
+        let h3 = ccr_put(mut db, "payload-three-ghi", "p3", "test", "t", 3600i64, 2u64)?
+
+        assert ccr_len(mut db)? == 2u64
+        let _ = ccr_retrieve(mut db, h1)?
+        let _ = ccr_retrieve(mut db, h3)?
+
+        let h2_missing = false
+        let _ = ccr_retrieve(mut db, h2) catch {
+            _ => {
+                h2_missing = true
+                CcrEntry {
+                    hash: ""
+                    original_text: ""
+                    compressed_preview: ""
+                    strategy: ""
+                    tool_name: ""
+                    original_tokens: 0u64
+                    compressed_tokens: 0u64
+                    created_at: 0i64
+                    expires_at: 0i64
+                }
+            }
+        }
+        assert h2_missing
+    }
+}
+
+test "ccr fts5 bm25 ranks chunks expands context and caps unfiltered" {
+    provide { std.sys.Host } {
+        let db = kite_ctx.store.open_memory_ctx_db()?
+        defer bsqlite.Database.close(move db)
+
+        let lines: Vec<str> = []
+        let i: u64 = 1u64
+        while i <= 260u64 {
+            if i == 120u64 {
+                lines.push("error[E0308]: mismatched types in context_monitor snapshot handler")
+            } else if i == 210u64 {
+                lines.push("note: symbol::resolution::failed :: exact punctuation marker")
+            } else {
+                lines.push("filler diagnostic log line ${i} with unrelated module initialization output payload padding")
+            }
+            i += 1u64
+        }
+        let huge = std.text.join(lines, "\n")
+        let hash = ccr_put(mut db, huge, "preview", "auto_ccr", "cargo check", DEFAULT_CCR_TTL_SECS, DEFAULT_CCR_MAX_ENTRIES)?
+
+        let fts_res = ccr_retrieve_filtered_with_options(mut db, hash, .None, .Some("mismatched snapshot"), false, 2u64)?
+        assert fts_res.search_mode == "fts5_bm25"
+        assert fts_res.content.contains("120: error[E0308]")
+        assert fts_res.content.contains("118: filler diagnostic")
+        assert fts_res.content.contains("122: filler diagnostic")
+
+        let sub_res = ccr_retrieve_filtered_with_options(mut db, hash, .None, .Some("::"), false, 1u64)?
+        assert sub_res.search_mode == "substring"
+        assert sub_res.content.contains("210: note: symbol::resolution::failed")
+
+        let capped = ccr_retrieve_filtered_with_options(mut db, hash, .None, .None, false, 0u64)?
+        assert capped.truncated
+        assert capped.search_mode == "capped"
+        assert capped.content.len() < huge.len()
+
+        let forced = ccr_retrieve_filtered_with_options(mut db, hash, .None, .None, true, 0u64)?
+        assert !forced.truncated
+        assert forced.search_mode == "full"
+        assert forced.content == huge
+    }
+}
+
+test "ccr handles 64bit hash collision without corrupting existing entry" {
+    provide { std.sys.Host } {
+        let db = kite_ctx.store.open_memory_ctx_db()?
+        defer bsqlite.Database.close(move db)
+
+        let new_payload = "brand new payload with distinct text and needle_new_token"
+        let colliding_key = kite_ctx.core.short_hash(new_payload)
+        let seed_p: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(colliding_key.clone()),
+            bsqlite.OwnedVal.text("original legacy payload needle_old_token"),
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO ccr_entries (hash, original_text, compressed_preview, strategy, tool_name, original_tokens, compressed_tokens, created_at, last_accessed_at, expires_at) VALUES (?1, ?2, 'old_prev', 'auto_ccr', 'old_tool', 10, 5, 100, 100, 9999999999)",
+            seed_p.view_of()
+        )?
+
+        let stored_key = ccr_put(mut db, new_payload, "new_prev", "auto_ccr", "new_tool", DEFAULT_CCR_TTL_SECS, DEFAULT_CCR_MAX_ENTRIES)?
+        assert stored_key != colliding_key
+        assert ccr_retrieve(mut db, colliding_key)?.original_text == "original legacy payload needle_old_token"
+        assert ccr_retrieve(mut db, stored_key)?.original_text == new_payload
+    }
+}
+
+test "read cache deduplicates unchanged rereads and emits diff on edit" {
+    provide { std.sys.Host } {
+        let db = kite_ctx.store.open_memory_ctx_db()?
+        defer bsqlite.Database.close(move db)
+
+        let v1_lines: Vec<str> = []
+        let i: u64 = 1u64
+        while i <= 30u64 {
+            v1_lines.push("pub fn item_${i}() -> usize { ${i} }")
+            i += 1u64
+        }
+        let v1 = std.text.join(v1_lines, "\n")
+
+        let r1 = read_file_cached(mut db, "sess-1", "src/example.rs", v1, .Full, false)?
+        assert !r1.deduplicated
+        assert r1.mode == "full"
+        assert r1.content.contains("item_15")
+
+        let r2 = read_file_cached(mut db, "sess-1", "src/example.rs", v1, .Lines { start: 5u64, end: 15u64 }, false)?
+        assert r2.deduplicated
+        assert r2.mode == "stub"
+        assert r2.content.contains("Unchanged since read #1")
+        assert r2.delivered_tokens < 40u64
+
+        let v2 = v1.replace("item_15() -> usize { 15 }", "item_15() -> usize { 999 }")
+        let r3 = read_file_cached(mut db, "sess-1", "src/example.rs", v2, .Auto, false)?
+        assert r3.delta_diff
+        assert r3.mode == "diff"
+        assert r3.content.contains("-pub fn item_15() -> usize { 15 }")
+        assert r3.content.contains("+pub fn item_15() -> usize { 999 }")
+
+        let (fresh_c, stale_c, _) = read_lifecycle_counts(mut db, "sess-1")?
+        assert fresh_c == 1u64
+        assert stale_c == 1u64
+    }
+}
+
+test "read cache stub hit performs zero sqlite writes" {
+    provide { std.sys.Host } {
+        let db = kite_ctx.store.open_memory_ctx_db()?
+        defer bsqlite.Database.close(move db)
+
+        let src_lines: Vec<str> = []
+        let i: u64 = 1u64
+        while i <= 30u64 {
+            src_lines.push("pub fn fn_${i}() -> usize { ${i} }")
+            i += 1u64
+        }
+        let src = std.text.join(src_lines, "\n")
+
+        let r1 = read_file_cached(mut db, "sess-zero-write", "src/zero.rs", src, .Full, false)?
+        assert !r1.deduplicated
+
+        let _ = db.exec("CREATE TABLE write_audit (cnt INTEGER NOT NULL)")?
+        let _ = db.exec("INSERT INTO write_audit VALUES (0)")?
+        let _ = db.exec("CREATE TRIGGER trg_audit_ccr_ins AFTER INSERT ON ccr_entries BEGIN UPDATE write_audit SET cnt = cnt + 1; END")?
+        let _ = db.exec("CREATE TRIGGER trg_audit_ccr_upd AFTER UPDATE ON ccr_entries BEGIN UPDATE write_audit SET cnt = cnt + 1; END")?
+        let _ = db.exec("CREATE TRIGGER trg_audit_rr_ins AFTER INSERT ON read_records BEGIN UPDATE write_audit SET cnt = cnt + 1; END")?
+        let _ = db.exec("CREATE TRIGGER trg_audit_rr_upd AFTER UPDATE ON read_records BEGIN UPDATE write_audit SET cnt = cnt + 1; END")?
+
+        let r2 = read_file_cached(mut db, "sess-zero-write", "src/zero.rs", src, .Full, false)?
+        assert r2.deduplicated
+        assert r2.mode == "stub"
+        assert r2.ccr_hash == r1.ccr_hash
+
+        let rs = db.query("SELECT cnt FROM write_audit")?
+        assert rs.rows[0u64].vals[0u64].as_i64() == .Some(0i64)
+    }
+}
+
+test "read cache tracks disjoint slices and default session ttl" {
+    provide { std.sys.Host } {
+        let db = kite_ctx.store.open_memory_ctx_db()?
+        defer bsqlite.Database.close(move db)
+
+        let src_lines: Vec<str> = []
+        let i: u64 = 1u64
+        while i <= 120u64 {
+            src_lines.push("pub fn step_${i}() -> usize { ${i} }")
+            i += 1u64
+        }
+        let src = std.text.join(src_lines, "\n")
+
+        let a = read_file_cached(mut db, "sess-multi", "src/multi.rs", src, .Lines { start: 1u64, end: 50u64 }, false)?
+        assert !a.deduplicated
+        let b = read_file_cached(mut db, "sess-multi", "src/multi.rs", src, .Lines { start: 51u64, end: 100u64 }, false)?
+        assert !b.deduplicated
+
+        let a2 = read_file_cached(mut db, "sess-multi", "src/multi.rs", src, .Lines { start: 1u64, end: 50u64 }, false)?
+        assert a2.deduplicated
+        assert a2.mode == "stub"
+        let b2 = read_file_cached(mut db, "sess-multi", "src/multi.rs", src, .Lines { start: 51u64, end: 100u64 }, false)?
+        assert b2.deduplicated
+        assert b2.mode == "stub"
+
+        // Default session TTL expiry (> 6h)
+        let d1 = read_file_cached(mut db, "default", "src/ttl.rs", src, .Full, false)?
+        assert !d1.deduplicated
+        let stale_ts = kite_ctx.store.now_unix_secs() - (7i64 * 3600i64)
+        let tp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(stale_ts)]
+        let _ = db.exec_params("UPDATE read_records SET created_at = ?1 WHERE session_id = 'default'", tp.view_of())?
+        let d2 = read_file_cached(mut db, "default", "src/ttl.rs", src, .Full, false)?
+        assert !d2.deduplicated
+        assert d2.mode == "full"
+    }
+}
+
+test "outliner extracts signatures map and skips comments raw strings docstrings" {
+    let rs_src = "/*\npub fn commented_out_rust() {}\n*/\npub const RAW_DOC: &str = r#\"\npub fn inside_raw_string() {}\n\"#;\npub(crate) unsafe fn real_rust_fn() {}\nmacro_rules! my_macro { () => {}; }\n"
+    let rs_sigs = extract_signatures("src/mod.rs", rs_src)
+    assert !rs_sigs.contains("commented_out_rust")
+    assert !rs_sigs.contains("inside_raw_string")
+    assert rs_sigs.contains("real_rust_fn")
+    assert rs_sigs.contains("my_macro")
+
+    let py_src = "\"\"\"\ndef inside_docstring():\n    pass\n\"\"\"\nclass RealClass:\n    async def real_method(self):\n        return 1\n"
+    let py_sigs = extract_signatures("app/main.py", py_src)
+    assert !py_sigs.contains("inside_docstring")
+    assert py_sigs.contains("class RealClass")
+    assert py_sigs.contains("async def real_method")
+
+    let ts_src = "export const fetchUser = async (id: string) => id;\nexport enum Role { Admin }\ndescribe('suite', () => {});\n"
+    let ts_outline = extract_file_outline("src/api.ts", ts_src)
+    assert ts_outline.contains("[1-1] export const fetchUser")
+    assert ts_outline.contains("[2-2] export enum Role")
+
+    assert extract_outline_symbols("main.go", "package main\nfunc serve() {\n}\n").len() > 0u64
+    assert extract_outline_symbols("lib.cpp", "namespace core {\nclass Engine {\n};\n}\n").len() > 0u64
+    assert extract_outline_symbols("App.java", "public class App {\n  public void run() {}\n}\n").len() > 0u64
+    assert extract_outline_symbols("Model.kt", "data class User(val id: Int)\nsuspend fun load() {}\n").len() > 0u64
+    assert extract_outline_symbols("README.md", "# Title\n```bash\n# not a heading\n```\n## Section\n").len() == 2u64
+    assert extract_outline_symbols("ci.yml", "name: ci\njobs:\n  test:\n    runs-on: ubuntu-latest\n").len() > 0u64
+}

@@ -1,0 +1,289 @@
+namespace kite_ctx.core.cmd_filters
+
+test "normalize_bin_name handles Unix, Windows, quotes, and extensions" {
+    assert normalize_bin_name("git") == "git"
+    assert normalize_bin_name("C:\\Program Files\\Git\\cmd\\git.exe") == "git"
+    assert normalize_bin_name("/usr/local/bin/RG") == "rg"
+    assert normalize_bin_name("\"npx.cmd\"") == "npx"
+    assert normalize_bin_name("'tool.ps1'") == "tool"
+    assert normalize_bin_name("script.bat") == "script"
+    assert normalize_npx_tool("vitest@2.1") == "vitest"
+    assert normalize_npx_tool("@scope/pkg@1.0") == "pkg"
+}
+
+test "resolve_subcommand_for_bin skips global value flags and plus prefixes" {
+    let git_args: [str] = ["-C", "C:\\repo", "-c", "core.quotepath=false", "Status"]
+    let git_sub = resolve_subcommand_for_bin("git", git_args)
+    assert git_sub == .Some((4u64, "status"))
+
+    let cargo_args: [str] = ["+nightly", "--manifest-path", "src-tauri/Cargo.toml", "Test"]
+    let cargo_sub = resolve_subcommand_for_bin("cargo", cargo_args)
+    assert cargo_sub == .Some((3u64, "test"))
+
+    let npx_args: [str] = ["--prefix", "frontend", "vitest@2.1", "run"]
+    let npx_sub = resolve_subcommand_for_bin("npx", npx_args)
+    assert npx_sub == .Some((2u64, "vitest"))
+
+    let npm_args: [str] = ["--prefix", "app", "run", "build"]
+    let npm_sub = resolve_subcommand_for_bin("npm", npm_args)
+    assert npm_sub == .Some((2u64, "run"))
+
+    let sep_args: [str] = ["--verbose", "--", "status"]
+    assert resolve_subcommand_index(sep_args, [], false) == .Some(2u64)
+
+    let cmd: [str] = ["C:\\Program Files\\Git\\cmd\\git.exe", "-C", "repo", "diff"]
+    assert canonical_command_label(cmd) == "git diff"
+}
+
+test "merge_streams strips ANSI and handles empty/stdout/stderr combinations" {
+    assert merge_streams("", "   \n") == ""
+    assert merge_streams("\x1b[32mok\x1b[0m", "") == "ok"
+    assert merge_streams("", "\x1b[31merr\x1b[0m") == "err"
+    assert merge_streams("out\n", "err\n") == "out\nerr"
+}
+
+test "apply_custom_filter_rules strips prefixes, keeps head/tail, and preserves errors" {
+    let rule = CustomFilterRule {
+        name: "docker-build"
+        program: "docker"
+        subcommand: .Some("build")
+        strip_prefixes: ["#1 [internal]", "#2 [internal]"]
+        keep_prefixes: []
+        max_lines: .None
+        head_tail_keep: .Some(HeadTailKeep { head: 2u64, tail: 2u64 })
+    }
+    let rules: [CustomFilterRule] = [rule]
+    let raw = "#1 [internal] load build definition\n#2 [internal] load metadata\nStep 1/6 : FROM rust:1.82\nStep 2/6 : WORKDIR /app\nStep 3/6 : COPY . .\nStep 4/6 : RUN cargo build\nStep 5/6 : ERROR: failed to compile crate\nStep 6/6 : EXPOSE 8080\nSuccessfully built abcdef"
+    let rest: [str] = ["build"]
+    let res = apply_custom_filter_rules(rules, "docker", rest, raw, 0)
+    assert res is .Some(_)
+    if res is .Some(filtered) {
+        assert !filtered.contains("#1 [internal]")
+        assert filtered.contains("Step 1/6 : FROM rust:1.82")
+        assert filtered.contains("Successfully built abcdef")
+        assert filtered.contains("omitted by custom filter 'docker-build'")
+    }
+}
+
+test "apply_custom_filter_rules respects max_lines and keep_prefixes" {
+    let rule = CustomFilterRule {
+        name: "keep-ok"
+        program: "mytool"
+        subcommand: .None
+        strip_prefixes: []
+        keep_prefixes: ["OK "]
+        max_lines: .Some(2u64)
+        head_tail_keep: .None
+    }
+    let rules: [CustomFilterRule] = [rule]
+    let raw = "DEBUG noise\nOK one\nOK two\nOK three\nERROR boom"
+    let rest: [str] = []
+    let res = apply_custom_filter_rules(rules, "mytool", rest, raw, 0)
+    assert res is .Some(_)
+    if res is .Some(filtered) {
+        assert !filtered.contains("DEBUG noise")
+        assert filtered.contains("OK one")
+        assert filtered.contains("OK two")
+        assert filtered.contains("omitted by custom filter 'keep-ok'")
+    }
+}
+
+test "spill_tail_preserving_ccr_preview keeps head, error signals, tail, and CCR marker" {
+    let lines: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 120u64 {
+        if i == 60u64 {
+            lines.push("ERROR: critical boom happened in middle")
+        } else {
+            lines.push("log line number $i padding text for budget test")
+        }
+        i += 1u64
+    }
+    let body = std.text.join(lines, "\n")
+    let out = spill_tail_preserving_ccr_preview(body, body, 600u64, "docker", "error", .Some("deadbeef"))
+    assert out.contains("log line number 0")
+    assert out.contains("ERROR: critical boom happened in middle")
+    assert out.contains("<<ccr:deadbeef>>")
+    assert out.contains("log line number 119")
+}
+
+test "filter_search groups large matches fairly across files and supports Windows paths" {
+    let lines: Vec<str> = []
+    let f: u64 = 0u64
+    while f < 5u64 {
+        let m: u64 = 0u64
+        while m < 25u64 {
+            lines.push("C:\\repo\\file_$f.rs:$m:let value = $m")
+            m += 1u64
+        }
+        f += 1u64
+    }
+    let raw = std.text.join(lines, "\n")
+    let res = filter_search_with_ccr(raw, .Some("abcd1234"))
+    assert res is .Some(_)
+    if res is .Some((name, text)) {
+        assert name == "search"
+        assert text.contains("[search: 125 matches across 5 files")
+        assert text.contains("C:\\repo\\file_0.rs")
+        assert text.contains("C:\\repo\\file_4.rs")
+        assert text.contains("<<ccr:abcd1234>>")
+    }
+}
+
+test "filter_search handles small direct output and path listings" {
+    let small = "src/a.rs:10:fn main()\nsrc/b.rs:20:fn helper()"
+    let small_res = filter_search(small)
+    assert small_res is .Some(_)
+    if small_res is .Some((name, text)) {
+        assert name == "search"
+        assert text.contains("src/a.rs:10:fn main()")
+    }
+
+    let paths: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 100u64 {
+        paths.push("src/mod_$i/index.ts")
+        i += 1u64
+    }
+    let raw_paths = std.text.join(paths, "\n")
+    let path_res = filter_search_with_ccr(raw_paths, .Some("feedface"))
+    assert path_res is .Some(_)
+    if path_res is .Some((name, text)) {
+        assert name == "search"
+        assert text.contains("<<ccr:feedface>>")
+        assert text.contains("+40 lines omitted")
+    }
+}
+
+test "filter_listing deduplicates consecutive identical paths and compacts blank lines" {
+    let raw = "src/a.rs\nsrc/a.rs\n\n\n\nsrc/b.rs\n"
+    let res = filter_listing(raw)
+    assert res is .Some(_)
+    if res is .Some((name, text)) {
+        assert name == "listing"
+        assert text == "src/a.rs\n\nsrc/b.rs"
+    }
+}
+
+test "ops filters compact docker build, gh pr, curl, kubectl, and aws" {
+    let docker_raw = "#1 [internal] load build definition\n#2 [internal] sha256:abc CACHED\nStep 1/2 : FROM alpine\nSuccessfully built 123456"
+    let docker_args: [str] = ["build"]
+    let d_res = filter_docker_with_ccr(docker_args, docker_raw, 0, .None)
+    assert d_res is .Some(_)
+    if d_res is .Some((name, text)) {
+        assert name == "docker_build"
+        assert !text.contains("[internal]")
+        assert text.contains("Step 1/2 : FROM alpine")
+        assert text.contains("Successfully built 123456")
+    }
+
+    let gh_lines: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 65u64 {
+        gh_lines.push("PR #$i open item")
+        i += 1u64
+    }
+    let gh_args: [str] = ["pr", "list"]
+    let gh_res = filter_gh_with_ccr(gh_args, std.text.join(gh_lines, "\n"), .Some("ghhash01"))
+    assert gh_res is .Some(_)
+    if gh_res is .Some((name, text)) {
+        assert name == "gh"
+        assert text.contains("<<ccr:ghhash01>>")
+    }
+
+    let big_curl = ""
+    let j: u64 = 0u64
+    while j < 900u64 {
+        big_curl.push("0123456789")
+        j += 1u64
+    }
+    let curl_res = filter_curl_with_ccr(big_curl, .Some("curlhash"))
+    assert curl_res is .Some(_)
+    if curl_res is .Some((name, text)) {
+        assert name == "curl"
+        assert text.contains("<<ccr:curlhash>>")
+    }
+
+    let k_lines: Vec<str> = []
+    let k: u64 = 0u64
+    while k < 90u64 {
+        if k == 45u64 {
+            k_lines.push("pod-45 CrashLoopBackOff Error")
+        } else {
+            k_lines.push("pod-$k Running 1/1")
+        }
+        k += 1u64
+    }
+    let k_args: [str] = ["get", "pods"]
+    let k_res = filter_kubectl(k_args, std.text.join(k_lines, "\n"), 0, .None)
+    assert k_res is .Some(_)
+    if k_res is .Some((name, text)) {
+        assert name == "kubectl"
+        assert text.contains("CrashLoopBackOff")
+    }
+
+    let aws_args: [str] = ["s3", "ls"]
+    let aws_res = filter_aws(aws_args, "bucket-a\n\n\nbucket-b\n", 0, .None)
+    assert aws_res is .Some(_)
+    if aws_res is .Some((name, text)) {
+        assert name == "aws"
+        assert text == "bucket-a\n\nbucket-b"
+    }
+}
+
+test "python filters handle pytest, pip, ruff, and mypy" {
+    let pytest_raw = "tests/test_ok.py::test_alpha PASSED\n=== ERRORS ===\n___ ERROR collecting tests/test_broken.py ___\nImportError while importing test module 'tests/test_broken.py'.\nE   ModuleNotFoundError: No module named 'missing_pkg'\n=== short test summary info ===\nERROR tests/test_broken.py\n=== 1 passed, 1 error in 0.14s ==="
+    let p_res = filter_pytest(pytest_raw, 2)
+    assert p_res is .Some(_)
+    if p_res is .Some((name, out)) {
+        assert name == "pytest"
+        assert !out.contains("test_alpha PASSED")
+        assert out.contains("=== ERRORS ===")
+        assert out.contains("ModuleNotFoundError: No module named 'missing_pkg'")
+        assert out.contains("ERROR tests/test_broken.py")
+    }
+
+    let lint_raw = "C:\\repo\\app.py:12:5: E501 Line too long (95 > 88)\nC:\\repo\\app.py:18:1: F401 `sys` imported but unused\nF401 [*] `os` imported but unused\n --> C:\\repo\\utils.py:3:8\n  |\n3 | import os\n  |        ^^\n  |\nhelp: Remove unused import: `os`\n\nFound 3 errors."
+    let l_res = filter_python_lint(lint_raw)
+    assert l_res is .Some(_)
+    if l_res is .Some((name, out)) {
+        assert name == "python_lint"
+        assert out.contains("C:\\repo\\app.py (2):")
+        assert out.contains("  12:5: E501 Line too long")
+        assert out.contains("C:\\repo\\utils.py (1):")
+        assert out.contains("  3:8: F401 [*] `os` imported but unused")
+        assert out.contains("Found 3 errors.")
+    }
+
+    let pip_raw = "Requirement already satisfied: click in /venv\nUsing cached foo.whl\nSuccessfully installed bar-1.0.0"
+    let pip_res = filter_pip(pip_raw, 0)
+    assert pip_res is .Some(_)
+    if pip_res is .Some((name, out)) {
+        assert name == "pip"
+        assert !out.contains("Requirement already satisfied")
+        assert out.contains("Successfully installed bar-1.0.0")
+        assert out.contains("2 already-satisfied/cached lines omitted")
+    }
+}
+
+test "filter_command_output routes fs, ops, python, empty, and generic commands" {
+    let empty_cmd: [str] = ["ls"]
+    let empty_res = filter_command_output(empty_cmd, "", "", 0)
+    assert empty_res.filter_name == "empty"
+    assert !empty_res.compressed
+
+    let ls_cmd: [str] = ["ls", "-la"]
+    let ls_res = filter_command_output(ls_cmd, "a.rs\na.rs\n\n\nb.rs\n", "", 0)
+    assert ls_res.filter_name == "listing"
+    assert ls_res.compressed
+
+    let py_cmd: [str] = ["C:\\venv\\Scripts\\pytest.exe", "-q"]
+    let py_res = filter_command_output(py_cmd, "t.py::ok PASSED\n=== FAILURES ===\nE   assert 1 == 2\n", "", 1)
+    assert py_res.filter_name == "pytest"
+    assert py_res.compressed
+
+    let unk_cmd: [str] = ["custom-cli"]
+    let unk_res = filter_command_output(unk_cmd, "hello\n\n\nworld\n", "", 0)
+    assert unk_res.filter_name == "generic"
+    assert unk_res.compressed
+}

@@ -1,0 +1,1142 @@
+namespace kite_ctx.core.cmd_filters_lang
+
+// Git output filters + shared pure helpers for kite_ctx.core.cmd_filters_lang.
+// 100% pure (caps: []). Uses `ansi` and `std.text` / `std.bytes`.
+
+pub struct LangFilterHit {
+    pub text: str
+    pub filter_name: str
+    pub compressed: bool
+}
+
+// ---------------------------------------------------------------------------
+// Shared pure helpers (visible to sibling files in kite_ctx.core.cmd_filters_lang)
+// ---------------------------------------------------------------------------
+
+pub fn strip_ansi_str(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let pending = ansi.Pending.None
+    ansi.strip_into(input, mut pending, ansi.Strip.All, mut out)
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => input.clone()
+    }
+}
+
+priv fn make_lang_hit(raw: str, filtered: str, name: str) -> LangFilterHit {
+    let is_smaller = filtered.len() < raw.len()
+    let final_text = if filtered.len() <= raw.len() { filtered } else { raw.clone() }
+    LangFilterHit {
+        text: final_text
+        filter_name: name.clone()
+        compressed: is_smaller
+    }
+}
+
+priv fn strip_pfx(s: str, prefix: str) -> Option<str> {
+    try {
+        let rest = std.text.strip_prefix(s, prefix)?
+        .Some(rest)
+    } catch {
+        NotFound => .None
+    }
+}
+
+priv fn strip_sfx(s: str, suffix: str) -> Option<str> {
+    try {
+        let rest = std.text.strip_suffix(s, suffix)?
+        .Some(rest)
+    } catch {
+        NotFound => .None
+    }
+}
+
+priv fn find_pos(s: str, needle: str) -> Option<u64> {
+    try {
+        let idx = std.text.find(s, needle)?
+        .Some(idx)
+    } catch {
+        NotFound => .None
+    }
+}
+
+priv fn rfind_pos(s: str, needle: str) -> Option<u64> {
+    try {
+        let idx = std.text.rfind(s, needle)?
+        .Some(idx)
+    } catch {
+        NotFound => .None
+    }
+}
+
+priv fn split_once_str(s: str, sep: str) -> Option<(str, str)> {
+    match find_pos(s, sep) {
+        .Some(idx) => {
+            let lhs: view str = s[0u64..idx]
+            let rhs: view str = s[idx + sep.len()..s.len()]
+            .Some((lhs.to_owned(), rhs.to_owned()))
+        }
+        .None => .None
+    }
+}
+
+priv fn rsplit_once_str(s: str, sep: str) -> Option<(str, str)> {
+    match rfind_pos(s, sep) {
+        .Some(idx) => {
+            let lhs: view str = s[0u64..idx]
+            let rhs: view str = s[idx + sep.len()..s.len()]
+            .Some((lhs.to_owned(), rhs.to_owned()))
+        }
+        .None => .None
+    }
+}
+
+priv fn split_lines_vec(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line: view str = text[start..end]
+        lines.push(line.to_owned())
+    }
+    lines
+}
+
+priv fn split_n_space(s: str, max_parts: u64) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n && parts.len() + 1u64 < max_parts {
+        if s.byte(i) == ' ' {
+            let seg: view str = s[start..i]
+            parts.push(seg.to_owned())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let tail: view str = s[start..n]
+    parts.push(tail.to_owned())
+    parts
+}
+
+priv fn is_ascii_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if !is_ascii_digit_byte(s.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_all_byte(s: str, target: u8) -> bool {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if s.byte(i) != target {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn trim_start_ascii(s: str) -> str {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    let v: view str = s[i..n]
+    v.to_owned()
+}
+
+priv fn trim_end_ascii(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    let v: view str = s[0u64..end]
+    v.to_owned()
+}
+
+priv fn first_word(s: str) -> str {
+    let t = trim_start_ascii(s)
+    let i: u64 = 0u64
+    let n = t.len()
+    while i < n {
+        let b = t.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            break
+        }
+        i += 1u64
+    }
+    let v: view str = t[0u64..i]
+    v.to_owned()
+}
+
+priv fn last_word(s: str) -> str {
+    let t = trim_end_ascii(s)
+    let i = t.len()
+    while i > 0u64 {
+        let b = t.byte(i - 1u64)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            break
+        }
+        i -= 1u64
+    }
+    let v: view str = t[i..t.len()]
+    v.to_owned()
+}
+
+priv fn u64_to_str(n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    b.push_u64(n)
+    try {
+        std.bytes.Bytes.into_str(move b)?
+    } catch {
+        std.Malformed { .. } => "0"
+    }
+}
+
+priv fn char_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n {
+        let dec = std.text.decode_char(s, at)
+        at += dec.len
+        count += 1u64
+    }
+    count
+}
+
+priv fn take_chars(s: str, max_chars: u64) -> str {
+    if max_chars == 0u64 || s.is_empty() {
+        return ""
+    }
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n && count < max_chars {
+        let dec = std.text.decode_char(s, at)
+        at += dec.len
+        count += 1u64
+    }
+    let v: view str = s[0u64..at]
+    v.to_owned()
+}
+
+priv fn take_tail_chars(s: str, max_chars: u64) -> str {
+    let total = char_count(s)
+    if total <= max_chars {
+        return s.clone()
+    }
+    let skip = total - max_chars
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n && count < skip {
+        let dec = std.text.decode_char(s, at)
+        at += dec.len
+        count += 1u64
+    }
+    let v: view str = s[at..n]
+    v.to_owned()
+}
+
+priv fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn join_slice(items: Vec<str>, start: u64, end: u64, sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = start
+    while i < end && i < items.len() {
+        if i > start {
+            out.push_str(sep)
+        }
+        out.push_str(items[i])
+        i += 1u64
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+priv fn resolve_subcommand_index_lang(args: Vec<str>, value_flags: Vec<str>, skip_plus_prefix: bool) -> Option<u64> {
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let arg = args[i]
+        if arg == "--" {
+            if i + 1u64 < n {
+                return .Some(i + 1u64)
+            }
+            return .None
+        }
+        if vec_contains_str(value_flags, arg) {
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("-") || (skip_plus_prefix && arg.starts_with("+")) {
+            i += 1u64
+            continue
+        }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn spill_tail_preserving_lang(body: str, max_body_chars: u64, label: str) -> str {
+    let total_chars = char_count(body)
+    if total_chars <= max_body_chars {
+        return body.clone()
+    }
+    let head_budget = (max_body_chars * 45u64) / 100u64
+    let tail_budget = (max_body_chars * 45u64) / 100u64
+    let head = take_chars(body, head_budget)
+    let tail = take_tail_chars(body, tail_budget)
+
+    let mid_start = head.len()
+    let mid_view: view str = body[mid_start..body.len()]
+    let mid_lines = split_lines_vec(mid_view.to_owned())
+
+    let errors: Vec<str> = []
+    let seen = Set.new<str>()
+    let i: u64 = 0u64
+    while i < mid_lines.len() && errors.len() < 12u64 {
+        let t = mid_lines[i].trim()
+        let lower = ascii_lower_str(t)
+        let is_sig = lower.contains("error") || lower.contains("fail") || lower.contains("panic") || lower.contains("assertion")
+        if !t.is_empty() && is_sig && !tail.contains(t) {
+            if seen.insert(t.clone()) {
+                errors.push(take_chars(t, 240u64))
+            }
+        }
+        i += 1u64
+    }
+
+    let out = trim_end_ascii(head)
+    if !errors.is_empty() {
+        out.push("\n... [key error/failure signals] ...\n")
+        out.push(std.text.join(errors, "\n"))
+    }
+    out.push("\n... [middle ${label} output omitted]")
+    let tail_trimmed = trim_start_ascii(tail)
+    if !tail_trimmed.is_empty() {
+        out.push("\n")
+        out.push(tail_trimmed)
+    }
+    out
+}
+
+priv fn diff_strip_index_lang(text: str) -> str {
+    let lines = split_lines_vec(text)
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        let is_idx = line.starts_with("index ") && line.contains("..") && !line.starts_with("index: ")
+        if !is_idx {
+            out.push(line.clone())
+        }
+        i += 1u64
+    }
+    std.text.join(out, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Git filters
+// ---------------------------------------------------------------------------
+
+priv fn git_value_flags() -> Vec<str> {
+    ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--exec-path", "--config-env"]
+}
+
+pub fn filter_git(args: Vec<str>, output: str, _exit_code: i32) -> Option<LangFilterHit> {
+    let clean = strip_ansi_str(output)
+    let .Some(idx) = resolve_subcommand_index_lang(args, git_value_flags(), false) else {
+        return .None
+    }
+    let sub = ascii_lower_str(args[idx])
+    match sub {
+        "status" => .Some(make_lang_hit(clean, compact_git_status(clean), "git_status"))
+        "diff" => .Some(make_lang_hit(clean, compact_git_diff(clean), "git_diff"))
+        "show" => {
+            if clean.contains("diff --git ") || clean.contains("diff --cc ") || clean.contains("diff --combined ") {
+                .Some(make_lang_hit(clean, compact_git_diff(clean), "git_show"))
+            } else {
+                .None
+            }
+        }
+        "log" => .Some(make_lang_hit(clean, compact_git_log(clean), "git_log"))
+        "push" | "pull" | "fetch" => .Some(make_lang_hit(clean, compact_git_transfer(clean), "git_transfer"))
+        "branch" => .Some(make_lang_hit(clean, compact_git_branch(clean), "git_branch"))
+        _ => .None
+    }
+}
+
+priv fn compact_git_status(output: str) -> str {
+    let branch: Option<str> = .None
+    let staged: Vec<str> = []
+    let modified: Vec<str> = []
+    let untracked: Vec<str> = []
+
+    // 0 = none, 1 = staged, 2 = unstaged, 3 = untracked
+    let section: u8 = 0u8
+    let verbose_mode = output.contains("Changes to be committed")
+        || output.contains("Changes not staged")
+        || output.contains("Untracked files")
+        || output.contains("On branch ")
+        || output.contains("nothing to commit")
+
+    let lines = split_lines_vec(output)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let raw = lines[i]
+        i += 1u64
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("(use \"git ") {
+            continue
+        }
+        if strip_pfx(line, "On branch ") is .Some(rest) {
+            branch = .Some(rest)
+            continue
+        }
+        if strip_pfx(line, "## ") is .Some(rest) {
+            let b = match split_once_str(rest, "...") {
+                .Some((head, _)) => head.trim()
+                .None => rest.trim()
+            }
+            branch = .Some(b)
+            continue
+        }
+        if strip_pfx(line, "# branch.head ") is .Some(rest) {
+            branch = .Some(rest.trim())
+            continue
+        }
+        if line.starts_with("# ") {
+            continue
+        }
+        if line.starts_with("HEAD detached") {
+            branch = .Some(line)
+            continue
+        }
+        if line.starts_with("Changes to be committed") {
+            section = 1u8
+            continue
+        }
+        if line.starts_with("Changes not staged") || line.starts_with("Unmerged paths") {
+            section = 2u8
+            continue
+        }
+        if line.starts_with("Untracked files") {
+            section = 3u8
+            continue
+        }
+        if line.starts_with("nothing to commit") || line.starts_with("no changes added") {
+            continue
+        }
+
+        if !verbose_mode {
+            if strip_pfx(raw, "? ") is .Some(rest) {
+                untracked.push(rest.trim())
+                continue
+            }
+            if raw.starts_with("! ") {
+                continue
+            }
+            if raw.starts_with("1 ") {
+                let fields = split_n_space(raw, 9u64)
+                if fields.len() == 9u64 && fields[1u64].len() == 2u64 {
+                    let xy = fields[1u64]
+                    let x = xy.byte(0u64)
+                    let y = xy.byte(1u64)
+                    let path = fields[8u64].trim()
+                    if x != '.' && x != '?' {
+                        let code: view str = xy[0u64..1u64]
+                        staged.push("${code} ${path}")
+                    }
+                    if y != '.' && y != '?' {
+                        let code: view str = xy[1u64..2u64]
+                        modified.push("${code} ${path}")
+                    }
+                    continue
+                }
+            }
+            if raw.starts_with("2 ") {
+                let fields = split_n_space(raw, 10u64)
+                if fields.len() == 10u64 && fields[1u64].len() == 2u64 {
+                    let xy = fields[1u64]
+                    let x = xy.byte(0u64)
+                    let y = xy.byte(1u64)
+                    let path_part = fields[9u64].trim()
+                    let display_path = match split_once_str(path_part, "\t") {
+                        .Some((new_p, orig_p)) => "${orig_p} -> ${new_p}"
+                        .None => path_part
+                    }
+                    if x != '.' && x != '?' {
+                        let code: view str = xy[0u64..1u64]
+                        staged.push("${code} ${display_path}")
+                    }
+                    if y != '.' && y != '?' {
+                        let code: view str = xy[1u64..2u64]
+                        modified.push("${code} ${display_path}")
+                    }
+                    continue
+                }
+            }
+            if raw.starts_with("u ") {
+                let fields = split_n_space(raw, 11u64)
+                if fields.len() == 11u64 && fields[1u64].len() == 2u64 {
+                    let xy = fields[1u64]
+                    let path = fields[10u64].trim()
+                    modified.push("${xy} ${path}")
+                    continue
+                }
+            }
+            if raw.len() >= 4u64 && raw.byte(2u64) == ' ' {
+                let x = raw.byte(0u64)
+                let y = raw.byte(1u64)
+                let p_view: view str = raw[3u64..raw.len()]
+                let path = p_view.trim()
+                if x == '?' && y == '?' {
+                    untracked.push(path)
+                    continue
+                }
+                if x != ' ' && x != '?' {
+                    let code: view str = raw[0u64..1u64]
+                    staged.push("${code} ${path}")
+                }
+                if y != ' ' && y != '?' {
+                    let code: view str = raw[1u64..2u64]
+                    modified.push("${code} ${path}")
+                }
+                continue
+            }
+        }
+
+        if section == 1u8 {
+            staged.push(compact_status_entry(line))
+        } else if section == 2u8 {
+            modified.push(compact_status_entry(line))
+        } else if section == 3u8 {
+            untracked.push(line)
+        } else if !line.starts_with("Your branch") {
+            modified.push(line)
+        }
+    }
+
+    let total_entries = staged.len() + modified.len() + untracked.len()
+    if total_entries == 0u64 {
+        if branch is .Some(b) {
+            return "${b}: clean"
+        }
+        return output.trim()
+    }
+
+    let out: Vec<str> = []
+    if branch is .Some(b) {
+        out.push("branch: ${b}")
+    }
+
+    if total_entries <= 25u64 {
+        if !staged.is_empty() {
+            let n = u64_to_str(staged.len())
+            let body = std.text.join(staged, ", ")
+            out.push("staged (${n}): ${body}")
+        }
+        if !modified.is_empty() {
+            let n = u64_to_str(modified.len())
+            let body = std.text.join(modified, ", ")
+            out.push("modified (${n}): ${body}")
+        }
+        if !untracked.is_empty() {
+            let n = u64_to_str(untracked.len())
+            let body = std.text.join(untracked, ", ")
+            out.push("untracked (${n}): ${body}")
+        }
+        return std.text.join(out, "\n")
+    }
+
+    let cap: u64 = if total_entries > 80u64 { 10u64 } else { 1000000u64 }
+    if !staged.is_empty() {
+        push_grouped_status_section("staged", staged, cap, mut out)
+    }
+    if !modified.is_empty() {
+        push_grouped_status_section("modified", modified, cap, mut out)
+    }
+    if !untracked.is_empty() {
+        push_grouped_status_section("untracked", untracked, cap, mut out)
+    }
+
+    let rendered = std.text.join(out, "\n")
+    if total_entries > 80u64 {
+        let total_s = u64_to_str(total_entries)
+        rendered.push("\n... [full status (${total_s} files) truncated per dir]")
+    }
+    rendered
+}
+
+priv fn push_grouped_status_section(label: str, items: Vec<str>, cap_per_dir: u64, mut out: Vec<str>) {
+    let count_s = u64_to_str(items.len())
+    out.push("${label} (${count_s}):")
+
+    let dir_keys: Vec<str> = []
+    let dir_lists: Vec<Vec<str>> = []
+    let dir_idx = Map.new<str, u64>()
+
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item = items[i]
+        i += 1u64
+        let (prefix, path_part) = split_status_prefix(item)
+        let norm = path_part.replace("\\", "/")
+        let (dir_key, base) = match rfind_pos(norm, "/") {
+            .Some(cut) => {
+                let d: view str = norm[0u64..cut + 1u64]
+                let b: view str = norm[cut + 1u64..norm.len()]
+                (d.to_owned(), b.to_owned())
+            }
+            .None => ("./", norm)
+        }
+        let entry_label = if prefix.is_empty() { base } else { "${prefix} ${base}" }
+        match dir_idx.get_view_str(dir_key) {
+            .Some(idx) => {
+                let list = dir_lists[idx].clone()
+                list.push(move entry_label)
+                dir_lists[idx] = move list
+            }
+            .None => {
+                let idx = dir_keys.len()
+                dir_idx.insert(dir_key.clone(), idx)
+                dir_keys.push(dir_key)
+                let fresh: Vec<str> = [entry_label]
+                dir_lists.push(move fresh)
+            }
+        }
+    }
+
+    let d: u64 = 0u64
+    while d < dir_keys.len() {
+        let dir = dir_keys[d]
+        let names = dir_lists[d]
+        let n = names.len()
+        let n_s = u64_to_str(n)
+        if n > cap_per_dir {
+            let head = join_slice(names, 0u64, cap_per_dir, ", ")
+            let rem = u64_to_str(n - cap_per_dir)
+            out.push("  ${dir} (${n_s}): ${head}, ... (+${rem} more)")
+        } else {
+            let body = std.text.join(names, ", ")
+            out.push("  ${dir} (${n_s}): ${body}")
+        }
+        d += 1u64
+    }
+}
+
+priv fn split_status_prefix(item: str) -> (str, str) {
+    if item.len() >= 3u64 && item.byte(1u64) == ' ' {
+        let p: view str = item[0u64..1u64]
+        let r: view str = item[2u64..item.len()]
+        return (p.to_owned(), r.trim())
+    }
+    if item.len() >= 4u64 && item.byte(2u64) == ' ' {
+        let p: view str = item[0u64..2u64]
+        let r: view str = item[3u64..item.len()]
+        return (p.to_owned(), r.trim())
+    }
+    ("", item.trim())
+}
+
+priv fn compact_status_entry(line: str) -> str {
+    let pairs: Vec<(str, str)> = [
+        ("modified:", "M"),
+        ("new file:", "A"),
+        ("deleted:", "D"),
+        ("renamed:", "R"),
+        ("copied:", "C"),
+        ("typechange:", "T"),
+        ("both modified:", "UU"),
+        ("both added:", "AA"),
+        ("both deleted:", "DD"),
+        ("added by us:", "AU"),
+        ("added by them:", "UA"),
+        ("deleted by us:", "DU"),
+        ("deleted by them:", "UD")
+    ]
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let (prefix, code) = pairs[i]
+        if strip_pfx(line, prefix) is .Some(rest) {
+            let t = rest.trim()
+            return "${code} ${t}"
+        }
+        i += 1u64
+    }
+    line.clone()
+}
+
+priv struct DiffSection {
+    header: str
+    path: str
+    adds: u64
+    dels: u64
+    line_count: u64
+    body: str
+}
+
+priv struct ParsedDiff {
+    preamble: str
+    files: Vec<DiffSection>
+}
+
+priv fn compact_git_diff(output: str) -> str {
+    let stripped = diff_strip_index_lang(output)
+    let parsed = parse_diff_sections(stripped)
+    if parsed.files.is_empty() {
+        return stripped
+    }
+
+    let has_generated = false
+    let i: u64 = 0u64
+    while i < parsed.files.len() {
+        if is_lock_or_generated_path(parsed.files[i].path) {
+            has_generated = true
+            break
+        }
+        i += 1u64
+    }
+
+    let stripped_lines = split_lines_vec(stripped)
+    if !has_generated && stripped_lines.len() <= 160u64 && stripped.len() <= 8000u64 {
+        return stripped
+    }
+
+    let folded_parts: Vec<str> = []
+    if !parsed.preamble.trim().is_empty() {
+        folded_parts.push(trim_end_ascii(parsed.preamble))
+    }
+    let j: u64 = 0u64
+    while j < parsed.files.len() {
+        let sec = parsed.files[j]
+        if is_lock_or_generated_path(sec.path) && sec.line_count > 12u64 {
+            let adds_s = u64_to_str(sec.adds)
+            let dels_s = u64_to_str(sec.dels)
+            folded_parts.push("${sec.header}\n[folded generated/lockfile diff: +${adds_s}/-${dels_s} lines]")
+        } else {
+            folded_parts.push(trim_end_ascii(sec.body))
+        }
+        j += 1u64
+    }
+
+    let folded = std.text.join(folded_parts, "\n")
+    let folded_lines = split_lines_vec(folded)
+    if folded_lines.len() <= 220u64 && folded.len() <= 9500u64 {
+        return folded
+    }
+
+    let total_adds: u64 = 0u64
+    let total_dels: u64 = 0u64
+    let k: u64 = 0u64
+    while k < parsed.files.len() {
+        total_adds += parsed.files[k].adds
+        total_dels += parsed.files[k].dels
+        k += 1u64
+    }
+
+    let out: Vec<str> = []
+    if !parsed.preamble.trim().is_empty() {
+        out.push(trim_end_ascii(parsed.preamble))
+    }
+    let fc_s = u64_to_str(parsed.files.len())
+    let ta_s = u64_to_str(total_adds)
+    let td_s = u64_to_str(total_dels)
+    out.push("[git diff: ${fc_s} files (+${ta_s}/-${td_s})]")
+
+    let s_idx: u64 = 0u64
+    while s_idx < parsed.files.len() && s_idx < 40u64 {
+        let sec = parsed.files[s_idx]
+        let a_s = u64_to_str(sec.adds)
+        let d_s = u64_to_str(sec.dels)
+        out.push("  ${sec.path} (+${a_s}/-${d_s})")
+        s_idx += 1u64
+    }
+    if parsed.files.len() > 40u64 {
+        let rem = u64_to_str(parsed.files.len() - 40u64)
+        out.push("  ... (+${rem} more files)")
+    }
+
+    let hunk_chars: u64 = 0u64
+    let included: u64 = 0u64
+    let h: u64 = 0u64
+    while h < parsed.files.len() {
+        let sec = parsed.files[h]
+        h += 1u64
+        if is_lock_or_generated_path(sec.path) {
+            continue
+        }
+        let body = trim_end_ascii(sec.body)
+        if hunk_chars + body.len() <= 5500u64 || included == 0u64 {
+            if body.len() > 5500u64 && included == 0u64 {
+                out.push(take_chars(body, 5500u64))
+                included += 1u64
+                break
+            }
+            hunk_chars += body.len()
+            out.push(body)
+            included += 1u64
+        } else {
+            break
+        }
+    }
+
+    let inc_s = u64_to_str(included)
+    let preview = std.text.join(out, "\n")
+    "${preview}\n... [diff truncated at ${fc_s} files — showing first ${inc_s} file hunks]"
+}
+
+priv fn parse_diff_header(line: str) -> Option<str> {
+    if strip_pfx(line, "diff --git ") is .Some(rest) {
+        return .Some(extract_diff_path(rest))
+    }
+    if strip_pfx(line, "diff --cc ") is .Some(rest) {
+        return .Some(trim_ab_prefix(rest.trim()))
+    }
+    if strip_pfx(line, "diff --combined ") is .Some(rest) {
+        return .Some(trim_ab_prefix(rest.trim()))
+    }
+    .None
+}
+
+priv fn trim_ab_prefix(s: str) -> str {
+    let cur = s.clone()
+    while strip_pfx(cur, "a/") is .Some(rest) {
+        cur = rest
+    }
+    while strip_pfx(cur, "b/") is .Some(rest) {
+        cur = rest
+    }
+    cur
+}
+
+priv fn extract_diff_path(header_rest: str) -> str {
+    if rsplit_once_str(header_rest, " b/") is .Some((_, b_part)) {
+        return b_part.trim()
+    }
+    let last = last_word(header_rest)
+    if last.is_empty() {
+        return "unknown"
+    }
+    trim_ab_prefix(last)
+}
+
+priv fn parse_diff_sections(text: str) -> ParsedDiff {
+    let preamble = std.bytes.Bytes.new()
+    let files: Vec<DiffSection> = []
+    let current_lines: Vec<str> = []
+    let current_header = ""
+    let current_path = ""
+
+    let lines = split_lines_vec(text)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1u64
+        match parse_diff_header(line) {
+            .Some(path) => {
+                flush_diff_section(mut current_lines, current_header, current_path, mut files)
+                current_header = line.clone()
+                current_path = path
+                current_lines.push(line)
+            }
+            .None => {
+                if current_lines.is_empty() && files.is_empty() {
+                    preamble.push_str(line)
+                    preamble.push_str("\n")
+                } else {
+                    current_lines.push(line)
+                }
+            }
+        }
+    }
+    flush_diff_section(mut current_lines, current_header, current_path, mut files)
+
+    let pre_str = try {
+        std.bytes.Bytes.into_str(move preamble)?
+    } catch {
+        std.Malformed { .. } => ""
+    }
+    ParsedDiff {
+        preamble: pre_str
+        files: move files
+    }
+}
+
+priv fn flush_diff_section(mut lines: Vec<str>, header: str, path: str, mut out: Vec<DiffSection>) {
+    if lines.is_empty() {
+        return
+    }
+    let adds: u64 = 0u64
+    let dels: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let l = lines[i]
+        if l.starts_with("+") && !l.starts_with("+++ ") {
+            adds += 1u64
+        } else if l.starts_with("-") && !l.starts_with("--- ") {
+            dels += 1u64
+        }
+        i += 1u64
+    }
+    let lc = lines.len()
+    let body = std.text.join(lines, "\n")
+    out.push(DiffSection {
+        header: header.clone()
+        path: path.clone()
+        adds: adds
+        dels: dels
+        line_count: lc
+        body: body
+    })
+    lines.clear()
+}
+
+priv fn is_lock_or_generated_path(path: str) -> bool {
+    let lower = ascii_lower_str(path).replace("\\", "/")
+    let file_name = match rfind_pos(lower, "/") {
+        .Some(cut) => {
+            let v: view str = lower[cut + 1u64..lower.len()]
+            v.to_owned()
+        }
+        .None => lower.clone()
+    }
+    let is_lock = match file_name {
+        "package-lock.json" | "cargo.lock" | "yarn.lock" | "pnpm-lock.yaml" | "bun.lock" | "bun.lockb" | "composer.lock" | "poetry.lock" | "gemfile.lock" => true
+        _ => false
+    }
+    is_lock
+        || lower.ends_with(".min.js")
+        || lower.ends_with(".min.css")
+        || lower.ends_with(".map")
+        || lower.starts_with("dist/")
+        || lower.contains("/dist/")
+}
+
+priv fn compact_git_log(output: str) -> str {
+    if !output.contains("commit ") {
+        return output.clone()
+    }
+    let entries: Vec<str> = []
+    let sha = ""
+    let author = ""
+    let subject = ""
+    let body: Vec<str> = []
+    let omitted_body: u64 = 0u64
+
+    let lines = split_lines_vec(output)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1u64
+        if strip_pfx(line, "commit ") is .Some(rest) {
+            flush_log_entry(mut entries, sha, author, subject, mut body, omitted_body)
+            sha = first_word(rest)
+            author = ""
+            subject = ""
+            omitted_body = 0u64
+        } else if strip_pfx(line, "Author:") is .Some(rest) {
+            author = match split_once_str(rest, "<") {
+                .Some((name, _)) => name.trim()
+                .None => rest.trim()
+            }
+        } else if line.starts_with("Date:")
+            || line.starts_with("Merge:")
+            || line.starts_with("AuthorDate:")
+            || line.starts_with("Commit:")
+            || line.starts_with("CommitDate:")
+        {
+            continue
+        } else if !line.trim().is_empty() && !sha.is_empty() {
+            if subject.is_empty() {
+                subject = line.trim()
+            } else if body.len() < 5u64 {
+                body.push(line.trim())
+            } else {
+                omitted_body += 1u64
+            }
+        }
+    }
+    flush_log_entry(mut entries, sha, author, subject, mut body, omitted_body)
+
+    if entries.is_empty() {
+        output.clone()
+    } else {
+        std.text.join(entries, "\n")
+    }
+}
+
+priv fn flush_log_entry(
+    mut entries: Vec<str>,
+    sha: str,
+    author: str,
+    subject: str,
+    mut body: Vec<str>,
+    omitted_body: u64
+) {
+    if sha.is_empty() {
+        return
+    }
+    let short = take_chars(sha, 7u64)
+    let subj = subject.trim()
+    if author.is_empty() {
+        entries.push("${short} ${subj}")
+    } else {
+        let auth = author.trim()
+        entries.push("${short} ${subj} (${auth})")
+    }
+    let i: u64 = 0u64
+    while i < body.len() {
+        let b = body[i]
+        entries.push("  ${b}")
+        i += 1u64
+    }
+    if omitted_body > 0u64 {
+        let om_s = u64_to_str(omitted_body)
+        entries.push("  ... (+${om_s} more lines)")
+    }
+    body.clear()
+}
+
+priv fn compact_git_transfer(output: str) -> str {
+    let kept: Vec<str> = []
+    let lines = split_lines_vec(output)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let raw = lines[i]
+        i += 1u64
+        let t = raw.trim()
+        if t.is_empty() {
+            continue
+        }
+        let is_noise = t.starts_with("Enumerating objects:")
+            || t.starts_with("Counting objects:")
+            || t.starts_with("Compressing objects:")
+            || t.starts_with("Writing objects:")
+            || t.starts_with("Receiving objects:")
+            || t.starts_with("Resolving deltas:")
+            || t.starts_with("remote: Counting objects:")
+            || t.starts_with("remote: Compressing objects:")
+            || t.starts_with("remote: Enumerating objects:")
+            || t.starts_with("remote: Total ")
+            || t.starts_with("remote: Resolving deltas:")
+        if !is_noise {
+            kept.push(t)
+        }
+    }
+    if kept.is_empty() {
+        output.trim()
+    } else {
+        std.text.join(kept, "\n")
+    }
+}
+
+priv fn compact_git_branch(output: str) -> str {
+    let current = ""
+    let worktrees: Vec<str> = []
+    let others: Vec<str> = []
+    let lines = split_lines_vec(output)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let t = lines[i].trim()
+        i += 1u64
+        if t.is_empty() {
+            continue
+        }
+        if t.starts_with("* ") {
+            current = t
+        } else if t.starts_with("+ ") {
+            worktrees.push(t)
+        } else {
+            others.push(t)
+        }
+    }
+    let total = others.len() + worktrees.len() + (if current.is_empty() { 0u64 } else { 1u64 })
+    if total == 0u64 {
+        return output.trim()
+    }
+    let out: Vec<str> = []
+    if !current.is_empty() {
+        out.push(current)
+    }
+    let w: u64 = 0u64
+    while w < worktrees.len() {
+        out.push(worktrees[w].clone())
+        w += 1u64
+    }
+    let cap: u64 = 30u64
+    let shown = if others.len() < cap { others.len() } else { cap }
+    let o: u64 = 0u64
+    while o < shown {
+        out.push(others[o].clone())
+        o += 1u64
+    }
+    if others.len() > cap {
+        let rem = u64_to_str(others.len() - cap)
+        out.push("... (+${rem} more branches)")
+    }
+    std.text.join(out, "\n")
+}

@@ -1,0 +1,140 @@
+namespace kite_ctx.core.compaction
+
+/// Minimal message projection used to plan closed-round reasoning drops.
+/// Mirrors Rust `kite_ctx::reasoning_drop::ReasoningMessageView`.
+@derive(Eq, Show, std.Json)
+pub struct ReasoningMessageView {
+    pub id: str
+    pub role: str
+    pub is_reasoning: bool
+    pub is_tool_call: bool
+    pub is_tool_result: bool
+    pub tool_call_id: Option<str> = .None
+    pub text_len: u64
+}
+
+/// Configuration for closed-round reasoning drop.
+/// Mirrors Rust `kite_ctx::reasoning_drop::ReasoningDropConfig`.
+@derive(Eq, Show, std.Json)
+pub struct ReasoningDropConfig {
+    pub enabled: bool
+    pub threshold_chars: u64
+    pub tail: bool
+    pub strict_echo: bool
+}
+
+pub fn ReasoningDropConfig.default() -> ReasoningDropConfig {
+    ReasoningDropConfig {
+        enabled: true
+        threshold_chars: 2048u64
+        tail: false
+        strict_echo: false
+    }
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Collect the contiguous `is_reasoning` run immediately preceding `anchor_idx`,
+/// skipping any trailing non-reasoning assistant text messages between the run
+/// and `anchor_idx`. If total reasoning chars exceed `threshold_chars`, insert
+/// all IDs from that run into `drops`.
+priv fn collect_preceding_reasoning_run(
+    messages: [ReasoningMessageView],
+    anchor_idx: u64,
+    threshold_chars: u64,
+    mut drops: Set<str>,
+) {
+    if anchor_idx == 0u64 {
+        return
+    }
+
+    let idx: u64 = anchor_idx
+    // Phase 1: skip non-reasoning assistant text messages directly before anchor.
+    while idx > 0u64 {
+        let prev = messages[idx - 1u64]
+        if prev.role == "assistant" && !prev.is_reasoning && !prev.is_tool_call && !prev.is_tool_result {
+            idx -= 1u64
+        } else {
+            break
+        }
+    }
+
+    // Phase 2: collect contiguous `is_reasoning` run.
+    let run_ids: Vec<str> = []
+    let total_chars: u64 = 0u64
+    while idx > 0u64 {
+        let prev = messages[idx - 1u64]
+        if prev.is_reasoning {
+            run_ids.push(prev.id.clone())
+            total_chars = saturating_add_u64(total_chars, prev.text_len)
+            idx -= 1u64
+        } else {
+            break
+        }
+    }
+
+    if !run_ids.is_empty() && total_chars > threshold_chars {
+        let i: u64 = 0u64
+        while i < run_ids.len() {
+            let _ = drops.insert(run_ids[i].clone())
+            i += 1u64
+        }
+    }
+}
+
+/// Plan reasoning/thinking message IDs eligible for omission from closed rounds.
+/// Mirrors Rust `kite_ctx::reasoning_drop::plan_closed_round_reasoning_drops`.
+pub fn plan_closed_round_reasoning_drops(
+    messages: [ReasoningMessageView],
+    config: ReasoningDropConfig,
+) -> Set<str> {
+    let drops: Set<str> = Set.new<str>()
+    if !config.enabled || config.strict_echo || messages.is_empty() {
+        return drops
+    }
+
+    let first_result_idx: Map<str, u64> = Map.new<str, u64>()
+    let idx: u64 = 0u64
+    while idx < messages.len() {
+        let msg = messages[idx]
+        if msg.is_tool_result {
+            if msg.tool_call_id is .Some(cid) {
+                if !first_result_idx.contains(cid) {
+                    first_result_idx.insert(cid.clone(), idx)
+                }
+            }
+        }
+        idx += 1u64
+    }
+
+    let last_idx = messages.len() - 1u64
+    let i: u64 = 0u64
+    while i < messages.len() {
+        let msg = messages[i]
+        let is_closed_tool_round = false
+        if msg.is_tool_call {
+            if msg.tool_call_id is .Some(cid) {
+                if first_result_idx.get_view_str(cid) is .Some(ri) {
+                    if ri > i && ri < last_idx {
+                        is_closed_tool_round = true
+                    }
+                }
+            }
+        }
+
+        let is_closed_assistant_tail = config.tail && i < last_idx && msg.role == "assistant" && !msg.is_reasoning && !msg.is_tool_call && !msg.is_tool_result
+
+        if is_closed_tool_round || is_closed_assistant_tail {
+            collect_preceding_reasoning_run(messages, i, config.threshold_chars, mut drops)
+        }
+        i += 1u64
+    }
+
+    drops
+}

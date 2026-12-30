@@ -1,0 +1,376 @@
+namespace kite_ctx.store.shared
+
+pub const DEFAULT_SHARED_TTL_SECS: i64 = 3600i64
+
+/// Hierarchical scope controlling cross-session and inter-agent visibility.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ContextScope {
+    User
+    Project
+    Session
+    Agent
+    Turn
+}
+
+pub fn ContextScope.parse(raw: str) -> ContextScope fails { kite_ctx.core.CtxError } {
+    let norm = std.text.ascii_lower_str(raw.trim())
+    match norm {
+        "user" => .User
+        "project" => .Project
+        "session" => .Session
+        "agent" => .Agent
+        "turn" => .Turn
+        _ => fail kite_ctx.core.CtxError.InvalidInput {
+            message: "invalid context scope '${norm}' (expected user|project|session|agent|turn)"
+        }
+    }
+}
+
+pub fn ContextScope.as_str(s: ContextScope) -> str {
+    match s {
+        .User => "user"
+        .Project => "project"
+        .Session => "session"
+        .Agent => "agent"
+        .Turn => "turn"
+    }
+}
+
+/// Metadata + compressed content stored for inter-agent handoffs.
+@derive(Eq, Show, std.Json)
+pub struct SharedEntry {
+    pub scope: ContextScope
+    pub scope_id: str
+    pub key: str
+    pub source_agent: str
+    pub source_provider: str
+    pub compressed_text: str
+    pub ccr_hash: str
+    pub original_tokens: u64
+    pub compressed_tokens: u64
+    pub transforms: Vec<str>
+    pub tree_hash: Option<str>
+    pub created_at: i64
+    pub expires_at: i64
+}
+
+pub fn SharedEntry.savings_percent(e: SharedEntry) -> f64 {
+    if e.original_tokens == 0u64 {
+        return 0.0
+    }
+    let saved = if e.original_tokens > e.compressed_tokens {
+        e.original_tokens - e.compressed_tokens
+    } else {
+        0u64
+    }
+    (saved.to_f64() / e.original_tokens.to_f64()) * 100.0
+}
+
+/// Cached cross-session tool/command output invalidated by git tree or file hash.
+@derive(Eq, Show, std.Json)
+pub struct ToolCacheEntry {
+    pub cache_key: str
+    pub workspace_root: str
+    pub tree_hash: str
+    pub tool_name: str
+    pub compressed_output: str
+    pub ccr_hash: Option<str>
+    pub raw_tokens: u64
+    pub compressed_tokens: u64
+}
+
+priv fn opt_str_param(v: Option<str>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(s) => bsqlite.OwnedVal.text(s)
+        .None => bsqlite.OwnedVal.Null
+    }
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, r: u64, c: u64) -> str {
+    rows.rows[r].vals[c].as_str().unwrap_or("")
+}
+
+priv fn cell_opt_str(rows: bsqlite.RowSet, r: u64, c: u64) -> Option<str> {
+    rows.rows[r].vals[c].as_str()
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    rows.rows[r].vals[c].as_i64().unwrap_or(0i64)
+}
+
+priv fn cell_u64(rows: bsqlite.RowSet, r: u64, c: u64) -> u64 {
+    let v = cell_i64(rows, r, c)
+    if v < 0i64 { 0u64 } else { v.to_u64() }
+}
+
+priv fn decode_transforms(raw: str) -> Vec<str> {
+    std.json.decode<Vec<str>>(raw) catch { _ => [] }
+}
+
+/// Serialize a JSON value deterministically with lexicographically sorted object keys.
+pub fn canonical_json_string(value: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    write_canonical_json(value, mut out)
+    std.bytes.Bytes.into_str(move out) catch { _ => "" }
+}
+
+priv fn write_canonical_json(value: std.json.Value, mut out: std.bytes.Bytes) {
+    match value {
+        .Object { keys, values } => {
+            out.push_byte(123u8)
+            let n = keys.len()
+            let idxs: Vec<u64> = Vec.with_capacity<u64>(n)
+            let i: u64 = 0u64
+            while i < n {
+                idxs.push(i)
+                i += 1u64
+            }
+            idxs.sort_by { a, b => keys[a].cmp(keys[b]) }
+            let pos: u64 = 0u64
+            for idx in idxs {
+                if pos > 0u64 {
+                    out.push_byte(44u8)
+                }
+                let encoded_key = std.json.encode(keys[idx])
+                out.push_str(encoded_key)
+                out.push_byte(58u8)
+                write_canonical_json(values[idx], mut out)
+                pos += 1u64
+            }
+            out.push_byte(125u8)
+        }
+        .List { items } => {
+            out.push_byte(91u8)
+            let pos: u64 = 0u64
+            while pos < items.len() {
+                if pos > 0u64 {
+                    out.push_byte(44u8)
+                }
+                write_canonical_json(items[pos], mut out)
+                pos += 1u64
+            }
+            out.push_byte(93u8)
+        }
+        _ => {
+            out.push_str(value.encode())
+        }
+    }
+}
+
+/// Compute a deterministic SHA-256 hex digest over canonicalized JSON tool arguments.
+pub fn canonical_args_sha256(args: std.json.Value) -> str {
+    kite_ctx.core.sha256_hex(canonical_json_string(args))
+}
+
+priv fn tool_cache_key(workspace_root: str, tree_hash: str, tool_name: str, args_hash: str) -> str {
+    kite_ctx.core.sha256_hex("${workspace_root}|${tree_hash}|${tool_name}|${args_hash}")
+}
+
+priv fn shared_now_unix_secs() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+}
+
+/// Save a compressed inter-agent handoff entry under `(scope, scope_id, key)`.
+pub fn shared_put(
+    mut db: bsqlite.Database,
+    scope: ContextScope,
+    scope_id: str,
+    key: str,
+    source_agent: str,
+    source_provider: str,
+    compressed_text: str,
+    ccr_hash: str,
+    original_tokens: u64,
+    transforms: Vec<str>,
+    tree_hash: Option<str>,
+    ttl_secs: i64,
+) -> SharedEntry needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let eff_ttl = if ttl_secs < 1i64 { 1i64 } else { ttl_secs }
+    let compressed_tokens = kite_ctx.core.estimate_tokens(compressed_text)
+    let transforms_json = std.json.encode(transforms)
+    let now = shared_now_unix_secs()
+    let expires_at = now + eff_ttl
+
+    let del_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now)]
+    let _ = db.exec_params("DELETE FROM shared_entries WHERE expires_at <= ?1", del_params.view_of()) catch { e => fail kite_ctx.store.map_sql_err(e) }
+
+    let sql = "INSERT INTO shared_entries (scope, scope_id, key_name, source_agent, source_provider, compressed_text, ccr_hash, original_tokens, compressed_tokens, transforms_json, tree_hash, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) ON CONFLICT(scope, scope_id, key_name) DO UPDATE SET source_agent = excluded.source_agent, source_provider = excluded.source_provider, compressed_text = excluded.compressed_text, ccr_hash = excluded.ccr_hash, original_tokens = excluded.original_tokens, compressed_tokens = excluded.compressed_tokens, transforms_json = excluded.transforms_json, tree_hash = excluded.tree_hash, created_at = excluded.created_at, expires_at = excluded.expires_at"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(scope.as_str()),
+        bsqlite.OwnedVal.text(scope_id),
+        bsqlite.OwnedVal.text(key),
+        bsqlite.OwnedVal.text(source_agent),
+        bsqlite.OwnedVal.text(source_provider),
+        bsqlite.OwnedVal.text(compressed_text),
+        bsqlite.OwnedVal.text(ccr_hash),
+        bsqlite.OwnedVal.Int(original_tokens.to_i64()),
+        bsqlite.OwnedVal.Int(compressed_tokens.to_i64()),
+        bsqlite.OwnedVal.text(transforms_json),
+        opt_str_param(tree_hash.clone()),
+        bsqlite.OwnedVal.Int(now),
+        bsqlite.OwnedVal.Int(expires_at),
+    ]
+    let _ = db.exec_params(sql, params.view_of()) catch { e => fail kite_ctx.store.map_sql_err(e) }
+
+    SharedEntry {
+        scope: scope
+        scope_id: scope_id.clone()
+        key: key.clone()
+        source_agent: source_agent.clone()
+        source_provider: source_provider.clone()
+        compressed_text: compressed_text.clone()
+        ccr_hash: ccr_hash.clone()
+        original_tokens: original_tokens
+        compressed_tokens: compressed_tokens
+        transforms: transforms.clone()
+        tree_hash: tree_hash.clone()
+        created_at: now
+        expires_at: expires_at
+    }
+}
+
+/// Retrieve an unexpired inter-agent handoff entry for `(scope, scope_id, key)`.
+pub fn shared_get_entry(
+    mut db: bsqlite.Database,
+    scope: ContextScope,
+    scope_id: str,
+    key: str,
+) -> Option<SharedEntry> needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = shared_now_unix_secs()
+    let sql = "SELECT source_agent, source_provider, compressed_text, ccr_hash, original_tokens, compressed_tokens, transforms_json, tree_hash, created_at, expires_at FROM shared_entries WHERE scope = ?1 AND scope_id = ?2 AND key_name = ?3 AND expires_at > ?4"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(scope.as_str()),
+        bsqlite.OwnedVal.text(scope_id),
+        bsqlite.OwnedVal.text(key),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let rows = db.query_params(sql, params.view_of()) catch { e => fail kite_ctx.store.map_sql_err(e) }
+    if rows.is_empty() {
+        return .None
+    }
+    let transforms_raw = cell_str(rows, 0u64, 6u64)
+    .Some(SharedEntry {
+        scope: scope
+        scope_id: scope_id.clone()
+        key: key.clone()
+        source_agent: cell_str(rows, 0u64, 0u64)
+        source_provider: cell_str(rows, 0u64, 1u64)
+        compressed_text: cell_str(rows, 0u64, 2u64)
+        ccr_hash: cell_str(rows, 0u64, 3u64)
+        original_tokens: cell_u64(rows, 0u64, 4u64)
+        compressed_tokens: cell_u64(rows, 0u64, 5u64)
+        transforms: decode_transforms(transforms_raw)
+        tree_hash: cell_opt_str(rows, 0u64, 7u64)
+        created_at: cell_i64(rows, 0u64, 8u64)
+        expires_at: cell_i64(rows, 0u64, 9u64)
+    })
+}
+
+/// List unexpired keys stored under `(scope, scope_id)`, newest first.
+pub fn shared_list_keys(
+    mut db: bsqlite.Database,
+    scope: ContextScope,
+    scope_id: str,
+) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = shared_now_unix_secs()
+    let sql = "SELECT key_name FROM shared_entries WHERE scope = ?1 AND scope_id = ?2 AND expires_at > ?3 ORDER BY created_at DESC"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(scope.as_str()),
+        bsqlite.OwnedVal.text(scope_id),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let rows = db.query_params(sql, params.view_of()) catch { e => fail kite_ctx.store.map_sql_err(e) }
+    let keys: Vec<str> = Vec.with_capacity<str>(rows.len())
+    let r: u64 = 0u64
+    while r < rows.len() {
+        keys.push(cell_str(rows, r, 0u64))
+        r += 1u64
+    }
+    keys
+}
+
+/// Persist a cross-session tool/command output tied to the current workspace tree hash.
+pub fn tool_cache_put(
+    mut db: bsqlite.Database,
+    workspace_root: str,
+    tree_hash: str,
+    tool_name: str,
+    canonical_args: str,
+    compressed_output: str,
+    raw_tokens: u64,
+    ccr_hash: Option<str>,
+    ttl_secs: i64,
+) -> ToolCacheEntry needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let eff_ttl = if ttl_secs < 1i64 { 1i64 } else { ttl_secs }
+    let args_hash = kite_ctx.core.sha256_hex(canonical_args)
+    let cache_key = tool_cache_key(workspace_root, tree_hash, tool_name, args_hash)
+    let compressed_tokens = kite_ctx.core.estimate_tokens(compressed_output)
+    let now = shared_now_unix_secs()
+    let expires_at = now + eff_ttl
+
+    let sql = "INSERT INTO tool_cache (cache_key, workspace_root, tree_hash, tool_name, args_hash, compressed_output, ccr_hash, raw_tokens, compressed_tokens, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(cache_key) DO UPDATE SET compressed_output = excluded.compressed_output, ccr_hash = excluded.ccr_hash, raw_tokens = excluded.raw_tokens, compressed_tokens = excluded.compressed_tokens, created_at = excluded.created_at, expires_at = excluded.expires_at"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(cache_key.clone()),
+        bsqlite.OwnedVal.text(workspace_root),
+        bsqlite.OwnedVal.text(tree_hash),
+        bsqlite.OwnedVal.text(tool_name),
+        bsqlite.OwnedVal.text(args_hash),
+        bsqlite.OwnedVal.text(compressed_output),
+        opt_str_param(ccr_hash.clone()),
+        bsqlite.OwnedVal.Int(raw_tokens.to_i64()),
+        bsqlite.OwnedVal.Int(compressed_tokens.to_i64()),
+        bsqlite.OwnedVal.Int(now),
+        bsqlite.OwnedVal.Int(expires_at),
+    ]
+    let _ = db.exec_params(sql, params.view_of()) catch { e => fail kite_ctx.store.map_sql_err(e) }
+
+    ToolCacheEntry {
+        cache_key: cache_key
+        workspace_root: workspace_root.clone()
+        tree_hash: tree_hash.clone()
+        tool_name: tool_name.clone()
+        compressed_output: compressed_output.clone()
+        ccr_hash: ccr_hash.clone()
+        raw_tokens: raw_tokens
+        compressed_tokens: compressed_tokens
+    }
+}
+
+/// Look up an unexpired cached cross-session tool result; misses when `current_tree_hash` changes.
+pub fn tool_cache_get(
+    mut db: bsqlite.Database,
+    workspace_root: str,
+    current_tree_hash: str,
+    tool_name: str,
+    canonical_args: str,
+) -> Option<ToolCacheEntry> needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let args_hash = kite_ctx.core.sha256_hex(canonical_args)
+    let cache_key = tool_cache_key(workspace_root, current_tree_hash, tool_name, args_hash)
+    let now = shared_now_unix_secs()
+    let sql = "SELECT cache_key, workspace_root, tree_hash, tool_name, compressed_output, ccr_hash, raw_tokens, compressed_tokens FROM tool_cache WHERE cache_key = ?1 AND expires_at > ?2"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(cache_key),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let rows = db.query_params(sql, params.view_of()) catch { e => fail kite_ctx.store.map_sql_err(e) }
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(ToolCacheEntry {
+        cache_key: cell_str(rows, 0u64, 0u64)
+        workspace_root: cell_str(rows, 0u64, 1u64)
+        tree_hash: cell_str(rows, 0u64, 2u64)
+        tool_name: cell_str(rows, 0u64, 3u64)
+        compressed_output: cell_str(rows, 0u64, 4u64)
+        ccr_hash: cell_opt_str(rows, 0u64, 5u64)
+        raw_tokens: cell_u64(rows, 0u64, 6u64)
+        compressed_tokens: cell_u64(rows, 0u64, 7u64)
+    })
+}
+
+/// Delete all expired rows from `tool_cache` and return the number of removed rows.
+pub fn tool_cache_purge_expired(mut db: bsqlite.Database) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = shared_now_unix_secs()
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now)]
+    db.exec_params("DELETE FROM tool_cache WHERE expires_at <= ?1", params.view_of()) catch { e => fail kite_ctx.store.map_sql_err(e) }
+}

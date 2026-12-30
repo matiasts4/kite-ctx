@@ -1,0 +1,716 @@
+namespace kite_ctx.runtime.daemon
+
+// Cross-platform loopback TCP JSON-line daemon RPC server (`kite-ctxd`).
+// Uses `std.sys.Net` TCP loopback exclusively (no POSIX-only Unix Domain Sockets).
+
+pub const DAEMON_PROTOCOL_VERSION: u32 = 1u32
+pub const DAEMON_ENGINE_VERSION: str = "0.1.0"
+pub const DEFAULT_LOOPBACK_HOST: str = "127.0.0.1"
+pub const DEFAULT_DAEMON_PORT: u16 = 0u16
+pub const DEFAULT_MAX_WATCHED_ROOTS: u64 = 16u64
+pub const DEFAULT_MAX_LINE_BYTES: u64 = 16_777_216u64
+pub const DEFAULT_COMPRESS_MIN_BYTES: u64 = 1024u64
+
+pub const METHOD_PING: str = "ping"
+pub const METHOD_STATUS: str = "status"
+pub const METHOD_COMPRESS: str = "compress"
+pub const METHOD_GRAPH_EXPLORE: str = "graph_explore"
+pub const METHOD_WATCH_ROOT: str = "watch_root"
+pub const METHOD_SHUTDOWN: str = "shutdown"
+
+/// Client-to-daemon JSON-line RPC request envelope.
+@derive(Eq, Show)
+pub struct DaemonRequest {
+    pub id: u64
+    pub protocol_version: u32
+    pub method: str
+    pub params_json: str
+}
+
+pub fn DaemonRequest.new(id: u64, method: str, params_json: str) -> DaemonRequest {
+    DaemonRequest {
+        id: id
+        protocol_version: DAEMON_PROTOCOL_VERSION
+        method: method.clone()
+        params_json: params_json.clone()
+    }
+}
+
+/// Daemon-to-client JSON-line RPC response envelope.
+@derive(Eq, Show)
+pub struct DaemonResponse {
+    pub id: u64
+    pub ok: bool
+    pub engine_version: str
+    pub protocol_version: u32
+    pub elapsed_us: u64
+    pub result_json: Option<str> = .None
+    pub error: Option<str> = .None
+}
+
+pub fn DaemonResponse.ok(id: u64, elapsed_us: u64, result_json: str) -> DaemonResponse {
+    DaemonResponse {
+        id: id
+        ok: true
+        engine_version: DAEMON_ENGINE_VERSION
+        protocol_version: DAEMON_PROTOCOL_VERSION
+        elapsed_us: elapsed_us
+        result_json: .Some(result_json.clone())
+        error: .None
+    }
+}
+
+pub fn DaemonResponse.err(id: u64, elapsed_us: u64, error: str) -> DaemonResponse {
+    DaemonResponse {
+        id: id
+        ok: false
+        engine_version: DAEMON_ENGINE_VERSION
+        protocol_version: DAEMON_PROTOCOL_VERSION
+        elapsed_us: elapsed_us
+        result_json: .None
+        error: .Some(error.clone())
+    }
+}
+
+/// Live health and warm-cache snapshot returned by the `status` RPC method.
+@derive(Eq, Show, std.Json)
+pub struct DaemonStatusSnapshot {
+    pub pid: u32
+    pub engine_version: str
+    pub protocol_version: u32
+    pub uptime_secs: u64
+    pub requests_served: u64
+    pub watched_roots: u64
+    pub cached_files: u64
+    pub cached_trees: u64
+    pub content_bytes: u64
+    pub endpoint: str
+}
+
+/// Configuration for the loopback TCP daemon server.
+@derive(Eq, Show)
+pub struct DaemonServerConfig {
+    pub host: str
+    pub port: u16
+    pub max_watched_roots: u64
+}
+
+pub fn DaemonServerConfig.loopback(port: u16) -> DaemonServerConfig {
+    DaemonServerConfig {
+        host: DEFAULT_LOOPBACK_HOST
+        port: port
+        max_watched_roots: DEFAULT_MAX_WATCHED_ROOTS
+    }
+}
+
+/// Mutable state for a `kite-ctxd` server instance.
+pub struct DaemonServerState {
+    pub endpoint: str
+    pub running: bool
+    pub started_at_ns: u64
+    pub requests_served: u64
+    pub watched_roots: Vec<str>
+    pub max_watched_roots: u64
+    pub cached_files: u64
+    pub cached_trees: u64
+    pub content_bytes: u64
+}
+
+pub fn DaemonServerState.new(endpoint: str, max_watched_roots: u64) -> DaemonServerState needs { std.sys.Clock } {
+    let cap = if max_watched_roots == 0u64 { 1u64 } else { max_watched_roots }
+    DaemonServerState {
+        endpoint: endpoint.clone()
+        running: true
+        started_at_ns: std.sys.Clock.now()
+        requests_served: 0u64
+        watched_roots: []
+        max_watched_roots: cap
+        cached_files: 0u64
+        cached_trees: 0u64
+        content_bytes: 0u64
+    }
+}
+
+pub fn DaemonServerState.status_snapshot(s: DaemonServerState) -> DaemonStatusSnapshot needs { std.sys.Clock, std.sys.Process } {
+    let now_ns = std.sys.Clock.now()
+    let elapsed_ns = if now_ns >= s.started_at_ns { now_ns - s.started_at_ns } else { 0u64 }
+    DaemonStatusSnapshot {
+        pid: std.sys.Process.pid()
+        engine_version: DAEMON_ENGINE_VERSION
+        protocol_version: DAEMON_PROTOCOL_VERSION
+        uptime_secs: elapsed_ns / 1_000_000_000u64
+        requests_served: s.requests_served
+        watched_roots: s.watched_roots.len()
+        cached_files: s.cached_files
+        cached_trees: s.cached_trees
+        content_bytes: s.content_bytes
+        endpoint: s.endpoint.clone()
+    }
+}
+
+pub fn DaemonServerState.record_watched_root(mut s: DaemonServerState, raw_root: str) -> (str, bool, u64) {
+    let root = raw_root.trim()
+    if root.is_empty() {
+        return ("", false, s.watched_roots.len())
+    }
+    let found = false
+    for existing in s.watched_roots.view_of() {
+        if existing == root {
+            found = true
+            break
+        }
+    }
+    if !found {
+        if s.watched_roots.len() >= s.max_watched_roots {
+            let trimmed: Vec<str> = []
+            let i: u64 = 1u64
+            while i < s.watched_roots.len() {
+                trimmed.push(s.watched_roots[i].clone())
+                i += 1u64
+            }
+            s.watched_roots = move trimmed
+        }
+        s.watched_roots.push(root.clone())
+    }
+    (move root, true, s.watched_roots.len())
+}
+
+/// Encode a `DaemonRequest` as a single canonical JSON line (no trailing newline).
+pub fn encode_request_json(req: DaemonRequest) -> str {
+    let params = req.params_json.trim()
+    let params_out = if params.is_empty() { "{}" } else { params }
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.key("id")
+    w.u64(req.id)
+    w.key("protocol_version")
+    w.u64(req.protocol_version.to_u64())
+    w.key("method")
+    w.str(req.method)
+    w.key("params")
+    w.raw(params_out) catch {
+        std.json.Bad => w.null()
+    }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// Decode a `DaemonRequest` from a single JSON line.
+pub fn decode_request_json(raw: str) -> DaemonRequest fails { kite_ctx.core.CtxError } {
+    let val = std.json.Value.parse(raw.trim()) catch {
+        std.json.Bad => fail kite_ctx.core.CtxError.Json { message: "invalid JSON in daemon request" }
+    }
+    let .Some(id_v) = val.get_view("id") else {
+        fail kite_ctx.core.CtxError.Json { message: "daemon request missing id" }
+    }
+    let .Some(id) = id_v.as_u64() else {
+        fail kite_ctx.core.CtxError.Json { message: "daemon request invalid id" }
+    }
+    let protocol_version = match val.get_view("protocol_version") {
+        .Some(pv) => match pv.as_u64() {
+            .Some(n) => n.to_u32()
+            .None => DAEMON_PROTOCOL_VERSION
+        }
+        .None => DAEMON_PROTOCOL_VERSION
+    }
+    let .Some(method_v) = val.get_view("method") else {
+        fail kite_ctx.core.CtxError.Json { message: "daemon request missing method" }
+    }
+    let .Some(method_s) = method_v.as_str_view() else {
+        fail kite_ctx.core.CtxError.Json { message: "daemon request invalid method" }
+    }
+    let params_json = match val.get_view("params") {
+        .Some(pv) => pv.encode()
+        .None => "{}"
+    }
+    DaemonRequest {
+        id: id
+        protocol_version: protocol_version
+        method: method_s.to_owned()
+        params_json: move params_json
+    }
+}
+
+/// Encode a `DaemonResponse` as a single canonical JSON line (no trailing newline).
+pub fn encode_response_json(resp: DaemonResponse) -> str {
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.key("id")
+    w.u64(resp.id)
+    w.key("ok")
+    w.bool(resp.ok)
+    w.key("engine_version")
+    w.str(resp.engine_version)
+    w.key("protocol_version")
+    w.u64(resp.protocol_version.to_u64())
+    w.key("elapsed_us")
+    w.u64(resp.elapsed_us)
+    if resp.result_json is .Some(rj) {
+        w.key("result")
+        let trimmed = rj.trim()
+        let out_rj = if trimmed.is_empty() { "null" } else { trimmed }
+        w.raw(out_rj) catch {
+            std.json.Bad => w.null()
+        }
+    }
+    if resp.error is .Some(err_s) {
+        w.key("error")
+        w.str(err_s)
+    }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// Decode a `DaemonResponse` from a single JSON line.
+pub fn decode_response_json(raw: str) -> DaemonResponse fails { kite_ctx.core.CtxError } {
+    let val = std.json.Value.parse(raw.trim()) catch {
+        std.json.Bad => fail kite_ctx.core.CtxError.Json { message: "invalid JSON in daemon response" }
+    }
+    let .Some(id_v) = val.get_view("id") else {
+        fail kite_ctx.core.CtxError.Json { message: "daemon response missing id" }
+    }
+    let .Some(id) = id_v.as_u64() else {
+        fail kite_ctx.core.CtxError.Json { message: "daemon response invalid id" }
+    }
+    let .Some(ok_v) = val.get_view("ok") else {
+        fail kite_ctx.core.CtxError.Json { message: "daemon response missing ok" }
+    }
+    let .Some(ok) = ok_v.as_bool() else {
+        fail kite_ctx.core.CtxError.Json { message: "daemon response invalid ok" }
+    }
+    let engine_version = match val.get_view("engine_version") {
+        .Some(ev) => match ev.as_str_view() {
+            .Some(s) => s.to_owned()
+            .None => ""
+        }
+        .None => ""
+    }
+    let protocol_version = match val.get_view("protocol_version") {
+        .Some(pv) => match pv.as_u64() {
+            .Some(n) => n.to_u32()
+            .None => DAEMON_PROTOCOL_VERSION
+        }
+        .None => DAEMON_PROTOCOL_VERSION
+    }
+    let elapsed_us = match val.get_view("elapsed_us") {
+        .Some(ev) => match ev.as_u64() {
+            .Some(n) => n
+            .None => 0u64
+        }
+        .None => 0u64
+    }
+    let result_json: Option<str> = match val.get_view("result") {
+        .Some(rv) => .Some(rv.encode())
+        .None => .None
+    }
+    let error: Option<str> = match val.get_view("error") {
+        .Some(ev) => match ev.as_str_view() {
+            .Some(s) => .Some(s.to_owned())
+            .None => .None
+        }
+        .None => .None
+    }
+    DaemonResponse {
+        id: id
+        ok: ok
+        engine_version: move engine_version
+        protocol_version: protocol_version
+        elapsed_us: elapsed_us
+        result_json: move result_json
+        error: move error
+    }
+}
+
+/// Pure deterministic text compressor used by the `compress` RPC method and `mcp_proxy`.
+pub fn compact_text_lines(raw_text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw_text.len())
+    let prev_blank = false
+    let first = true
+    let at: u64 = 0u64
+    let n = raw_text.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(raw_text, mut at)
+        let line: view str = raw_text[start..end]
+        let trimmed: view str = line.trim_view()
+        if trimmed.is_empty() {
+            if !prev_blank && !first {
+                out.push_byte(10u8)
+                prev_blank = true
+            }
+            continue
+        }
+        if !first {
+            out.push_byte(10u8)
+        }
+        // Preserve leading indentation only if non-whitespace follows, trim trailing whitespace.
+        let rtrim_end = line.len()
+        while rtrim_end > 0u64 {
+            let b = line.byte(rtrim_end - 1u64)
+            if b == 32u8 || b == 9u8 || b == 13u8 {
+                rtrim_end -= 1u64
+            } else {
+                break
+            }
+        }
+        let cleaned: view str = line[0u64..rtrim_end]
+        out.push_str(cleaned)
+        prev_blank = false
+        first = false
+    }
+    std.bytes.Bytes.into_str(move out) catch {
+        Malformed => raw_text.clone()
+    }
+}
+
+/// Anchor-compress large multi-line text using head + tail excerpts and a deterministic CCR hash.
+pub fn compress_with_ccr_anchor(raw_text: str, min_bytes: u64, label: str) -> (str, Option<str>) {
+    let threshold = if min_bytes < 128u64 { 128u64 } else { min_bytes }
+    let stage_one = compact_text_lines(raw_text)
+    let hard_cap = if threshold * 3u64 > 3072u64 { threshold * 3u64 } else { 3072u64 }
+    if stage_one.len() <= hard_cap || stage_one.len() * 100u64 <= raw_text.len() * 85u64 {
+        return (move stage_one, .None)
+    }
+    let lines = stage_one.lines()
+    if lines.len() <= 40u64 {
+        return (move stage_one, .None)
+    }
+    let head_count: u64 = 24u64
+    let tail_count: u64 = 10u64
+    let omitted = lines.len() - (head_count + tail_count)
+    let head_vec: Vec<str> = []
+    let i: u64 = 0u64
+    while i < head_count {
+        head_vec.push(lines[i].clone())
+        i += 1u64
+    }
+    let tail_vec: Vec<str> = []
+    let tail_start = lines.len() - tail_count
+    let j: u64 = tail_start
+    while j < lines.len() {
+        tail_vec.push(lines[j].clone())
+        j += 1u64
+    }
+    let head = std.text.join(head_vec, "\n")
+    let tail = std.text.join(tail_vec, "\n")
+    let hash = kite_ctx.core.short_hash(raw_text)
+    let marker = "\n... [$omitted lines compressed by $label — run `kite ctx retrieve $hash --search <term>` or `--lines N-M`] <<ccr:$hash>> ...\n"
+    let combined = "$head$marker$tail"
+    (move combined, .Some(move hash))
+}
+
+priv fn dispatch_compress(params_json: str) -> Result<str, str> {
+    let val = std.json.Value.parse(params_json) catch {
+        std.json.Bad => return .Err("compress params must be valid JSON")
+    }
+    let .Some(text_v) = val.get_view("text") else {
+        return .Err("compress requires 'text'")
+    }
+    let .Some(raw_view) = text_v.as_str_view() else {
+        return .Err("compress 'text' must be a string")
+    }
+    let raw_text = raw_view.to_owned()
+    let min_bytes = match val.get_view("min_bytes") {
+        .Some(mv) => match mv.as_u64() {
+            .Some(n) => n
+            .None => DEFAULT_COMPRESS_MIN_BYTES
+        }
+        .None => DEFAULT_COMPRESS_MIN_BYTES
+    }
+    let raw_tokens = kite_ctx.core.estimate_tokens(raw_text)
+    let (compressed, ccr_hash) = compress_with_ccr_anchor(raw_text, min_bytes, "kite-ctxd")
+    let comp_tokens = kite_ctx.core.estimate_tokens(compressed)
+    let saved = if raw_tokens > comp_tokens { raw_tokens - comp_tokens } else { 0u64 }
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.key("compressed")
+    w.str(compressed)
+    w.key("raw_tokens")
+    w.u64(raw_tokens)
+    w.key("compressed_tokens")
+    w.u64(comp_tokens)
+    w.key("tokens_saved")
+    w.u64(saved)
+    w.key("ccr_hash")
+    match ccr_hash {
+        .Some(h) => w.str(h)
+        .None => w.null()
+    }
+    w.end_object()
+    .Ok(std.json.Writer.finish(move w))
+}
+
+priv fn dispatch_graph_explore(params_json: str) -> Result<str, str> {
+    let val = std.json.Value.parse(params_json) catch {
+        std.json.Bad => return .Err("graph_explore params must be valid JSON")
+    }
+    let cwd = match val.get_view("cwd") {
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => s.trim()
+            .None => ""
+        }
+        .None => ""
+    }
+    let query = match val.get_view("query") {
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => s.trim()
+            .None => ""
+        }
+        .None => ""
+    }
+    if cwd.is_empty() || query.is_empty() {
+        return .Err("graph_explore requires 'cwd' and 'query'")
+    }
+    let limit = match val.get_view("limit") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => if n == 0u64 { 8u64 } else { n }
+            .None => 8u64
+        }
+        .None => 8u64
+    }
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.key("cwd")
+    w.str(cwd)
+    w.key("query")
+    w.str(query)
+    w.key("limit")
+    w.u64(limit)
+    w.key("symbols")
+    w.begin_array()
+    w.end_array()
+    w.key("edges")
+    w.begin_array()
+    w.end_array()
+    w.key("status")
+    w.str("ok")
+    w.end_object()
+    .Ok(std.json.Writer.finish(move w))
+}
+
+priv fn dispatch_watch_root(mut s: DaemonServerState, params_json: str) -> Result<str, str> {
+    let val = std.json.Value.parse(params_json) catch {
+        std.json.Bad => return .Err("watch_root params must be valid JSON")
+    }
+    let raw = match val.get_view("cwd") {
+        .Some(v) => match v.as_str_view() {
+            .Some(st) => st.trim()
+            .None => ""
+        }
+        .None => match val.get_view("root") {
+            .Some(v) => match v.as_str_view() {
+                .Some(st) => st.trim()
+                .None => ""
+            }
+            .None => ""
+        }
+    }
+    if raw.is_empty() {
+        return .Err("watch_root requires 'cwd' or 'root'")
+    }
+    let (root, watching, watched_count) = s.record_watched_root(raw)
+    let w = std.json.Writer.with_capacity(96u64)
+    w.begin_object()
+    w.key("root")
+    w.str(root)
+    w.key("watching")
+    w.bool(watching)
+    w.key("watched_roots")
+    w.u64(watched_count)
+    w.end_object()
+    .Ok(std.json.Writer.finish(move w))
+}
+
+/// Dispatch one parsed `DaemonRequest` against `DaemonServerState`.
+pub fn DaemonServerState.dispatch(mut s: DaemonServerState, req: DaemonRequest) -> DaemonResponse needs { std.sys.Clock, std.sys.Process } {
+    let started_ns = std.sys.Clock.now()
+    s.requests_served += 1u64
+
+    let outcome: Result<str, str> = match req.method {
+        "ping" => {
+            let w = std.json.Writer.with_capacity(96u64)
+            w.begin_object()
+            w.key("pong")
+            w.bool(true)
+            w.key("pid")
+            w.u64(std.sys.Process.pid().to_u64())
+            w.key("engine_version")
+            w.str(DAEMON_ENGINE_VERSION)
+            w.end_object()
+            .Ok(std.json.Writer.finish(move w))
+        }
+        "status" => {
+            let snap = s.status_snapshot()
+            .Ok(std.json.encode(snap))
+        }
+        "compress" => dispatch_compress(req.params_json)
+        "graph_explore" => dispatch_graph_explore(req.params_json)
+        "watch_root" => dispatch_watch_root(mut s, req.params_json)
+        "shutdown" => {
+            s.running = false
+            .Ok("{\"shutting_down\":true}")
+        }
+        other => .Err("unknown daemon method: $other")
+    }
+
+    let end_ns = std.sys.Clock.now()
+    let elapsed_us = if end_ns >= started_ns { (end_ns - started_ns) / 1000u64 } else { 0u64 }
+    match outcome {
+        .Ok(result_json) => DaemonResponse.ok(req.id, elapsed_us, result_json)
+        .Err(err_msg) => DaemonResponse.err(req.id, elapsed_us, err_msg)
+    }
+}
+
+/// Buffered newline-delimited reader over a `std.os.Fd` TCP stream.
+/// Preserves bytes received after `\n` so pipelined JSON lines are never dropped.
+pub struct TcpLineReader {
+    pub carry: std.bytes.Bytes
+    pub eof: bool
+    pub max_bytes: u64
+}
+
+pub fn TcpLineReader.new(max_bytes: u64) -> TcpLineReader {
+    let cap = if max_bytes == 0u64 { DEFAULT_MAX_LINE_BYTES } else { max_bytes }
+    TcpLineReader {
+        carry: std.bytes.Bytes.with_capacity(4096u64)
+        eof: false
+        max_bytes: cap
+    }
+}
+
+priv fn find_newline_in_bytes(buf: [u8]) -> Option<u64> {
+    let i: u64 = 0u64
+    let n = buf.len()
+    while i < n {
+        if buf[i] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn extract_line_from_carry(mut r: TcpLineReader, nl_idx: u64) -> str fails { kite_ctx.core.CtxError } {
+    let end_idx = if nl_idx > 0u64 && r.carry.byte(nl_idx - 1u64) == 13u8 {
+        nl_idx - 1u64
+    } else {
+        nl_idx
+    }
+    let line = r.carry.to_str_range(0u64, end_idx) catch {
+        Malformed => fail kite_ctx.core.CtxError.InvalidInput { message: "daemon TCP line contains invalid UTF-8" }
+    }
+    r.carry.consume(nl_idx + 1u64)
+    line
+}
+
+/// Read one `\n`-terminated UTF-8 line from `fd`. Returns `.None` on clean EOF.
+pub fn TcpLineReader.next_line(mut r: TcpLineReader, fd: std.os.Fd) -> Option<str> needs { std.sys.Net } fails { kite_ctx.core.CtxError } {
+    while true {
+        if find_newline_in_bytes(r.carry.view_of()) is .Some(nl_idx) {
+            let line = extract_line_from_carry(mut r, nl_idx)?
+            return .Some(move line)
+        }
+        if r.carry.len() > r.max_bytes {
+            fail kite_ctx.core.CtxError.InvalidInput { message: "daemon TCP line exceeds max_bytes limit" }
+        }
+        if r.eof {
+            if r.carry.len() == 0u64 {
+                return .None
+            }
+            let tail = extract_line_from_carry(mut r, r.carry.len())?
+            return .Some(move tail)
+        }
+        let n = std.sys.Net.recv_upto(fd, mut r.carry, 4096u64) catch {
+            e => fail kite_ctx.core.CtxError.Io { message: "tcp recv failed: $e" }
+        }
+        if n == 0u64 {
+            r.eof = true
+        }
+    }
+    .None
+}
+
+/// Write a single JSON line followed by `\n` over a TCP socket.
+pub fn write_tcp_line(fd: std.os.Fd, line: str) needs { std.sys.Net } fails { kite_ctx.core.CtxError } {
+    let b = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    b.push_str(line)
+    if !line.ends_with("\n") {
+        b.push_byte(10u8)
+    }
+    std.sys.Net.send(fd, b.view_of()) catch {
+        e => fail kite_ctx.core.CtxError.Io { message: "tcp send failed: $e" }
+    }
+}
+
+/// Bind a loopback IPv4 TCP listener (`127.0.0.1:port`). Pass `0` for an ephemeral port.
+/// Returns `(listener_fd, bound_port)`.
+pub fn bind_loopback(port: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true
+        reuse_port: false
+        backlog: 128i32
+        v6_only: .None
+    }
+    let listener = std.sys.Net.listen(addr, opts)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let bound_port = std.sys.Net.local_port(listener)?
+    (move listener, bound_port)
+}
+
+/// Accept one loopback TCP client and serve JSON-line RPC requests until EOF or shutdown.
+/// Returns `true` if a connection was served, or `false` if the server is no longer running.
+pub fn serve_one_connection(mut state: DaemonServerState, listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    if !state.running {
+        return false
+    }
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let reader = TcpLineReader.new(DEFAULT_MAX_LINE_BYTES)
+    while state.running {
+        let next = reader.next_line(client) catch {
+            err => {
+                let err_resp = DaemonResponse.err(0u64, 0u64, "frame error: $err")
+                let _ = write_tcp_line(client, encode_response_json(err_resp)) catch { _ => () }
+                break
+            }
+        }
+        let .Some(line) = next else {
+            break
+        }
+        if line.trim_view().is_empty() {
+            continue
+        }
+        let req = decode_request_json(line) catch {
+            err => {
+                let err_resp = DaemonResponse.err(0u64, 0u64, "frame error: $err")
+                let _ = write_tcp_line(client, encode_response_json(err_resp)) catch { _ => () }
+                break
+            }
+        }
+        let resp = state.dispatch(req)
+        let _ = write_tcp_line(client, encode_response_json(resp)) catch {
+            _ => break
+        }
+        if !state.running {
+            break
+        }
+    }
+    true
+}
+
+/// Run the accept loop until `shutdown` RPC stops the server or `max_connections` (when > 0) is reached.
+pub fn run_server_loop(mut state: DaemonServerState, listener: std.os.Fd, max_connections: u64) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let served: u64 = 0u64
+    while state.running {
+        if max_connections > 0u64 && served >= max_connections {
+            break
+        }
+        let ok = serve_one_connection(mut state, listener)?
+        if !ok {
+            break
+        }
+        served += 1u64
+    }
+    served
+}

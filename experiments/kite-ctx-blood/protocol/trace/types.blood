@@ -1,0 +1,626 @@
+namespace kite_ctx.protocol.trace
+
+// Unified multi-agent session trace normalizer types and pure helpers.
+// All functions in this module are pure (caps: []) and operate on in-memory
+// JSON/JSONL strings and path strings without filesystem access.
+
+/// Supported coding-agent hosts whose session logs can be normalized into SessionTrace.
+@derive(Copy, Eq, Show)
+pub enum AgentHost {
+    Antigravity
+    Claude
+    Codex
+    Copilot
+    OpenCode
+    Cursor
+    Grok
+}
+
+pub fn AgentHost.all() -> Vec<AgentHost> {
+    [
+        .Antigravity,
+        .Claude,
+        .Codex,
+        .Copilot,
+        .OpenCode,
+        .Cursor,
+        .Grok,
+    ]
+}
+
+pub fn AgentHost.as_str(h: AgentHost) -> str {
+    match h {
+        .Antigravity => "antigravity"
+        .Claude => "claude"
+        .Codex => "codex"
+        .Copilot => "copilot"
+        .OpenCode => "opencode"
+        .Cursor => "cursor"
+        .Grok => "grok"
+    }
+}
+
+/// Parse a host identifier (case-insensitive, supporting common aliases).
+pub fn AgentHost.parse(raw: str) -> Option<AgentHost> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "antigravity" | "agy" | "gemini" => .Some(.Antigravity)
+        "claude" | "claude-code" | "claude_code" | "claudecode" => .Some(.Claude)
+        "codex" | "openai-codex" => .Some(.Codex)
+        "copilot" | "copilot-cli" | "copilot_cli" | "github-copilot" => .Some(.Copilot)
+        "opencode" | "open-code" | "open_code" => .Some(.OpenCode)
+        "cursor" => .Some(.Cursor)
+        "grok" | "grok-cli" => .Some(.Grok)
+        _ => .None
+    }
+}
+
+/// Filter selecting either all hosts or a single AgentHost.
+@derive(Copy, Eq, Show)
+pub enum HostFilter {
+    All
+    Single(AgentHost)
+}
+
+pub fn HostFilter.parse(raw: str) -> Option<HostFilter> {
+    let trimmed = raw.trim()
+    if std.text.eq_ignore_ascii_case(trimmed, "all") || trimmed == "*" {
+        return .Some(.All)
+    }
+    match AgentHost.parse(trimmed) {
+        .Some(host) => .Some(.Single(host))
+        .None => .None
+    }
+}
+
+pub fn HostFilter.matches(f: HostFilter, host: AgentHost) -> bool {
+    match f {
+        .All => true
+        .Single(target) => target == host
+    }
+}
+
+/// Normalized tool category across all supported agent hosts.
+@derive(Eq, Show)
+pub enum CanonicalToolKind {
+    Shell
+    Read
+    Edit
+    Write
+    Grep
+    Glob
+    Mcp(str)
+    Other(str)
+}
+
+/// Map a raw host-specific tool name to a CanonicalToolKind.
+pub fn canonicalize_tool_name(raw: str) -> CanonicalToolKind {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Other("")
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+
+    if lower.starts_with("mcp__") {
+        let rest: view str = lower[5..lower.len()]
+        let server = try {
+            let pos = rest.find("__")?
+            let sub: view str = rest[0..pos]
+            sub.to_owned()
+        } catch {
+            NotFound => rest.to_owned()
+        }
+        if !server.is_empty() {
+            return .Mcp(server)
+        }
+    }
+    if lower.starts_with("mcp:") {
+        let rest: view str = lower[4..lower.len()]
+        let server = try {
+            let pos = rest.find(":")?
+            let sub: view str = rest[0..pos]
+            sub.to_owned()
+        } catch {
+            NotFound => rest.to_owned()
+        }
+        if !server.is_empty() {
+            return .Mcp(server)
+        }
+    }
+
+    match lower {
+        "run_command"
+        | "bash"
+        | "powershell"
+        | "pwsh"
+        | "sh"
+        | "zsh"
+        | "cmd"
+        | "shell"
+        | "shell_command"
+        | "exec_command"
+        | "local_shell"
+        | "local_shell_call"
+        | "unified_exec"
+        | "command_execution"
+        | "execute_command"
+        | "terminal"
+        | "run_in_terminal" => .Shell
+
+        "read_file"
+        | "view_file"
+        | "read"
+        | "cat"
+        | "read_slices"
+        | "kite_read_slices"
+        | "view_file_outline"
+        | "view_code_item"
+        | "notebook_read"
+        | "notebookread" => .Read
+
+        "edit_file"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "sed_file"
+        | "edit"
+        | "multiedit"
+        | "multi_edit"
+        | "apply_patch"
+        | "patch_file"
+        | "str_replace"
+        | "str_replace_editor"
+        | "notebook_edit"
+        | "notebookedit" => .Edit
+
+        "write_file" | "write_to_file" | "write" | "create_file" => .Write
+
+        "grep_search" | "grep" | "search_in_files" | "ripgrep" | "rg" | "text_search"
+        | "codebase_search" => .Grep
+
+        "find_by_name" | "list_dir" | "glob" | "find_files" | "list_files" | "ls" => .Glob
+
+        _ => .Other(trimmed.clone())
+    }
+}
+
+/// Normalized representation of a single tool invocation and its outcome.
+pub struct NormalizedToolCall {
+    pub name: str
+    pub canonical_kind: CanonicalToolKind
+    pub args_summary: str
+    pub command: Option<str>
+    pub file_paths: Vec<str>
+    pub output_text: Option<str>
+    pub exit_code: Option<i64>
+    pub is_error: bool
+    pub cwd: Option<str>
+}
+
+/// Cache-aware token usage totals aggregated across a session trace.
+pub struct TokenUsageBreakdown {
+    pub input_tokens: u64
+    pub cache_read_input_tokens: u64
+    pub cache_creation_5m_input_tokens: u64
+    pub cache_creation_1h_input_tokens: u64
+    pub output_tokens: u64
+    pub requests: u64
+    pub model: Option<str>
+}
+
+pub fn TokenUsageBreakdown.empty() -> TokenUsageBreakdown {
+    TokenUsageBreakdown {
+        input_tokens: 0u64
+        cache_read_input_tokens: 0u64
+        cache_creation_5m_input_tokens: 0u64
+        cache_creation_1h_input_tokens: 0u64
+        output_tokens: 0u64
+        requests: 0u64
+        model: .None
+    }
+}
+
+pub fn TokenUsageBreakdown.merge(mut u: TokenUsageBreakdown, other: TokenUsageBreakdown) {
+    u.input_tokens = sat_add_u64(u.input_tokens, other.input_tokens)
+    u.cache_read_input_tokens = sat_add_u64(u.cache_read_input_tokens, other.cache_read_input_tokens)
+    u.cache_creation_5m_input_tokens = sat_add_u64(u.cache_creation_5m_input_tokens, other.cache_creation_5m_input_tokens)
+    u.cache_creation_1h_input_tokens = sat_add_u64(u.cache_creation_1h_input_tokens, other.cache_creation_1h_input_tokens)
+    u.output_tokens = sat_add_u64(u.output_tokens, other.output_tokens)
+    u.requests = sat_add_u64(u.requests, other.requests)
+    if u.model is .None {
+        u.model = other.model.clone()
+    }
+}
+
+/// Unified normalized trace for a coding-agent session.
+pub struct SessionTrace {
+    pub session_id: str
+    pub host: AgentHost
+    pub repo_root: Option<str>
+    pub model: Option<str>
+    pub prompts: u64
+    pub tool_calls: Vec<NormalizedToolCall>
+    pub cwds: Vec<str>
+    pub tool_catalog: Map<str, str>
+    pub usage: Option<TokenUsageBreakdown>
+}
+
+pub fn SessionTrace.empty(host: AgentHost, session_id: str) -> SessionTrace {
+    SessionTrace {
+        session_id: session_id.clone()
+        host
+        repo_root: .None
+        model: .None
+        prompts: 0u64
+        tool_calls: Vec.new()
+        cwds: Vec.new()
+        tool_catalog: Map.new()
+        usage: .None
+    }
+}
+
+/// Incremental delta returned by parse_antigravity_incremental_text.
+pub struct AntigravityDelta {
+    pub items: Vec<NormalizedToolCall>
+    pub next_offset: u64
+    pub last_step_index: i64
+}
+
+/// Counts of Codex capability package tool invocations observed in a SessionTrace.
+@derive(Copy, Eq, Show)
+pub struct CodexCapabilityUsage {
+    pub collaboration: u64
+    pub goals: u64
+    pub image_media: u64
+}
+
+// --- Path & format detection helpers (pure string operations) ---
+
+pub fn normalize_slashes_lower(path: str) -> str {
+    std.text.ascii_lower_str(path.replace("\\", "/"))
+}
+
+pub fn file_name_from_path(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let last_slash = rfind_byte(norm, 47u8)
+    match last_slash {
+        .Some(pos) => {
+            let s: view str = norm[(pos + 1u64)..norm.len()]
+            s.to_owned()
+        }
+        .None => norm
+    }
+}
+
+pub fn session_id_from_path(path: str) -> str {
+    let name = file_name_from_path(path)
+    if name.is_empty() {
+        return "unknown"
+    }
+    let last_dot = rfind_byte(name, 46u8)
+    let stem: view str = match last_dot {
+        .Some(pos) => if pos > 0u64 { name[0..pos] } else { name[0..name.len()] }
+        .None => name[0..name.len()]
+    }
+    if stem.is_empty() {
+        "unknown"
+    } else {
+        stem.to_owned()
+    }
+}
+
+/// Return true if path points to a VS Code Copilot Chat transcript directory.
+pub fn is_vscode_copilot_chat_path(path: str) -> bool {
+    let norm = normalize_slashes_lower(path)
+    norm.contains("/github.copilot-chat/transcripts/")
+}
+
+/// Infer the AgentHost from a session log's path string.
+pub fn detect_host_from_path(path: str) -> Option<AgentHost> {
+    let norm = normalize_slashes_lower(path)
+    let file_name = std.text.ascii_lower_str(file_name_from_path(path))
+
+    if norm.contains("/.gemini/antigravity/")
+        || norm.contains("/.gemini/antigravity-cli/")
+        || ((file_name == "transcript.jsonl" || file_name == "transcript_full.jsonl")
+            && norm.contains("/.system_generated/logs/"))
+    {
+        return .Some(.Antigravity)
+    }
+    if norm.contains("/.claude/") {
+        return .Some(.Claude)
+    }
+    if norm.contains("/.codex/")
+        || (file_name.starts_with("rollout-") && file_name.ends_with(".jsonl"))
+    {
+        return .Some(.Codex)
+    }
+    if is_vscode_copilot_chat_path(path)
+        || norm.contains("/.copilot/")
+        || norm.contains("/github-copilot/")
+    {
+        return .Some(.Copilot)
+    }
+    if norm.contains("/opencode/") || norm.contains("/.opencode/") {
+        return .Some(.OpenCode)
+    }
+    if norm.contains("/.cursor/") || norm.contains("/cursor/") {
+        return .Some(.Cursor)
+    }
+    if norm.contains("/.grok/") || norm.contains("/grok/") {
+        return .Some(.Grok)
+    }
+    .None
+}
+
+/// Parse session trace text using the parser for the given host.
+pub fn parse_session_trace_text(host: AgentHost, session_id: str, text: str) -> SessionTrace {
+    match host {
+        .Antigravity => parse_antigravity_session_text(session_id, text)
+        .Claude => parse_claude_session_text(session_id, text)
+        .Codex => parse_codex_session_text(session_id, text)
+        .Copilot => parse_copilot_session_text(session_id, text)
+        .OpenCode => parse_opencode_session_text(session_id, text)
+        .Cursor => parse_cursor_session_text(session_id, text)
+        .Grok => parse_grok_session_text(session_id, text)
+    }
+}
+
+/// Parse session trace text deriving the default session ID from path.
+pub fn parse_session_trace_for_path(host: AgentHost, path: str, text: str) -> SessionTrace {
+    match host {
+        .Antigravity => parse_antigravity_session_for_path(path, text)
+        _ => parse_session_trace_text(host, session_id_from_path(path), text)
+    }
+}
+
+/// Auto-detect host from path and parse the provided session text.
+pub fn detect_host_and_parse(path: str, text: str) -> Option<SessionTrace> {
+    let .Some(host) = detect_host_from_path(path) else {
+        return .None
+    }
+    .Some(parse_session_trace_for_path(host, path, text))
+}
+
+// --- Shared pure helpers used across parsers ---
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a < b { 0u64 } else { a - b }
+}
+
+pub fn rfind_byte(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn strip_prefix_view(s: str, prefix: str) -> Option<view str> {
+    if s.starts_with(prefix) {
+        let rest: view str = s[prefix.len()..s.len()]
+        .Some(rest)
+    } else {
+        .None
+    }
+}
+
+pub fn push_unique(mut vec: Vec<str>, value: str) {
+    let trimmed = value.trim_view()
+    if trimmed.is_empty() {
+        return
+    }
+    let i: u64 = 0u64
+    while i < vec.len() {
+        if vec[i] == trimmed {
+            return
+        }
+        i += 1u64
+    }
+    vec.push(trimmed.to_owned())
+}
+
+pub fn record_cwd(mut trace: SessionTrace, mut current_cwd: Option<str>, cwd: str) {
+    let trimmed = cwd.trim_view()
+    if trimmed.is_empty() {
+        return
+    }
+    push_unique(mut trace.cwds, trimmed)
+    if trace.repo_root is .None {
+        trace.repo_root = .Some(trimmed.to_owned())
+    }
+    current_cwd = .Some(trimmed.to_owned())
+}
+
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let idx = s.floor_char_boundary(max_bytes)
+    let head: view str = s[0..idx]
+    "${head}..."
+}
+
+pub fn extract_exit_code_from_text(text: str) -> Option<i64> {
+    let pat = "(?i)(?:command exited with code|process exited with code|completed with exit code|exited with code|exit code[:\\s]+)\\s*(-?\\d+)"
+    let m = regex.Matcher.compile(pat, .{}) catch {
+        regex.Refused => return .None
+    }
+    let .Some(caps) = m.captures(text) else {
+        return .None
+    }
+    let .Some(raw) = caps.text(text, 1u64) else {
+        return .None
+    }
+    let parsed = std.text.parse_i64(raw) catch {
+        std.Malformed => return .None
+        std.Overflow => return .None
+    }
+    .Some(parsed)
+}
+
+pub fn parse_json_object_line(line: view str) -> Option<std.json.Value> {
+    let trimmed = line.trim_view()
+    if trimmed.is_empty() || !trimmed.starts_with("{") {
+        return .None
+    }
+    let val = std.json.Value.parse(trimmed) catch {
+        std.json.Bad => return .None
+    }
+    .Some(val)
+}
+
+pub fn get_str_view(v: std.json.Value, key: str) -> Option<view str> {
+    let .Some(field) = v.get_view(key) else {
+        return .None
+    }
+    field.as_str_view()
+}
+
+pub fn get_value_or(v: std.json.Value, key: str, fallback: std.json.Value) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(field) => field.to_owned()
+        .None => fallback.clone()
+    }
+}
+
+pub fn get_value_or_null(v: std.json.Value, key: str) -> std.json.Value {
+    get_value_or(v, key, std.json.Value.Null)
+}
+
+pub fn get_non_empty_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = get_str_view(v, key) else {
+        return .None
+    }
+    let t = s.trim_view()
+    if t.is_empty() {
+        .None
+    } else {
+        .Some(t.to_owned())
+    }
+}
+
+pub fn value_to_output_str(v: std.json.Value) -> Option<str> {
+    if v.is_null() {
+        return .None
+    }
+    if v.as_str_view() is .Some(s) {
+        return .Some(s.to_owned())
+    }
+    .Some(v.encode())
+}
+
+pub fn extract_file_paths_from_args(args: std.json.Value) -> Vec<str> {
+    let paths: Vec<str> = []
+    if !args.is_object() {
+        return paths
+    }
+    let keys: Vec<str> = [
+        "TargetFile",
+        "target_file",
+        "AbsolutePath",
+        "absolute_path",
+        "Path",
+        "path",
+        "file_path",
+        "filePath",
+        "FilePath",
+        "SearchPath",
+        "DirectoryPath",
+        "directory_path",
+        "notebook_path",
+    ]
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        if get_str_view(args, keys[ki]) is .Some(val) {
+            push_unique(mut paths, val)
+        }
+        ki += 1u64
+    }
+    if args.get_view("files") is .Some(arr) {
+        if arr.is_array() {
+            let fi: u64 = 0u64
+            while fi < arr.len() {
+                if arr.at_view(fi) is .Some(item) {
+                    if item.as_str_view() is .Some(s) {
+                        push_unique(mut paths, s)
+                    } else if get_str_view(item, "path") is .Some(s) {
+                        push_unique(mut paths, s)
+                    }
+                }
+                fi += 1u64
+            }
+        }
+    }
+    paths
+}
+
+pub fn extract_apply_patch_paths(patch_text: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    let prefixes: Vec<str> = [
+        "*** Update File:",
+        "*** Add File:",
+        "*** Delete File:",
+        "*** Move to:",
+    ]
+    let at: u64 = 0u64
+    while at < patch_text.len() {
+        let start = at
+        let end = std.bytes.next_line(patch_text, mut at)
+        let line: view str = patch_text[start..end]
+        let trimmed = line.trim_view()
+        let pi: u64 = 0u64
+        while pi < prefixes.len() {
+            if strip_prefix_view(trimmed, prefixes[pi]) is .Some(rest) {
+                push_unique(mut paths, rest)
+            }
+            pi += 1u64
+        }
+    }
+    paths
+}
+
+pub fn extract_command_from_args(args: std.json.Value) -> Option<str> {
+    let cmd = get_non_empty_str(args, "CommandLine")
+    if cmd is .Some(_) {
+        return cmd
+    }
+    let cmd2 = get_non_empty_str(args, "command")
+    if cmd2 is .Some(_) {
+        return cmd2
+    }
+    get_non_empty_str(args, "cmd")
+}
+
+pub fn summarize_args(args: std.json.Value, max_bytes: u64) -> str {
+    if extract_command_from_args(args) is .Some(cmd) {
+        return truncate_utf8(cmd, max_bytes)
+    }
+    let paths = extract_file_paths_from_args(args)
+    if !paths.is_empty() {
+        return truncate_utf8(std.text.join(paths, ", "), max_bytes)
+    }
+    if args.is_null() {
+        return ""
+    }
+    if args.as_str_view() is .Some(s) {
+        return truncate_utf8(s.trim(), max_bytes)
+    }
+    truncate_utf8(args.encode(), max_bytes)
+}
+
+pub fn catalog_insert_if_missing(mut catalog: Map<str, str>, name: str, desc: str) {
+    let key = name.trim()
+    if key.is_empty() {
+        return
+    }
+    if !catalog.contains(key) {
+        catalog.insert(key, desc.clone())
+    }
+}

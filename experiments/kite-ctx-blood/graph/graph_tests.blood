@@ -1,0 +1,302 @@
+namespace kite_ctx.graph
+
+// Unit tests for StringInterner, CsrAdjacency/CsrGraph, InvertedIndex, parser, and CodeGraph.
+
+priv fn test_has_sym(syms: [ParsedSymbol], name: str) -> bool {
+    let i: u64 = 0u64
+    while i < syms.len() {
+        if syms[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn test_has_import(imps: [ParsedImport], spec: str) -> bool {
+    let i: u64 = 0u64
+    while i < imps.len() {
+        if imps[i].specifier == spec {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn test_has_call(calls: [ParsedCall], callee: str) -> bool {
+    let i: u64 = 0u64
+    while i < calls.len() {
+        if calls[i].callee_name == callee {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn test_has_type_rel(rels: [ParsedTypeRel], target: str, kind: EdgeKind) -> bool {
+    let i: u64 = 0u64
+    while i < rels.len() {
+        if rels[i].target_name == target && rels[i].kind == kind {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "interner basic dedup grow and binary roundtrip" {
+    let interner = StringInterner.new()
+    assert interner.is_empty()
+
+    let a = interner.intern("alpha")
+    let b = interner.intern("beta")
+    let a2 = interner.intern("alpha")
+    assert a == a2
+    assert a != b
+    assert interner.len() == 2u64
+    assert interner.get(a) == "alpha"
+    assert interner.get(b) == "beta"
+    assert interner.lookup("beta") == .Some(b)
+    assert interner.lookup("gamma") == .None
+
+    // Force table growth across many strings
+    let i: u64 = 0u64
+    while i < 40u64 {
+        let s = "sym_${i}"
+        let id = interner.intern(s)
+        assert interner.get(id) == s
+        i += 1u64
+    }
+    assert interner.len() == 42u64
+
+    // Binary roundtrip
+    let buf = std.bytes.Bytes.new()
+    interner.write_binary(mut buf)
+    let pos: u64 = 0u64
+    let decoded = StringInterner.read_binary(buf.view_of(), mut pos) catch {
+        Malformed => {
+            std.test.fail_msg("interner read_binary failed")
+            StringInterner.new()
+        }
+    }
+    assert pos == buf.len()
+    assert decoded.len() == 42u64
+    assert decoded.get(a) == "alpha"
+    assert decoded.lookup("sym_39") is .Some(_)
+}
+
+test "csr build dedup forward reverse and binary roundtrip" {
+    let edges: Vec<EdgeRecord> = [
+        EdgeRecord { src: 0u32, dst: 1u32, kind: .Calls }
+        EdgeRecord { src: 0u32, dst: 1u32, kind: .Calls }
+        EdgeRecord { src: 1u32, dst: 2u32, kind: .Imports }
+        EdgeRecord { src: 2u32, dst: 0u32, kind: .Tests }
+        EdgeRecord { src: 99u32, dst: 0u32, kind: .Calls }
+    ]
+    let g = CsrGraph.build(4u64, edges)
+    assert g.node_count() == 4u64
+    assert g.edge_count() == 3u64
+    assert g.forward.degree(0u32) == 1u64
+    assert g.forward.degree(3u32) == 0u64
+    assert g.forward.degree(99u32) == 0u64
+
+    let out0 = g.out_edges(0u32)
+    assert out0.len() == 1u64
+    assert out0[0u64].0 == 1u32
+    assert out0[0u64].1 == .Calls
+
+    let in1 = g.in_edges(1u32)
+    assert in1.len() == 1u64
+    assert in1[0u64].0 == 0u32
+    assert in1[0u64].1 == .Calls
+
+    let buf = std.bytes.Bytes.new()
+    g.write_binary(mut buf)
+    let pos: u64 = 0u64
+    let g2 = CsrGraph.read_binary(buf.view_of(), mut pos) catch {
+        Malformed => {
+            std.test.fail_msg("csr read_binary failed")
+            CsrGraph.empty(0u64)
+        }
+    }
+    assert pos == buf.len()
+    assert g2.node_count() == 4u64
+    assert g2.edge_count() == 3u64
+    assert g2.in_edges(2u32).len() == 1u64
+}
+
+test "split identifier tokens handles camel pascal snake acronym and path" {
+    let toks = split_identifier_tokens("src/HTTPServer/parseJSONPayload_v2.ts")
+    assert toks.len() >= 5u64
+    let saw_http = false
+    let saw_server = false
+    let saw_parse = false
+    let saw_json = false
+    let saw_payload = false
+    let i: u64 = 0u64
+    while i < toks.len() {
+        if toks[i] == "http" { saw_http = true }
+        if toks[i] == "server" { saw_server = true }
+        if toks[i] == "parse" { saw_parse = true }
+        if toks[i] == "json" { saw_json = true }
+        if toks[i] == "payload" { saw_payload = true }
+        i += 1u64
+    }
+    assert saw_http
+    assert saw_server
+    assert saw_parse
+    assert saw_json
+    assert saw_payload
+}
+
+test "inverted index binary roundtrip and ranking" {
+    let interner = StringInterner.new()
+    let idx = InvertedIndex.new()
+    idx.insert_symbol(0u32, mut interner, "parseToken", "mod::parseToken", "src/parser.rs")
+    idx.insert_symbol(1u32, mut interner, "parseTokenStream", "mod::parseTokenStream", "src/stream.rs")
+    assert idx.token_count() >= 3u64
+
+    let buf = std.bytes.Bytes.new()
+    idx.write_binary(mut buf)
+    let pos: u64 = 0u64
+    let idx2 = InvertedIndex.read_binary(buf.view_of(), mut pos) catch {
+        Malformed => {
+            std.test.fail_msg("index read_binary failed")
+            InvertedIndex.new()
+        }
+    }
+    assert pos == buf.len()
+    assert idx2.token_count() == idx.token_count()
+}
+
+test "parser rust extracts symbols imports calls impl and tests" {
+    let src = "use crate::core::{Token, Lexer};\npub struct Parser {\n}\npub trait Runnable {\n}\nimpl Runnable for Parser {\n    pub fn run(&self) {\n        helper_fn()\n    }\n}\n#[test]\nfn test_parser_runs() {\n    run()\n}\n"
+    let parsed = parse_source("src/parser.rs", src)
+    assert parsed.language == .Rust
+    assert parsed.is_test_file
+    assert test_has_import(parsed.imports, "crate::core")
+    assert test_has_sym(parsed.symbols, "Parser")
+    assert test_has_sym(parsed.symbols, "Runnable")
+    assert test_has_sym(parsed.symbols, "run")
+    assert test_has_sym(parsed.symbols, "test_parser_runs")
+    assert test_has_call(parsed.calls, "helper_fn")
+    assert test_has_type_rel(parsed.type_rels, "Runnable", .Implements)
+}
+
+test "parser typescript and javascript extract symbols heritage and tests" {
+    let ts_src = "import { BaseService } from \"./base\";\nexport interface Runner {\n}\nexport class WorkerService extends BaseService implements Runner {\n    execute() {\n        computeResult()\n    }\n}\nexport const helperArrow = (x: number) => {\n    return transform(x)\n}\n"
+    let parsed = parse_source("src/worker.ts", ts_src)
+    assert parsed.language == .TypeScript
+    assert test_has_import(parsed.imports, "./base")
+    assert test_has_sym(parsed.symbols, "Runner")
+    assert test_has_sym(parsed.symbols, "WorkerService")
+    assert test_has_sym(parsed.symbols, "execute")
+    assert test_has_sym(parsed.symbols, "helperArrow")
+    assert test_has_call(parsed.calls, "computeResult")
+    assert test_has_call(parsed.calls, "transform")
+    assert test_has_type_rel(parsed.type_rels, "BaseService", .Inherits)
+    assert test_has_type_rel(parsed.type_rels, "Runner", .Implements)
+
+    let js_src = "import { WorkerService } from \"./worker\";\ndescribe(\"worker\", () => {\n    execute()\n})\n"
+    let parsed_js = parse_source("src/worker.test.js", js_src)
+    assert parsed_js.language == .JavaScript
+    assert parsed_js.is_test_file
+    assert test_has_call(parsed_js.calls, "execute")
+}
+
+test "parser python extracts imports classes inheritance methods calls and tests" {
+    let py_src = "from core.models import BaseModel\nimport os\nclass UserModel(BaseModel):\n    def save(self):\n        persist_record()\ndef test_user_save():\n    save()\n"
+    let parsed = parse_source("app/user.py", py_src)
+    assert parsed.language == .Python
+    assert parsed.is_test_file
+    assert test_has_import(parsed.imports, "core.models")
+    assert test_has_import(parsed.imports, "os")
+    assert test_has_sym(parsed.symbols, "UserModel")
+    assert test_has_sym(parsed.symbols, "save")
+    assert test_has_sym(parsed.symbols, "test_user_save")
+    assert test_has_call(parsed.calls, "persist_record")
+    assert test_has_type_rel(parsed.type_rels, "BaseModel", .Inherits)
+}
+
+test "parser go extracts imports types functions methods and tests" {
+    let go_src = "package main\nimport (\n    \"fmt\"\n    \"net/http\"\n)\ntype Server struct {\n}\ntype Handler interface {\n}\nfunc (s *Server) Start() {\n    bootDeps()\n}\nfunc TestServerStart(t *testing.T) {\n    Start()\n}\n"
+    let parsed = parse_source("cmd/server.go", go_src)
+    assert parsed.language == .Go
+    assert parsed.is_test_file
+    assert test_has_import(parsed.imports, "fmt")
+    assert test_has_import(parsed.imports, "net/http")
+    assert test_has_sym(parsed.symbols, "Server")
+    assert test_has_sym(parsed.symbols, "Handler")
+    assert test_has_sym(parsed.symbols, "Start")
+    assert test_has_sym(parsed.symbols, "TestServerStart")
+    assert test_has_call(parsed.calls, "bootDeps")
+}
+
+test "codegraph end to end explore impact affected and shortest path" {
+    let g = CodeGraph.new("/repo")
+
+    let core_rs = "pub fn compute_score(x: i32) -> i32 {\n    x + 1\n}\n"
+    let svc_rs = "use crate::scoring::compute_score;\npub fn rank_items() {\n    compute_score(1)\n}\n"
+    let api_rs = "use crate::service::rank_items;\npub fn handle_request() {\n    rank_items()\n}\n"
+    let test_rs = "use crate::service::rank_items;\n#[test]\nfn test_rank_items() {\n    rank_items()\n}\n"
+
+    assert g.add_file_bytes("src/scoring.rs", core_rs, 100u64)
+    assert g.add_file_bytes("src/service.rs", svc_rs, 101u64)
+    assert g.add_file_bytes("src/api.rs", api_rs, 102u64)
+    assert g.add_file_bytes("src/scoring_test.rs", test_rs, 103u64)
+    g.finalize()
+
+    let st = g.stats()
+    assert st.files == 4u64
+    assert st.symbols >= 4u64
+    assert st.edges >= 3u64
+
+    // search_symbols & explore
+    let hits = g.search_symbols("compute_score", 5u64)
+    assert hits.len() >= 1u64
+    assert hits[0u64].name == "compute_score"
+
+    let exp = g.explore("rank_items", 5u64)
+    assert exp.symbols.len() >= 1u64
+    assert exp.neighbors.len() >= 1u64
+    assert exp.paths.len() >= 1u64
+
+    // impact: multi-hop reverse BFS from compute_score should reach rank_items and handle_request
+    let imp = g.impact("compute_score", 3u64, 20u64)
+    assert imp.len() >= 2u64
+    let saw_rank = false
+    let saw_handle = false
+    let ii: u64 = 0u64
+    while ii < imp.len() {
+        if imp[ii].fqn.contains("rank_items") { saw_rank = true }
+        if imp[ii].fqn.contains("handle_request") { saw_handle = true }
+        ii += 1u64
+    }
+    assert saw_rank
+    assert saw_handle
+
+    // affected_tests: changing src/scoring.rs should surface src/scoring_test.rs
+    let changed: Vec<str> = ["src/scoring.rs"]
+    let aff = g.affected_tests(changed, 10u64)
+    assert aff.len() >= 1u64
+    assert aff[0u64].rel_path == "src/scoring_test.rs"
+
+    // shortest_path: handle_request -> compute_score (2 hops)
+    let sp = g.shortest_path("handle_request", "compute_score", 5u64)
+    assert sp is .Some(_)
+    let .Some(path) = sp else { return }
+    assert path.len() >= 1u64
+
+    // Incremental update: identical bytes return false; changed bytes return true and increment counter
+    assert !g.update_file_bytes("src/scoring.rs", core_rs, 200u64)
+    let core_v2 = "pub fn compute_score(x: i32) -> i32 {\n    x + 2\n}\npub fn bonus() {}\n"
+    assert g.update_file_bytes("src/scoring.rs", core_v2, 201u64)
+    assert g.stats().incremental_updates == 1u64
+    assert g.file_symbols("src/scoring.rs").len() == 2u64
+
+    // remove_file tombstones file and symbols
+    assert g.remove_file("src/api.rs")
+    assert g.file_symbols("src/api.rs").len() == 0u64
+}

@@ -1,0 +1,485 @@
+namespace kite_ctx.protocol.trace
+
+// Antigravity transcript.jsonl and transcript_full.jsonl trace reader (pure).
+
+struct PendingAntigravityCall {
+    call_id: Option<str>
+    call: NormalizedToolCall
+}
+
+/// Incrementally parse new tool calls from Antigravity transcript text starting at
+/// byte `offset` and filtering out steps with `step_index <= after_step_index`.
+///
+/// When `final_turn` is false, an incomplete trailing line without a terminating `\n`
+/// is left unconsumed so the caller resumes cleanly on the next invocation.
+pub fn parse_antigravity_incremental_text(
+    text: str,
+    offset: u64,
+    after_step_index: i64,
+    final_turn: bool,
+) -> AntigravityDelta {
+    let effective_offset = if text.len() < offset { 0u64 } else { offset }
+    if effective_offset >= text.len() {
+        return AntigravityDelta {
+            items: Vec.new()
+            next_offset: effective_offset
+            last_step_index: after_step_index
+        }
+    }
+
+    let slice: view str = text[effective_offset..text.len()]
+    let consumed_len = if final_turn || slice.ends_with("\n") {
+        slice.len()
+    } else {
+        match rfind_byte(slice, 10u8) {
+            .Some(pos) => pos + 1u64
+            .None => {
+                return AntigravityDelta {
+                    items: Vec.new()
+                    next_offset: effective_offset
+                    last_step_index: after_step_index
+                }
+            }
+        }
+    }
+
+    let chunk: view str = slice[0..consumed_len]
+    let items: Vec<NormalizedToolCall> = Vec.new()
+    let pending: Vec<PendingAntigravityCall> = Vec.new()
+    let last_step_index = after_step_index
+
+    let at: u64 = 0u64
+    while at < chunk.len() {
+        let start = at
+        let end = std.bytes.next_line(chunk, mut at)
+        let line: view str = chunk[start..end]
+        let .Some(val) = parse_json_object_line(line) else {
+            continue
+        }
+
+        if extract_step_index(val) is .Some(step_idx) {
+            if step_idx <= after_step_index {
+                continue
+            }
+            if step_idx > last_step_index {
+                last_step_index = step_idx
+            }
+        }
+
+        let step_type = match get_str_view(val, "type") {
+            .Some(s) => std.text.ascii_lower_str(s.to_owned())
+            .None => ""
+        }
+
+        if step_type == "running" || step_type == "finish" || step_type == "system" {
+            continue
+        }
+
+        if step_type == "planner_response" {
+            flush_pending_antigravity(mut pending, mut items)
+            enqueue_planner_calls(val, mut pending)
+            continue
+        }
+
+        if step_type == "model" || step_type == "generic" || step_type == "tool_result" {
+            apply_antigravity_result_step(val, mut pending, mut items)
+        }
+    }
+
+    flush_pending_antigravity(mut pending, mut items)
+
+    AntigravityDelta {
+        items
+        next_offset: effective_offset + consumed_len
+        last_step_index
+    }
+}
+
+/// Parse a full Antigravity transcript into SessionTrace using an explicit session_id.
+pub fn parse_antigravity_session_text(session_id: str, text: str) -> SessionTrace {
+    let trace = SessionTrace.empty(.Antigravity, session_id)
+    let pending: Vec<PendingAntigravityCall> = Vec.new()
+    let usage = TokenUsageBreakdown.empty()
+    let has_usage = false
+
+    let at: u64 = 0u64
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line: view str = text[start..end]
+        let .Some(val) = parse_json_object_line(line) else {
+            continue
+        }
+
+        let sid: Option<str> = match get_non_empty_str(val, "session_id") {
+            .Some(s) => .Some(s)
+            .None => match get_non_empty_str(val, "conversation_id") {
+                .Some(s) => .Some(s)
+                .None => get_non_empty_str(val, "sessionId")
+            }
+        }
+        if sid is .Some(s) {
+            trace.session_id = s
+        }
+
+        let model: Option<str> = match get_non_empty_str(val, "model") {
+            .Some(s) => .Some(s)
+            .None => match get_non_empty_str(val, "model_name") {
+                .Some(s) => .Some(s)
+                .None => match val.get_view("metadata") {
+                    .Some(m) => get_non_empty_str(m, "model")
+                    .None => .None
+                }
+            }
+        }
+        if model is .Some(m) {
+            if trace.model is .None {
+                trace.model = .Some(m.clone())
+            }
+            if usage.model is .None {
+                usage.model = .Some(m)
+            }
+        }
+
+        let cwd_keys: Vec<str> = ["cwd", "workspace", "working_directory", "repo_root"]
+        let cki: u64 = 0u64
+        while cki < cwd_keys.len() {
+            if get_str_view(val, cwd_keys[cki]) is .Some(cwd) {
+                let dummy: Option<str> = .None
+                record_cwd(mut trace, mut dummy, cwd)
+            }
+            cki += 1u64
+        }
+
+        if extract_usage_from_step(val) is .Some(u) {
+            usage.merge(u)
+            has_usage = true
+        }
+
+        let step_type = match get_str_view(val, "type") {
+            .Some(s) => std.text.ascii_lower_str(s.to_owned())
+            .None => ""
+        }
+
+        if step_type == "running" || step_type == "finish" || step_type == "system" {
+            continue
+        }
+
+        if step_type == "user_input" || step_type == "user" {
+            trace.prompts = sat_add_u64(trace.prompts, 1u64)
+            continue
+        }
+
+        if step_type == "planner_response" {
+            flush_pending_antigravity(mut pending, mut trace.tool_calls)
+            enqueue_planner_calls(val, mut pending)
+            let pi: u64 = 0u64
+            while pi < pending.len() {
+                if pending[pi].call.cwd is .Some(cwd) {
+                    let dummy: Option<str> = .None
+                    record_cwd(mut trace, mut dummy, cwd)
+                }
+                pi += 1u64
+            }
+            continue
+        }
+
+        if step_type == "model" || step_type == "generic" || step_type == "tool_result" {
+            apply_antigravity_result_step(val, mut pending, mut trace.tool_calls)
+        }
+    }
+
+    flush_pending_antigravity(mut pending, mut trace.tool_calls)
+
+    let ci: u64 = 0u64
+    while ci < trace.tool_calls.len() {
+        let name = trace.tool_calls[ci].name.trim_view()
+        if !name.is_empty() {
+            catalog_insert_if_missing(mut trace.tool_catalog, name, "")
+        }
+        ci += 1u64
+    }
+
+    if has_usage {
+        trace.usage = .Some(usage)
+    }
+    trace
+}
+
+/// Parse a full Antigravity transcript inferring the session ID from the transcript path layout:
+/// `.../<session_id>/.system_generated/logs/transcript.jsonl`.
+pub fn parse_antigravity_session_for_path(path: str, text: str) -> SessionTrace {
+    parse_antigravity_session_text(infer_antigravity_session_id(path), text)
+}
+
+pub fn infer_antigravity_session_id(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let marker = "/.system_generated/logs/"
+    let idx = try {
+        norm.find(marker)?
+    } catch {
+        NotFound => return session_id_from_path(path)
+    }
+    let before: view str = norm[0..idx]
+    let start = match rfind_byte(before, 47u8) {
+        .Some(pos) => pos + 1u64
+        .None => 0u64
+    }
+    let sid: view str = before[start..before.len()]
+    if sid.is_empty() {
+        session_id_from_path(path)
+    } else {
+        sid.to_owned()
+    }
+}
+
+fn extract_step_index(val: std.json.Value) -> Option<i64> {
+    if val.get_view("step_index") is .Some(v) {
+        if v.as_i64() is .Some(i) {
+            return .Some(i)
+        }
+    }
+    if val.get_view("stepIndex") is .Some(v) {
+        return v.as_i64()
+    }
+    .None
+}
+
+fn enqueue_planner_calls(val: std.json.Value, mut pending: Vec<PendingAntigravityCall>) {
+    let .Some(calls) = val.get_view("tool_calls") else {
+        return
+    }
+    if !calls.is_array() {
+        return
+    }
+    let step_cwd = get_non_empty_str(val, "cwd")
+
+    let i: u64 = 0u64
+    while i < calls.len() {
+        if calls.at_view(i) is .Some(call) {
+            let name = match get_non_empty_str(call, "name") {
+                .Some(s) => s
+                .None => match get_non_empty_str(call, "tool") {
+                    .Some(s) => s
+                    .None => ""
+                }
+            }
+            if name.is_empty() {
+                i += 1u64
+                continue
+            }
+            let args = if call.get_view("args") is .Some(a) {
+                a.to_owned()
+            } else if call.get_view("arguments") is .Some(a) {
+                a.to_owned()
+            } else {
+                get_value_or_null(call, "input")
+            }
+            let call_id: Option<str> = match get_str_view(call, "id") {
+                .Some(s) => .Some(s.to_owned())
+                .None => match get_str_view(call, "call_id") {
+                    .Some(s) => .Some(s.to_owned())
+                    .None => match get_str_view(call, "tool_call_id") {
+                        .Some(s) => .Some(s.to_owned())
+                        .None => .None
+                    }
+                }
+            }
+            let cwd: Option<str> = match get_non_empty_str(args, "Cwd") {
+                .Some(s) => .Some(s)
+                .None => match get_non_empty_str(args, "cwd") {
+                    .Some(s) => .Some(s)
+                    .None => step_cwd.clone()
+                }
+            }
+
+            pending.push(PendingAntigravityCall {
+                call_id
+                call: NormalizedToolCall {
+                    name: name.clone()
+                    canonical_kind: canonicalize_tool_name(name)
+                    args_summary: summarize_args(args, 240u64)
+                    command: extract_command_from_args(args)
+                    file_paths: extract_file_paths_from_args(args)
+                    output_text: .None
+                    exit_code: .None
+                    is_error: false
+                    cwd
+                }
+            })
+        }
+        i += 1u64
+    }
+}
+
+fn apply_antigravity_result_step(
+    val: std.json.Value,
+    mut pending: Vec<PendingAntigravityCall>,
+    mut out: Vec<NormalizedToolCall>,
+) {
+    if pending.is_empty() {
+        return
+    }
+    let call_id: Option<str> = match get_str_view(val, "tool_call_id") {
+        .Some(s) => .Some(s.to_owned())
+        .None => match get_str_view(val, "call_id") {
+            .Some(s) => .Some(s.to_owned())
+            .None => match get_str_view(val, "id") {
+                .Some(s) => .Some(s.to_owned())
+                .None => .None
+            }
+        }
+    }
+
+    let match_pos: u64 = 0u64
+    if call_id is .Some(cid) {
+        let j: u64 = 0u64
+        while j < pending.len() {
+            if pending[j].call_id is .Some(pid) {
+                if pid == cid {
+                    match_pos = j
+                    break
+                }
+            }
+            j += 1u64
+        }
+    }
+
+    let removed = try {
+        pending.remove(match_pos)?
+    } catch {
+        NotFound => return
+    }
+    let item = removed.call
+    let output = extract_step_output(val)
+    let status = match get_str_view(val, "status") {
+        .Some(s) => std.text.ascii_lower_str(s.trim())
+        .None => ""
+    }
+    let status_err = status == "error" || status == "invalid" || status == "failed"
+
+    let explicit_exit: Option<i64> = match val.get_view("exit_code") {
+        .Some(v) => v.as_i64()
+        .None => match val.get_view("exitCode") {
+            .Some(v) => v.as_i64()
+            .None => .None
+        }
+    }
+    let parsed_exit: Option<i64> = match explicit_exit {
+        .Some(c) => .Some(c)
+        .None => match output {
+            .Some(text) => extract_exit_code_from_text(text)
+            .None => .None
+        }
+    }
+    let explicit_err = match val.get_view("is_error") {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b
+            .None => false
+        }
+        .None => match val.get_view("isError") {
+            .Some(v) => match v.as_bool() {
+                .Some(b) => b
+                .None => false
+            }
+            .None => false
+        }
+    }
+    let nonzero_exit = match parsed_exit {
+        .Some(c) => c != 0i64
+        .None => false
+    }
+
+    item.output_text = output
+    item.exit_code = parsed_exit
+    item.is_error = status_err || explicit_err || nonzero_exit
+    out.push(move item)
+}
+
+fn flush_pending_antigravity(
+    mut pending: Vec<PendingAntigravityCall>,
+    mut out: Vec<NormalizedToolCall>,
+) {
+    let i: u64 = 0u64
+    while i < pending.len() {
+        out.push(pending[i].call.clone())
+        i += 1u64
+    }
+    pending.clear()
+}
+
+fn extract_step_output(val: std.json.Value) -> Option<str> {
+    let keys: Vec<str> = ["content", "output", "result", "response", "error"]
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if val.get_view(keys[i]) is .Some(v) {
+            if v.as_str_view() is .Some(s) {
+                if !s.is_empty() {
+                    return .Some(s.to_owned())
+                }
+            } else if !v.is_null() {
+                return .Some(v.encode())
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn extract_usage_from_step(val: std.json.Value) -> Option<TokenUsageBreakdown> {
+    let usage_obj = match val.get_view("usage") {
+        .Some(u) => u
+        .None => match val.get_view("token_usage") {
+            .Some(u) => u
+            .None => match val.get_view("metadata") {
+                .Some(m) => match m.get_view("usage") {
+                    .Some(u) => u
+                    .None => return .None
+                }
+                .None => return .None
+            }
+        }
+    }
+    if !usage_obj.is_object() {
+        return .None
+    }
+
+    let input_tokens = match usage_obj.get_view("input_tokens") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => match usage_obj.get_view("prompt_tokens") {
+            .Some(v) => v.as_u64() ?? 0u64
+            .None => 0u64
+        }
+    }
+    let cache_read_input_tokens = match usage_obj.get_view("cache_read_tokens") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => match usage_obj.get_view("cache_read_input_tokens") {
+            .Some(v) => v.as_u64() ?? 0u64
+            .None => match usage_obj.get_view("cached_tokens") {
+                .Some(v) => v.as_u64() ?? 0u64
+                .None => 0u64
+            }
+        }
+    }
+    let output_tokens = match usage_obj.get_view("output_tokens") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => match usage_obj.get_view("completion_tokens") {
+            .Some(v) => v.as_u64() ?? 0u64
+            .None => 0u64
+        }
+    }
+
+    if input_tokens == 0u64 && cache_read_input_tokens == 0u64 && output_tokens == 0u64 {
+        return .None
+    }
+
+    .Some(TokenUsageBreakdown {
+        input_tokens
+        cache_read_input_tokens
+        cache_creation_5m_input_tokens: 0u64
+        cache_creation_1h_input_tokens: 0u64
+        output_tokens
+        requests: 1u64
+        model: .None
+    })
+}

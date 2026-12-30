@@ -1,0 +1,403 @@
+namespace kite_ctx.runtime.tools_read
+
+// Batched symbol outlines and targeted line slices (`kite_outline` / `kite_read_slices`).
+
+pub const MAX_OUTLINE_PATHS: u64 = 40u64
+pub const MAX_SLICE_SPECS: u64 = 30u64
+pub const MIN_OUTLINE_MAX_BYTES: u64 = 1_000u64
+
+@derive(Eq, Show)
+pub struct FileSliceSpec {
+    pub path: str
+    pub ranges: Vec<(u64, u64)>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OutlineRequest {
+    pub cwd: Option<str> = .None
+    pub paths: Vec<str>
+    pub max_bytes: Option<u64> = .None
+    pub fresh: Option<bool> = .None
+    pub session_id: Option<str> = .None
+    pub agent: Option<str> = .None
+    pub provider: Option<str> = .None
+    pub model: Option<str> = .None
+    pub skip_read_cache_dedup: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ReadSlicesRequest {
+    pub cwd: Option<str> = .None
+    pub outlines: Option<Vec<str>> = .None
+    pub slices: Option<Vec<FileSliceSpec>> = .None
+    pub line_ranges: Option<Vec<str>> = .None
+    pub max_bytes: Option<u64> = .None
+    pub fresh: Option<bool> = .None
+    pub session_id: Option<str> = .None
+    pub agent: Option<str> = .None
+    pub provider: Option<str> = .None
+    pub model: Option<str> = .None
+    pub skip_read_cache_dedup: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OutlineSlicesResponse {
+    pub text: str
+    pub files_processed: u64
+    pub cache_hits: u64
+    pub diff_deltas: u64
+    pub raw_bytes: u64
+    pub delivered_bytes: u64
+    pub elapsed_ms: u64
+}
+
+priv fn parse_positive_u64(s: str) -> Option<u64> {
+    let trimmed: view str = s.trim_view()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    let n = trimmed.len()
+    while i < n {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let digit = (b - '0').to_u64()
+        acc = acc * 10u64 + digit
+        i += 1u64
+    }
+    if acc == 0u64 {
+        .None
+    } else {
+        .Some(acc)
+    }
+}
+
+priv fn rfind_colon(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == ':' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Parse shorthand `"path:start-end,start2-end2"` (supporting Windows `C:\...` drive prefixes).
+pub fn parse_line_range_spec(spec: str) -> Option<FileSliceSpec> {
+    let trimmed: view str = spec.trim_view()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let .Some(colon) = rfind_colon(trimmed) else {
+        return .None
+    }
+    if colon == 1u64 {
+        let c = trimmed.byte(0u64)
+        let is_alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if is_alpha {
+            return .None
+        }
+    }
+    let path: str = trimmed[0u64..colon].trim()
+    let ranges_part: str = trimmed[colon + 1u64..trimmed.len()].trim()
+    if path.is_empty() || ranges_part.is_empty() {
+        return .None
+    }
+
+    let ranges: Vec<(u64, u64)> = []
+    let tokens = ranges_part.split(",")
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let part: view str = tokens[i].trim_view()
+        if part.is_empty() {
+            return .None
+        }
+    let dash_opt: Option<u64> = try {
+        .Some(part.find("-")?)
+    } catch {
+        NotFound => .None
+    }
+        if dash_opt is .Some(dash) {
+            let start_str: view str = part[0u64..dash]
+            let end_str: view str = part[dash + 1u64..part.len()]
+            let .Some(start) = parse_positive_u64(start_str) else {
+                return .None
+            }
+            let .Some(end) = parse_positive_u64(end_str) else {
+                return .None
+            }
+            if end < start {
+                return .None
+            }
+            ranges.push((start, end))
+        } else {
+            let .Some(line) = parse_positive_u64(part) else {
+                return .None
+            }
+            ranges.push((line, line))
+        }
+        i += 1u64
+    }
+    if ranges.is_empty() {
+        return .None
+    }
+    .Some(FileSliceSpec {
+        path: move path
+        ranges: move ranges
+    })
+}
+
+/// Extract 1-based inclusive line slice `[start, end]` from UTF-8 text.
+pub fn extract_slice_lines(text: str, start: u64, end: u64) -> str {
+    if text.is_empty() {
+        return "".clone()
+    }
+    let lines = text.lines()
+    if lines.is_empty() {
+        return "".clone()
+    }
+    let s = if start < 1u64 { 1u64 } else if start > lines.len() { lines.len() } else { start }
+    let e = if end < s { s } else if end > lines.len() { lines.len() } else { end }
+    let out: Vec<str> = Vec.with_capacity<str>(e - s + 1u64)
+    let i = s - 1u64
+    while i < e {
+        out.push(lines[i].clone())
+        i += 1u64
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn is_outline_signature_line(trimmed: view str) -> bool {
+    if trimmed.is_empty() {
+        return false
+    }
+    if trimmed.starts_with("pub fn ") || trimmed.starts_with("fn ") || trimmed.starts_with("priv fn ") || trimmed.starts_with("pub async fn ") || trimmed.starts_with("async fn ") {
+        return true
+    }
+    if trimmed.starts_with("pub struct ") || trimmed.starts_with("struct ") || trimmed.starts_with("pub enum ") || trimmed.starts_with("enum ") || trimmed.starts_with("pub trait ") || trimmed.starts_with("trait ") || trimmed.starts_with("impl ") || trimmed.starts_with("impl<") {
+        return true
+    }
+    if trimmed.starts_with("export function ") || trimmed.starts_with("function ") || trimmed.starts_with("export class ") || trimmed.starts_with("class ") || trimmed.starts_with("export interface ") || trimmed.starts_with("interface ") || trimmed.starts_with("export type ") || trimmed.starts_with("def ") || trimmed.starts_with("func ") || trimmed.starts_with("type ") {
+        return true
+    }
+    if trimmed.starts_with("pub const ") || trimmed.starts_with("const ") || trimmed.starts_with("pub mod ") || trimmed.starts_with("namespace ") {
+        return true
+    }
+    false
+}
+
+/// Extract structural symbol signature lines with 1-based line numbers.
+pub fn extract_file_outline(display_path: str, full_text: str) -> str {
+    let lines = full_text.lines()
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let trimmed: str = lines[i].trim()
+        if is_outline_signature_line(trimmed) {
+            let ln = i + 1u64
+            let sig = if trimmed.len() > 140u64 {
+                slice_utf8_prefix_safe(trimmed, 137u64)
+            } else {
+                move trimmed
+            }
+            out.push("L${ln}: ${sig}")
+        }
+        i += 1u64
+    }
+    if out.is_empty() {
+        "(no top-level symbols detected in ${display_path})"
+    } else {
+        std.text.join(out, "\n")
+    }
+}
+
+priv fn clamp_outline_max_bytes(requested: Option<u64>) -> u64 {
+    let v = requested ?? DEFAULT_INLINE_MAX_BYTES
+    if v < MIN_OUTLINE_MAX_BYTES {
+        MIN_OUTLINE_MAX_BYTES
+    } else if v > DEFAULT_INLINE_MAX_BYTES {
+        DEFAULT_INLINE_MAX_BYTES
+    } else {
+        v
+    }
+}
+
+priv fn process_outline_item(
+    cwd: Option<str>,
+    display_path: str,
+    mut sections: Vec<(str, str)>,
+    mut seen_files: Set<str>,
+    mut raw_bytes: u64,
+) needs { std.sys.Fs } {
+    let base = resolve_base_cwd(cwd)
+    let resolved = resolve_target_path(base, .Some(display_path.clone()))
+    let text = std.sys.Fs.read_text(resolved) catch {
+        _ => {
+            sections.push(("## ${display_path}\n", "[error: failed to read file]".clone()))
+            return
+        }
+    }
+    let lines = text.lines()
+    let total_lines = if lines.is_empty() { 1u64 } else { lines.len() }
+    let norm = normalize_slashes(resolved)
+    let _ = seen_files.insert(move norm)
+    raw_bytes += text.len()
+    let outline = extract_file_outline(display_path, text)
+    sections.push(("## ${display_path} (${total_lines} lines)\n", move outline))
+}
+
+priv fn process_slice_item(
+    cwd: Option<str>,
+    spec: FileSliceSpec,
+    mut sections: Vec<(str, str)>,
+    mut seen_files: Set<str>,
+    mut raw_bytes: u64,
+) needs { std.sys.Fs } {
+    let base = resolve_base_cwd(cwd)
+    let resolved = resolve_target_path(base, .Some(spec.path.clone()))
+    let text = std.sys.Fs.read_text(resolved) catch {
+        _ => {
+            let p = spec.path
+            sections.push(("## ${p}\n", "[error: failed to read file]".clone()))
+            return
+        }
+    }
+    let norm = normalize_slashes(resolved)
+    let _ = seen_files.insert(move norm)
+    raw_bytes += text.len()
+
+    let i: u64 = 0u64
+    while i < spec.ranges.len() {
+        let start = spec.ranges[i].0
+        let end = spec.ranges[i].1
+        let body = extract_slice_lines(text, start, end)
+        let p = spec.path
+        let header = "## ${p}:${start}-${end}\n"
+        sections.push((move header, move body))
+        i += 1u64
+    }
+}
+
+priv fn finalize_outline_response(
+    sections: [(str, str)],
+    files_processed: u64,
+    raw_bytes: u64,
+    max_bytes: u64,
+    start_ns: u64,
+) -> OutlineSlicesResponse needs { std.sys.Clock } {
+    let parts: Vec<str> = Vec.with_capacity<str>(sections.len())
+    let i: u64 = 0u64
+    while i < sections.len() {
+        let h = sections[i].0
+        let b = sections[i].1
+        parts.push("${h}${b}")
+        i += 1u64
+    }
+    let combined = std.text.join(parts, "\n\n")
+    let final_text = if combined.len() <= max_bytes {
+        combined
+    } else {
+        let n = sections.len()
+        let join_bytes = if n > 1u64 { (n - 1u64) * 2u64 } else { 0u64 }
+        let sec_budget = if max_bytes > join_bytes { max_bytes - join_bytes } else { 0u64 }
+        let fitted = fit_sections_to_budget(sections, sec_budget, GENERAL_HEAD_RATIO)
+        let fparts: Vec<str> = Vec.with_capacity<str>(fitted.len())
+        let j: u64 = 0u64
+        while j < fitted.len() {
+            let fh = fitted[j].0
+            let fb = fitted[j].1
+            fparts.push("${fh}${fb}")
+            j += 1u64
+        }
+        let preview = std.text.join(fparts, "\n\n")
+        if preview.len() <= max_bytes {
+            preview
+        } else {
+            truncate_utf8_head_tail_safe(preview, max_bytes, GENERAL_HEAD_RATIO, .None)
+        }
+    }
+    let delivered = final_text.len()
+    OutlineSlicesResponse {
+        text: move final_text
+        files_processed: files_processed
+        cache_hits: 0u64
+        diff_deltas: 0u64
+        raw_bytes: raw_bytes
+        delivered_bytes: delivered
+        elapsed_ms: elapsed_ms_since(start_ns)
+    }
+}
+
+/// Execute batched structural symbol outlines across up to `MAX_OUTLINE_PATHS` files.
+pub fn execute_outline(req: OutlineRequest) -> OutlineSlicesResponse needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let max_bytes = clamp_outline_max_bytes(req.max_bytes)
+    let sections: Vec<(str, str)> = []
+    let seen = Set.new<str>()
+    let raw_bytes: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < req.paths.len() && i < MAX_OUTLINE_PATHS {
+        let trimmed: view str = req.paths[i].trim_view()
+        if !trimmed.is_empty() {
+            process_outline_item(req.cwd, trimmed, mut sections, mut seen, mut raw_bytes)
+        }
+        i += 1u64
+    }
+    finalize_outline_response(sections, seen.len(), raw_bytes, max_bytes, start_ns)
+}
+
+/// Execute batched symbol outlines and targeted line slices.
+pub fn execute_read_slices(req: ReadSlicesRequest) -> OutlineSlicesResponse needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let max_bytes = clamp_outline_max_bytes(req.max_bytes)
+    let sections: Vec<(str, str)> = []
+    let seen = Set.new<str>()
+    let raw_bytes: u64 = 0u64
+
+    if req.outlines is .Some(outlines) {
+        let i: u64 = 0u64
+        while i < outlines.len() && i < MAX_OUTLINE_PATHS {
+            let trimmed: view str = outlines[i].trim_view()
+            if !trimmed.is_empty() {
+                process_outline_item(req.cwd, trimmed, mut sections, mut seen, mut raw_bytes)
+            }
+            i += 1u64
+        }
+    }
+
+    let specs: Vec<FileSliceSpec> = []
+    if req.slices is .Some(slices) {
+        let i: u64 = 0u64
+        while i < slices.len() && specs.len() < MAX_SLICE_SPECS {
+            specs.push(slices[i].clone())
+            i += 1u64
+        }
+    }
+    if req.line_ranges is .Some(lr) {
+        let i: u64 = 0u64
+        while i < lr.len() && specs.len() < MAX_SLICE_SPECS {
+            let trimmed: view str = lr[i].trim_view()
+            if !trimmed.is_empty() {
+                if parse_line_range_spec(trimmed) is .Some(parsed) {
+                    specs.push(move parsed)
+                } else {
+                    sections.push(("## ${trimmed}\n", "[error: invalid line range spec]".clone()))
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    let s_idx: u64 = 0u64
+    while s_idx < specs.len() && s_idx < MAX_SLICE_SPECS {
+        process_slice_item(req.cwd, specs[s_idx], mut sections, mut seen, mut raw_bytes)
+        s_idx += 1u64
+    }
+
+    finalize_outline_response(sections, seen.len(), raw_bytes, max_bytes, start_ns)
+}

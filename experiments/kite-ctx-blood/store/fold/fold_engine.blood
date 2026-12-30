@@ -1,0 +1,1381 @@
+namespace kite_ctx.store.fold
+
+/// Tier-1 fold doctrine: compress raw message spans into high-signal historical summaries.
+pub const DOCTRINE_T1: str = "[Kite Fold Doctrine T1]\nSummarize completed message spans strictly as historical fact.\nPreserve verbatim: file:line paths, symbol signatures, exact error messages, architectural decisions with rationale, media/CCR handles, and an explicit 'Open objectives:' carry-forward list. Never invent unverified outcomes."
+
+/// Tier-2 fold doctrine: consolidate multiple aged Tier-1 blocks into a cohesive milestone block.
+pub const DOCTRINE_T2: str = "[Kite Fold Doctrine T2]\nConsolidate aged Tier-1 blocks into a higher-level milestone summary.\nRetain all unresolved 'Open objectives:', active file:line references, contract invariants, and CCR pointers while removing superseded intermediate steps."
+
+/// Tier-3 fold doctrine: distill multiple aged Tier-2 milestone blocks into long-horizon session memory.
+pub const DOCTRINE_T3: str = "[Kite Fold Doctrine T3]\nDistill aged Tier-2 milestone blocks into compact long-horizon session context.\nPreserve core architecture decisions, active constraints, persistent file:line anchors, CCR recovery hashes, and remaining 'Open objectives:' as historical fact."
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FoldRole {
+    System
+    User
+    Assistant
+    Tool
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FoldContentType {
+    Text
+    ToolCall
+    ToolResult
+    Reasoning
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FoldMessage {
+    pub id: str
+    pub role: FoldRole
+    pub content_type: FoldContentType
+    pub text: str
+    pub tool_name: Option<str> = .None
+    pub tool_call_id: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BlockGeneration {
+    Young
+    Old
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FoldBlock {
+    pub block_id: str
+    pub run_id: str
+    pub tier: u8
+    pub topic: str
+    pub summary: str
+    pub direct_message_ids: Vec<str>
+    pub effective_message_ids: Vec<str>
+    pub direct_block_ids: Vec<str>
+    pub ccr_hash: Option<str> = .None
+    pub created_at: i64
+    pub survived_count: u64
+    pub generation: BlockGeneration
+    pub active: bool
+    pub restored_inline: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CompressibleRange {
+    pub start_ref: str
+    pub end_ref: str
+    pub count: u64
+    pub tokens: u64
+    pub tool_pct: u8
+    pub text_pct: u8
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FoldNudgeDecision {
+    pub should_inject: bool
+    pub reason: str
+    pub compressible_ranges: Vec<CompressibleRange>
+    pub target_tier: Option<u8> = .None
+    pub fast_path_skipped: bool
+}
+
+@derive(Show, std.Json)
+pub struct FoldConfig {
+    pub window_tokens: u64
+    pub fast_path_ratio: f64
+    pub min_context_ratio: f64
+    pub growth_floor_tokens: u64
+    pub preserve_recent_messages: u64
+    pub promotion_threshold: u64
+    pub tier2_trigger_blocks: u64
+    pub tier3_trigger_blocks: u64
+}
+
+pub fn FoldConfig.default() -> FoldConfig {
+    FoldConfig {
+        window_tokens: 200_000u64
+        fast_path_ratio: 0.35
+        min_context_ratio: 0.45
+        growth_floor_tokens: 50_000u64
+        preserve_recent_messages: 6u64
+        promotion_threshold: 3u64
+        tier2_trigger_blocks: 8u64
+        tier3_trigger_blocks: 6u64
+    }
+}
+
+@derive(Show, std.Json)
+pub struct FoldState {
+    pub blocks: Vec<FoldBlock>
+    pub ref_by_raw: Map<str, str>
+    pub raw_by_ref: Map<str, str>
+    pub next_ref_num: u64
+    pub next_block_id: u64
+    pub next_run_id: u64
+    pub baseline_tokens: u64
+    pub last_nudge_tokens: u64
+    pub tokens_compressed: u64
+    pub compression_count: u64
+}
+
+pub fn FoldState.default() -> FoldState {
+    FoldState {
+        blocks: []
+        ref_by_raw: Map.new<str, str>()
+        raw_by_ref: Map.new<str, str>()
+        next_ref_num: 1u64
+        next_block_id: 1u64
+        next_run_id: 1u64
+        baseline_tokens: 0u64
+        last_nudge_tokens: 0u64
+        tokens_compressed: 0u64
+        compression_count: 0u64
+    }
+}
+
+@derive(Show, std.Json)
+pub struct FoldTurnOutput {
+    pub messages: Vec<FoldMessage>
+    pub state: FoldState
+    pub nudge: FoldNudgeDecision
+    pub doctrine_active: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FoldRangeSpec {
+    pub start_ref: str
+    pub end_ref: str
+    pub summary: str
+    pub topic: Option<str> = .None
+}
+
+@derive(Show, std.Json)
+pub struct ApplyFoldResult {
+    pub state: FoldState
+    pub blocks_created: u64
+    pub tokens_compressed: u64
+    pub summary_tokens: u64
+    pub divergence_start_tokens: u64
+    pub created_block_ids: Vec<str>
+    pub errors: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ForkAdoptionPlan {
+    pub adopted_block_ids: Vec<str>
+    pub skipped_block_ids: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DecompressToFileReceipt {
+    pub block_id: str
+    pub path: str
+    pub line_count: u64
+    pub token_count: u64
+    pub ccr_hash: str
+}
+
+/// Format a monotonic message reference (`m00001`..`m99999`, natural width at `>= 100_000`).
+pub fn format_ref(n: u64) -> str {
+    let digits = ""
+    std.text.push_u64(mut digits, n)
+    if n < 100_000u64 {
+        let out = "m"
+        let pad = if digits.len() < 5u64 { 5u64 - digits.len() } else { 0u64 }
+        let i: u64 = 0u64
+        while i < pad {
+            out.push("0")
+            i += 1u64
+        }
+        out.push(digits)
+        out
+    } else {
+        "m${digits}"
+    }
+}
+
+priv fn sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn sat_sub_u8(a: u8, b: u8) -> u8 {
+    if a > b { a - b } else { 0u8 }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn max_u8(a: u8, b: u8) -> u8 {
+    if a > b { a } else { b }
+}
+
+priv fn clone_messages(messages: [FoldMessage]) -> Vec<FoldMessage> {
+    let out: Vec<FoldMessage> = Vec.with_capacity<FoldMessage>(messages.len())
+    for m in messages {
+        out.push(m.clone())
+    }
+    out
+}
+
+priv fn has_active_unrestored_blocks(state: FoldState) -> bool {
+    for b in state.blocks {
+        if b.active && !b.restored_inline {
+            return true
+        }
+    }
+    false
+}
+
+/// Pure, deterministic per-turn pipeline:
+/// `assign_refs -> fast_path_check -> advance_generations -> prune_view -> decide_nudge`.
+pub fn process_turn(messages: [FoldMessage], state: FoldState, config: FoldConfig, token_count: u64) -> FoldTurnOutput {
+    let next_state = state.clone()
+    if next_state.next_ref_num == 0u64 {
+        next_state.next_ref_num = 1u64
+    }
+    if next_state.next_block_id == 0u64 {
+        next_state.next_block_id = 1u64
+    }
+    if next_state.next_run_id == 0u64 {
+        next_state.next_run_id = 1u64
+    }
+
+    // 1. Assign stable monotonic mNNNNN refs for unseen message IDs.
+    for msg in messages {
+        if !next_state.ref_by_raw.contains(msg.id) {
+            let r = format_ref(next_state.next_ref_num)
+            next_state.next_ref_num += 1u64
+            next_state.ref_by_raw.insert(msg.id.clone(), r.clone())
+            next_state.raw_by_ref.insert(move r, msg.id.clone())
+        }
+    }
+
+    let has_active = has_active_unrestored_blocks(next_state)
+    let fast_path_threshold = (config.window_tokens.to_f64() * config.fast_path_ratio).to_u64()
+
+    // 2. No-compression fast-path when context fits comfortably and no active blocks exist.
+    if token_count < fast_path_threshold && !has_active {
+        return FoldTurnOutput {
+            messages: clone_messages(messages)
+            state: move next_state
+            nudge: FoldNudgeDecision {
+                should_inject: false
+                reason: "below fast-path threshold"
+                compressible_ranges: []
+                target_tier: .None
+                fast_path_skipped: true
+            }
+            doctrine_active: false
+        }
+    }
+
+    // 3. Advance survived_count on active blocks and promote Young -> Old.
+    let bi: u64 = 0u64
+    while bi < next_state.blocks.len() {
+        if next_state.blocks[bi].active {
+            next_state.blocks[bi].survived_count += 1u64
+            if next_state.blocks[bi].survived_count >= config.promotion_threshold {
+                next_state.blocks[bi].generation = .Old
+            }
+        }
+        bi += 1u64
+    }
+
+    // 4. Rebuild visible view with first-user pin, protected recent zone, and pair safety.
+    let (pruned, protected_indices, covered_indices) = prune_view(messages, next_state, config.preserve_recent_messages)
+
+    // 5. Decide growth-gated nudge without disclosing fill-ratio percentages.
+    let nudge = decide_nudge(messages, mut next_state, config, token_count, protected_indices, covered_indices)
+    let doctrine_active = nudge.should_inject || has_active
+
+    FoldTurnOutput {
+        messages: move pruned
+        state: move next_state
+        nudge: move nudge
+        doctrine_active: doctrine_active
+    }
+}
+
+priv fn compute_protected_indices(messages: [FoldMessage], preserve_recent_messages: u64) -> Set<u64> {
+    let protected = Set.new<u64>()
+    let n = messages.len()
+    if n == 0u64 {
+        return protected
+    }
+
+    let first_user: Option<u64> = .None
+    let last_user: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        let msg = messages[i]
+        if msg.role == .System {
+            let _ = protected.insert(i)
+        }
+        if msg.role == .User && msg.content_type == .Text {
+            if first_user is .None {
+                first_user = .Some(i)
+            }
+            last_user = .Some(i)
+        }
+        i += 1u64
+    }
+
+    if first_user is .Some(fu) {
+        let _ = protected.insert(fu)
+    }
+    if last_user is .Some(lu) {
+        let _ = protected.insert(lu)
+    }
+
+    let recent_start = sat_sub(n, preserve_recent_messages)
+    let r = recent_start
+    while r < n {
+        let _ = protected.insert(r)
+        r += 1u64
+    }
+
+    expand_pair_protection(messages, mut protected)
+    protected
+}
+
+priv fn expand_pair_protection(messages: [FoldMessage], mut keep: Set<u64>) {
+    let n = messages.len()
+    let by_call_id = Map.new<str, Vec<u64>>()
+    let i: u64 = 0u64
+    while i < n {
+        if messages[i].tool_call_id is .Some(cid) {
+            if !cid.is_empty() {
+                if by_call_id.get_view_str(cid) is .Some(existing) {
+                    let list = existing.to_owned()
+                    list.push(i)
+                    by_call_id.insert(cid.clone(), move list)
+                } else {
+                    let list: Vec<u64> = [i]
+                    by_call_id.insert(cid.clone(), move list)
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    let changed = true
+    while changed {
+        changed = false
+        for cid in by_call_id.keys_view() {
+            if by_call_id.get_view_str(cid) is .Some(indices) {
+                let any_kept = false
+                for idx in indices {
+                    if keep.contains(idx) {
+                        any_kept = true
+                    }
+                }
+                if any_kept {
+                    for idx in indices {
+                        if keep.insert(idx) {
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+        let j: u64 = 0u64
+        while j + 1u64 < n {
+            if messages[j].role == .Assistant
+                && messages[j].content_type == .ToolCall
+                && messages[j + 1u64].role == .Tool
+                && messages[j + 1u64].content_type == .ToolResult
+            {
+                let a = keep.contains(j)
+                let b = keep.contains(j + 1u64)
+                if a != b {
+                    let _ = keep.insert(j)
+                    let _ = keep.insert(j + 1u64)
+                    changed = true
+                }
+            }
+            j += 1u64
+        }
+    }
+}
+
+priv fn prune_view(messages: [FoldMessage], state: FoldState, preserve_recent_messages: u64) -> (Vec<FoldMessage>, Set<u64>, Set<u64>) {
+    let protected = compute_protected_indices(messages, preserve_recent_messages)
+    let n = messages.len()
+    let keep = Set.new<u64>()
+    let k: u64 = 0u64
+    while k < n {
+        let _ = keep.insert(k)
+        k += 1u64
+    }
+
+    let covered_by_block = Map.new<u64, u64>()
+    let covered_indices = Set.new<u64>()
+
+    let b_idx: u64 = 0u64
+    while b_idx < state.blocks.len() {
+        let block = state.blocks[b_idx]
+        if block.active && !block.restored_inline {
+            let eff = Set.new<str>()
+            for id in block.effective_message_ids {
+                let _ = eff.insert(id.clone())
+            }
+            let m_idx: u64 = 0u64
+            while m_idx < n {
+                if eff.contains(messages[m_idx].id) {
+                    let _ = covered_indices.insert(m_idx)
+                    if !protected.contains(m_idx) {
+                        let _ = keep.remove(m_idx)
+                        if !covered_by_block.contains(m_idx) {
+                            covered_by_block.insert(m_idx, b_idx)
+                        }
+                    }
+                }
+                m_idx += 1u64
+            }
+        }
+        b_idx += 1u64
+    }
+
+    expand_pair_protection(messages, mut keep)
+
+    let out: Vec<FoldMessage> = Vec.with_capacity<FoldMessage>(n)
+    let emitted_blocks = Set.new<u64>()
+    let i: u64 = 0u64
+    while i < n {
+        if keep.contains(i) {
+            out.push(messages[i].clone())
+        } else if covered_by_block.get_view(i) is .Some(b_idx_ref) {
+            let bi = b_idx_ref.clone()
+            if emitted_blocks.insert(bi) {
+                out.push(render_block_message(state.blocks[bi], state))
+            }
+        }
+        i += 1u64
+    }
+
+    (move out, move protected, move covered_indices)
+}
+
+priv fn render_block_message(block: FoldBlock, state: FoldState) -> FoldMessage {
+    let start_ref: str = if block.effective_message_ids.is_empty() {
+        "m00000"
+    } else if state.ref_by_raw.get_view_str(block.effective_message_ids[0u64]) is .Some(r) {
+        r.to_owned()
+    } else {
+        "m00000"
+    }
+    let end_ref: str = if block.effective_message_ids.is_empty() {
+        start_ref.clone()
+    } else if state.ref_by_raw.get_view_str(block.effective_message_ids[block.effective_message_ids.len() - 1u64]) is .Some(r) {
+        r.to_owned()
+    } else {
+        start_ref.clone()
+    }
+    let ccr_part = match block.ccr_hash {
+        .Some(h) => if h.is_empty() { "ccr:none" } else { "<<ccr:${h}>>" }
+        .None => "ccr:none"
+    }
+    let tier_s = ""
+    std.text.push_u64(mut tier_s, block.tier.to_u64())
+    FoldMessage {
+        id: "fold_${block.block_id}"
+        role: .Assistant
+        content_type: .Text
+        text: "[Folded Context Block ${block.block_id} | Tier ${tier_s} | refs ${start_ref}-${end_ref} | ${ccr_part}] ${block.summary}"
+        tool_name: .None
+        tool_call_id: .None
+    }
+}
+
+priv fn decide_nudge(messages: [FoldMessage], mut state: FoldState, config: FoldConfig, token_count: u64, protected_indices: Set<u64>, covered_indices: Set<u64>) -> FoldNudgeDecision {
+    let min_floor = (config.window_tokens.to_f64() * config.min_context_ratio).to_u64()
+    let effective_growth = max_u64(min_u64(config.growth_floor_tokens, config.window_tokens / 4u64), 1u64)
+    let growth = sat_sub(token_count, state.baseline_tokens)
+
+    let old_t1_count: u64 = 0u64
+    let old_t2_count: u64 = 0u64
+    for b in state.blocks {
+        if b.active && !b.restored_inline && b.generation == .Old {
+            if b.tier == 1u8 {
+                old_t1_count += 1u64
+            } else if b.tier == 2u8 {
+                old_t2_count += 1u64
+            }
+        }
+    }
+
+    let compressible_ranges = collect_compressible_ranges(messages, state, protected_indices, covered_indices)
+
+    let target_tier: Option<u8> = if old_t2_count >= config.tier3_trigger_blocks {
+        .Some(3u8)
+    } else if old_t1_count >= config.tier2_trigger_blocks {
+        .Some(2u8)
+    } else if !compressible_ranges.is_empty() {
+        .Some(1u8)
+    } else {
+        .None
+    }
+
+    if token_count < min_floor {
+        return FoldNudgeDecision {
+            should_inject: false
+            reason: "below minimum context floor"
+            compressible_ranges: move compressible_ranges
+            target_tier: target_tier
+            fast_path_skipped: false
+        }
+    }
+
+    if growth < effective_growth {
+        return FoldNudgeDecision {
+            should_inject: false
+            reason: "within growth budget"
+            compressible_ranges: move compressible_ranges
+            target_tier: target_tier
+            fast_path_skipped: false
+        }
+    }
+
+    let tier_2_or_3 = match target_tier {
+        .Some(2u8) => true
+        .Some(3u8) => true
+        _ => false
+    }
+    let should_inject = !compressible_ranges.is_empty() || tier_2_or_3
+    if should_inject {
+        state.last_nudge_tokens = token_count
+    }
+
+    FoldNudgeDecision {
+        should_inject: should_inject
+        reason: if should_inject {
+            "context growth threshold reached with compressible history"
+        } else {
+            "no compressible ranges available"
+        }
+        compressible_ranges: move compressible_ranges
+        target_tier: target_tier
+        fast_path_skipped: false
+    }
+}
+
+priv fn collect_compressible_ranges(messages: [FoldMessage], state: FoldState, protected_indices: Set<u64>, covered_indices: Set<u64>) -> Vec<CompressibleRange> {
+    let ranges: Vec<CompressibleRange> = []
+    let run: Vec<u64> = []
+    let i: u64 = 0u64
+    let n = messages.len()
+    while i < n {
+        let eligible = !protected_indices.contains(i) && !covered_indices.contains(i)
+        if eligible {
+            run.push(i)
+        } else if !run.is_empty() {
+            if build_compressible_range(messages, state, run.view_of()) is .Some(r) {
+                ranges.push(move r)
+            }
+            run.clear()
+        }
+        i += 1u64
+    }
+    if !run.is_empty() {
+        if build_compressible_range(messages, state, run.view_of()) is .Some(r) {
+            ranges.push(move r)
+        }
+    }
+    ranges
+}
+
+priv fn build_compressible_range(messages: [FoldMessage], state: FoldState, indices: [u64]) -> Option<CompressibleRange> {
+    if indices.is_empty() {
+        return .None
+    }
+    let first_idx = indices[0u64]
+    let last_idx = indices[indices.len() - 1u64]
+    let .Some(start_ref_v) = state.ref_by_raw.get_view_str(messages[first_idx].id) else {
+        return .None
+    }
+    let .Some(end_ref_v) = state.ref_by_raw.get_view_str(messages[last_idx].id) else {
+        return .None
+    }
+
+    let count = indices.len()
+    let tokens: u64 = 0u64
+    let tool_count: u64 = 0u64
+    for idx in indices {
+        let msg = messages[idx]
+        tokens += kite_ctx.core.estimate_tokens(msg.text)
+        if msg.role == .Tool || msg.content_type == .ToolCall || msg.content_type == .ToolResult {
+            tool_count += 1u64
+        }
+    }
+    let denom = max_u64(count, 1u64)
+    let tool_pct = min_u64((tool_count * 100u64) / denom, 100u64).to_u8()
+    let text_pct = sat_sub_u8(100u8, tool_pct)
+
+    .Some(CompressibleRange {
+        start_ref: start_ref_v.to_owned()
+        end_ref: end_ref_v.to_owned()
+        count: count
+        tokens: tokens
+        tool_pct: tool_pct
+        text_pct: text_pct
+    })
+}
+
+/// Apply one or more fold range specifications deterministically (pure, no CCR sink).
+pub fn apply_fold(messages: [FoldMessage], state: FoldState, ranges: [FoldRangeSpec], config: FoldConfig, now_secs: i64) -> ApplyFoldResult {
+    apply_fold_inner(messages, state, ranges, config, now_secs, false)
+}
+
+/// Apply one or more fold range specifications, spilling verbatim source payloads to `CcrSink`.
+pub fn apply_fold_with_ccr(messages: [FoldMessage], state: FoldState, ranges: [FoldRangeSpec], config: FoldConfig, now_secs: i64) -> ApplyFoldResult needs { kite_ctx.core.CcrSink } {
+    let next_state = state.clone()
+    if next_state.next_block_id == 0u64 {
+        next_state.next_block_id = 1u64
+    }
+    if next_state.next_run_id == 0u64 {
+        next_state.next_run_id = 1u64
+    }
+
+    let result = apply_fold_inner(messages, state, ranges, config, now_secs, false)
+    let bi: u64 = 0u64
+    while bi < result.state.blocks.len() {
+        let is_new = false
+        for cid in result.created_block_ids {
+            if cid == result.state.blocks[bi].block_id {
+                is_new = true
+            }
+        }
+        if is_new && result.state.blocks[bi].ccr_hash is .None {
+            let block = result.state.blocks[bi]
+            let payload = if !block.direct_message_ids.is_empty() {
+                let msgs_for_block: Vec<FoldMessage> = []
+                let id_set = Set.new<str>()
+                for id in block.direct_message_ids {
+                    let _ = id_set.insert(id.clone())
+                }
+                for m in messages {
+                    if id_set.contains(m.id) {
+                        msgs_for_block.push(m.clone())
+                    }
+                }
+                format_verbatim_source(msgs_for_block.view_of())
+            } else {
+                block.summary.clone()
+            }
+            if !payload.is_empty() {
+                let tier_s = ""
+                std.text.push_u64(mut tier_s, block.tier.to_u64())
+                let put_res = kite_ctx.core.CcrSink.put(payload, block.summary, "fold_t${tier_s}", "fold_engine") catch {
+                    _ => {
+                        result.errors.push("CCR store error")
+                        ""
+                    }
+                }
+                if !put_res.is_empty() {
+                    result.state.blocks[bi].ccr_hash = .Some(move put_res)
+                }
+            }
+        }
+        bi += 1u64
+    }
+    result
+}
+
+priv fn apply_fold_inner(messages: [FoldMessage], state: FoldState, ranges: [FoldRangeSpec], config: FoldConfig, now_secs: i64, _unused: bool) -> ApplyFoldResult {
+    let next_state = state.clone()
+    if next_state.next_block_id == 0u64 {
+        next_state.next_block_id = 1u64
+    }
+    if next_state.next_run_id == 0u64 {
+        next_state.next_run_id = 1u64
+    }
+
+    let protected = compute_protected_indices(messages, config.preserve_recent_messages)
+    let idx_by_id = Map.new<str, u64>()
+    let mi: u64 = 0u64
+    while mi < messages.len() {
+        idx_by_id.insert(messages[mi].id.clone(), mi)
+        mi += 1u64
+    }
+
+    let blocks_created: u64 = 0u64
+    let total_compressed: u64 = 0u64
+    let total_summary_tokens: u64 = 0u64
+    let earliest_start_idx: Option<u64> = .None
+    let created_block_ids: Vec<str> = []
+    let errors: Vec<str> = []
+
+    for spec in ranges {
+        if spec.start_ref.starts_with("b") && spec.end_ref.starts_with("b") {
+            let tier_res = apply_block_tier_fold(messages, mut next_state, spec, idx_by_id, now_secs)
+            match tier_res {
+                .Ok(t) => {
+                    blocks_created += 1u64
+                    total_compressed += t.1
+                    total_summary_tokens += t.2
+                    if t.3 is .Some(pos) {
+                        earliest_start_idx = match earliest_start_idx {
+                            .Some(cur) => .Some(min_u64(cur, pos))
+                            .None => .Some(pos)
+                        }
+                    }
+                    created_block_ids.push(t.0)
+                }
+                .Err(e) => errors.push(move e)
+            }
+            continue
+        }
+
+        let .Some(start_raw_v) = next_state.raw_by_ref.get_view_str(spec.start_ref) else {
+            errors.push("unknown start_ref '${spec.start_ref}'")
+            continue
+        }
+        let start_raw = start_raw_v.clone()
+        let .Some(end_raw_v) = next_state.raw_by_ref.get_view_str(spec.end_ref) else {
+            errors.push("unknown end_ref '${spec.end_ref}'")
+            continue
+        }
+        let end_raw = end_raw_v.clone()
+
+        let .Some(raw_start_v) = idx_by_id.get_view_str(start_raw) else {
+            errors.push("start_ref '${spec.start_ref}' not present in messages")
+            continue
+        }
+        let raw_start_idx = raw_start_v.clone()
+        let .Some(raw_end_v) = idx_by_id.get_view_str(end_raw) else {
+            errors.push("end_ref '${spec.end_ref}' not present in messages")
+            continue
+        }
+        let raw_end_idx = raw_end_v.clone()
+
+        if raw_start_idx > raw_end_idx {
+            errors.push("inverted range ${spec.start_ref}..${spec.end_ref}")
+            continue
+        }
+
+        let (start_idx, end_idx) = adjust_pair_safe_span(messages, raw_start_idx, raw_end_idx)
+
+        let direct_ids: Vec<str> = []
+        let span_msgs: Vec<FoldMessage> = []
+        let idx = start_idx
+        while idx <= end_idx {
+            if !protected.contains(idx) {
+                direct_ids.push(messages[idx].id.clone())
+                span_msgs.push(messages[idx].clone())
+            }
+            idx += 1u64
+        }
+        if direct_ids.is_empty() {
+            errors.push("range ${spec.start_ref}..${spec.end_ref} contains only protected messages")
+            continue
+        }
+
+        let direct_set = Set.new<str>()
+        let eff_set = Set.new<str>()
+        for did in direct_ids {
+            let _ = direct_set.insert(did.clone())
+            let _ = eff_set.insert(did.clone())
+        }
+
+        let child_block_ids: Vec<str> = []
+        let max_child_tier: u8 = 0u8
+        let b_i: u64 = 0u64
+        while b_i < next_state.blocks.len() {
+            if next_state.blocks[b_i].active && !next_state.blocks[b_i].restored_inline {
+                let overlaps = false
+                for eid in next_state.blocks[b_i].effective_message_ids {
+                    if direct_set.contains(eid) {
+                        overlaps = true
+                    }
+                }
+                if overlaps {
+                    next_state.blocks[b_i].active = false
+                    max_child_tier = max_u8(max_child_tier, next_state.blocks[b_i].tier)
+                    child_block_ids.push(next_state.blocks[b_i].block_id.clone())
+                    for eid in next_state.blocks[b_i].effective_message_ids {
+                        let _ = eff_set.insert(eid.clone())
+                    }
+                }
+            }
+            b_i += 1u64
+        }
+
+        let tier: u8 = if child_block_ids.is_empty() {
+            1u8
+        } else {
+            let next_t = max_child_tier + 1u8
+            if next_t > 3u8 { 3u8 } else { next_t }
+        }
+
+        let effective_ids: Vec<str> = []
+        for m in messages {
+            if eff_set.contains(m.id) {
+                effective_ids.push(m.id.clone())
+            }
+        }
+
+        let raw_tokens: u64 = 0u64
+        for sm in span_msgs {
+            raw_tokens += kite_ctx.core.estimate_tokens(sm.text)
+        }
+
+        let topic = match spec.topic {
+            .Some(t) => t.clone()
+            .None => "span_${spec.start_ref}_${spec.end_ref}"
+        }
+        let trimmed_summary = spec.summary.trim()
+        let summary_text = if trimmed_summary.is_empty() {
+            build_deterministic_summary(span_msgs.view_of(), tier, topic)
+        } else {
+            trimmed_summary
+        }
+        let summary_tokens = kite_ctx.core.estimate_tokens(summary_text)
+
+        let bid_num = ""
+        std.text.push_u64(mut bid_num, next_state.next_block_id)
+        let rid_num = ""
+        std.text.push_u64(mut rid_num, next_state.next_run_id)
+        let block_id = "b${bid_num}"
+        let run_id = "r${rid_num}"
+        next_state.next_block_id += 1u64
+        next_state.next_run_id += 1u64
+
+        let direct_keep: Vec<str> = if child_block_ids.is_empty() {
+            move direct_ids
+        } else {
+            []
+        }
+
+        next_state.blocks.push(FoldBlock {
+            block_id: block_id.clone()
+            run_id: move run_id
+            tier: tier
+            topic: move topic
+            summary: move summary_text
+            direct_message_ids: move direct_keep
+            effective_message_ids: move effective_ids
+            direct_block_ids: move child_block_ids
+            ccr_hash: .None
+            created_at: now_secs
+            survived_count: 0u64
+            generation: .Young
+            active: true
+            restored_inline: false
+        })
+
+        next_state.tokens_compressed += raw_tokens
+        next_state.compression_count += 1u64
+        blocks_created += 1u64
+        total_compressed += raw_tokens
+        total_summary_tokens += summary_tokens
+        earliest_start_idx = match earliest_start_idx {
+            .Some(cur) => .Some(min_u64(cur, start_idx))
+            .None => .Some(start_idx)
+        }
+        created_block_ids.push(move block_id)
+    }
+
+    let divergence_start_tokens: u64 = 0u64
+    if earliest_start_idx is .Some(stop_idx) {
+        let di: u64 = 0u64
+        while di < stop_idx && di < messages.len() {
+            divergence_start_tokens += kite_ctx.core.estimate_tokens(messages[di].text)
+            di += 1u64
+        }
+    }
+
+    if blocks_created > 0u64 {
+        let (pruned, _p, _c) = prune_view(messages, next_state, config.preserve_recent_messages)
+        let post_tokens: u64 = 0u64
+        for pm in pruned {
+            post_tokens += kite_ctx.core.estimate_tokens(pm.text)
+        }
+        next_state.baseline_tokens = post_tokens
+        next_state.last_nudge_tokens = post_tokens
+    }
+
+    ApplyFoldResult {
+        state: move next_state
+        blocks_created: blocks_created
+        tokens_compressed: total_compressed
+        summary_tokens: total_summary_tokens
+        divergence_start_tokens: divergence_start_tokens
+        created_block_ids: move created_block_ids
+        errors: move errors
+    }
+}
+
+priv fn apply_block_tier_fold(messages: [FoldMessage], mut state: FoldState, spec: FoldRangeSpec, idx_by_id: Map<str, u64>, now_secs: i64) -> Result<(str, u64, u64, Option<u64>), str> {
+    let start_pos: Option<u64> = .None
+    let end_pos: Option<u64> = .None
+    let bi: u64 = 0u64
+    while bi < state.blocks.len() {
+        let b = state.blocks[bi]
+        if b.active && !b.restored_inline {
+            if b.block_id == spec.start_ref && start_pos is .None {
+                start_pos = .Some(bi)
+            }
+            if b.block_id == spec.end_ref && end_pos is .None {
+                end_pos = .Some(bi)
+            }
+        }
+        bi += 1u64
+    }
+
+    let .Some(sp) = start_pos else {
+        return .Err("active start block '${spec.start_ref}' not found")
+    }
+    let .Some(ep) = end_pos else {
+        return .Err("active end block '${spec.end_ref}' not found")
+    }
+    if sp > ep {
+        return .Err("inverted block range ${spec.start_ref}..${spec.end_ref}")
+    }
+
+    let matched: Vec<u64> = []
+    let max_tier: u8 = 0u8
+    let child_ids: Vec<str> = []
+    let eff_set = Set.new<str>()
+    let child_summaries: Vec<str> = []
+
+    let i = sp
+    while i <= ep {
+        let b = state.blocks[i]
+        if b.active && !b.restored_inline {
+            matched.push(i)
+            max_tier = max_u8(max_tier, b.tier)
+            child_ids.push(b.block_id.clone())
+            let ts = ""
+            std.text.push_u64(mut ts, b.tier.to_u64())
+            child_summaries.push("[${b.block_id} T${ts}] ${b.summary}")
+            for eid in b.effective_message_ids {
+                let _ = eff_set.insert(eid.clone())
+            }
+        }
+        i += 1u64
+    }
+
+    if matched.is_empty() {
+        return .Err("no active blocks in range ${spec.start_ref}..${spec.end_ref}")
+    }
+
+    for idx in matched {
+        state.blocks[idx].active = false
+    }
+
+    let tier_u8 = max_tier + 1u8
+    let tier: u8 = if tier_u8 > 3u8 { 3u8 } else { tier_u8 }
+    let effective_ids: Vec<str> = []
+    if messages.is_empty() {
+        for eid in eff_set.items_view() {
+            effective_ids.push(eid.clone())
+        }
+    } else {
+        for m in messages {
+            if eff_set.contains(m.id) {
+                effective_ids.push(m.id.clone())
+            }
+        }
+    }
+
+    let earliest_msg_idx: Option<u64> = .None
+    for eid in effective_ids {
+        if idx_by_id.get_view_str(eid) is .Some(pos_v) {
+            let pos = pos_v.clone()
+            earliest_msg_idx = match earliest_msg_idx {
+                .Some(cur) => .Some(min_u64(cur, pos))
+                .None => .Some(pos)
+            }
+        }
+    }
+
+    let combined_source = std.text.join(child_summaries.clone(), "\n")
+    let raw_tokens = kite_ctx.core.estimate_tokens(combined_source)
+    let tier_s = ""
+    std.text.push_u64(mut tier_s, tier.to_u64())
+    let topic = match spec.topic {
+        .Some(t) => t.clone()
+        .None => "tier${tier_s}_${spec.start_ref}_${spec.end_ref}"
+    }
+    let trimmed = spec.summary.trim()
+    let summary_text = if trimmed.is_empty() {
+        let joined_ids = std.text.join(child_ids.clone(), ", ")
+        let joined_sum = std.text.join(child_summaries, " | ")
+        "Consolidated Tier-${tier_s} (${topic}) across ${joined_ids}: ${joined_sum}"
+    } else {
+        trimmed
+    }
+    let summary_tokens = kite_ctx.core.estimate_tokens(summary_text)
+
+    let bid_num = ""
+    std.text.push_u64(mut bid_num, state.next_block_id)
+    let rid_num = ""
+    std.text.push_u64(mut rid_num, state.next_run_id)
+    let block_id = "b${bid_num}"
+    let run_id = "r${rid_num}"
+    state.next_block_id += 1u64
+    state.next_run_id += 1u64
+
+    state.blocks.push(FoldBlock {
+        block_id: block_id.clone()
+        run_id: move run_id
+        tier: tier
+        topic: move topic
+        summary: move summary_text
+        direct_message_ids: []
+        effective_message_ids: move effective_ids
+        direct_block_ids: move child_ids
+        ccr_hash: .None
+        created_at: now_secs
+        survived_count: 0u64
+        generation: .Young
+        active: true
+        restored_inline: false
+    })
+    state.tokens_compressed += raw_tokens
+    state.compression_count += 1u64
+
+    .Ok((move block_id, raw_tokens, summary_tokens, earliest_msg_idx))
+}
+
+priv fn adjust_pair_safe_span(messages: [FoldMessage], start_idx: u64, end_idx: u64) -> (u64, u64) {
+    let s = start_idx
+    let e = end_idx
+    if s > 0u64
+        && messages[s].role == .Tool
+        && messages[s].content_type == .ToolResult
+        && messages[s - 1u64].role == .Assistant
+        && messages[s - 1u64].content_type == .ToolCall
+    {
+        s -= 1u64
+    }
+    if e + 1u64 < messages.len()
+        && messages[e].role == .Assistant
+        && messages[e].content_type == .ToolCall
+        && messages[e + 1u64].role == .Tool
+        && messages[e + 1u64].content_type == .ToolResult
+    {
+        e += 1u64
+    }
+    (s, e)
+}
+
+priv fn format_verbatim_source(messages: [FoldMessage]) -> str {
+    let out = std.bytes.Bytes.new()
+    for msg in messages {
+        let role_s = match msg.role {
+            .System => "system"
+            .User => "user"
+            .Assistant => "assistant"
+            .Tool => "tool"
+        }
+        out.push_str("[${msg.id}:${role_s}] ${msg.text}\n")
+    }
+    std.bytes.Bytes.into_str(move out) catch {
+        _ => ""
+    }
+}
+
+priv fn truncate_chars(s: str, max_chars: u64) -> str {
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    while at < s.len() && count < max_chars {
+        let dec = std.text.decode_char(s, at)
+        at += dec.len
+        count += 1u64
+    }
+    if at >= s.len() {
+        s.clone()
+    } else {
+        s[0u64..at].clone()
+    }
+}
+
+/// Structured fallback extractive summarizer preserving `file:line` paths,
+/// error lines, architectural decisions, and `Open objectives:`.
+pub fn build_deterministic_summary(messages: [FoldMessage], tier: u8, topic: str) -> str {
+    let paths: Vec<str> = []
+    let errs: Vec<str> = []
+    let decisions: Vec<str> = []
+    let objectives: Vec<str> = []
+    let seen = Set.new<str>()
+
+    for msg in messages {
+        for raw_line in msg.text.lines() {
+            let line = raw_line.trim()
+            if line.is_empty() {
+                continue
+            }
+            let lower = std.text.ascii_lower_str(line)
+
+            if line.contains(":")
+                && (line.contains("/") || line.contains("\\") || line.contains(".rs") || line.contains(".ts"))
+                && paths.len() < 6u64
+                && seen.insert("p:${line}")
+            {
+                paths.push(truncate_chars(line, 160u64))
+            }
+
+            if (lower.contains("error") || lower.contains("failed") || lower.contains("panic"))
+                && errs.len() < 4u64
+                && seen.insert("e:${line}")
+            {
+                errs.push(truncate_chars(line, 180u64))
+            }
+
+            if (lower.contains("decided") || lower.contains("decision") || lower.contains("because") || lower.contains("chosen"))
+                && decisions.len() < 4u64
+                && seen.insert("d:${line}")
+            {
+                decisions.push(truncate_chars(line, 180u64))
+            }
+
+            if (lower.contains("todo") || lower.contains("open objective") || lower.contains("next:") || lower.contains("remaining"))
+                && objectives.len() < 4u64
+                && seen.insert("o:${line}")
+            {
+                objectives.push(truncate_chars(line, 160u64))
+            }
+        }
+    }
+
+    let tier_s = ""
+    std.text.push_u64(mut tier_s, tier.to_u64())
+    let count_s = ""
+    std.text.push_u64(mut count_s, messages.len())
+    let parts: Vec<str> = ["Historical T${tier_s} summary (${topic}, ${count_s} messages)."]
+    if !paths.is_empty() {
+        parts.push("Anchors: ${std.text.join(paths, "; ")}")
+    }
+    if !errs.is_empty() {
+        parts.push("Errors: ${std.text.join(errs, "; ")}")
+    }
+    if !decisions.is_empty() {
+        parts.push("Decisions: ${std.text.join(decisions, "; ")}")
+    }
+    if objectives.is_empty() {
+        parts.push("Open objectives: none recorded.")
+    } else {
+        parts.push("Open objectives: ${std.text.join(objectives, "; ")}")
+    }
+    std.text.join(parts, " ")
+}
+
+/// Reactivate the original messages of a folded block inline in the conversation view.
+pub fn restore_block_inline(mut state: FoldState, block_id: str) -> FoldBlock fails { kite_ctx.core.CtxError } {
+    let i: u64 = 0u64
+    while i < state.blocks.len() {
+        if state.blocks[i].block_id == block_id {
+            state.blocks[i].restored_inline = true
+            state.blocks[i].active = false
+            return state.blocks[i].clone()
+        }
+        i += 1u64
+    }
+    fail kite_ctx.core.CtxError.NotFound { message: "fold block '${block_id}' not found" }
+}
+
+/// Case-insensitive substring search across fold block IDs, topics, summaries, and CCR hashes.
+pub fn search_blocks(state: FoldState, query: str) -> Vec<FoldBlock> {
+    let needle = std.text.ascii_lower_str(query.trim())
+    let out: Vec<FoldBlock> = []
+    if needle.is_empty() {
+        for b in state.blocks {
+            out.push(b.clone())
+        }
+        return out
+    }
+    for b in state.blocks {
+        let hash_match = match b.ccr_hash {
+            .Some(h) => std.text.ascii_lower_str(h).contains(needle)
+            .None => false
+        }
+        if std.text.ascii_lower_str(b.block_id).contains(needle)
+            || std.text.ascii_lower_str(b.topic).contains(needle)
+            || std.text.ascii_lower_str(b.summary).contains(needle)
+            || hash_match
+        {
+            out.push(b.clone())
+        }
+    }
+    out
+}
+
+/// Format a concise status summary of the current fold state.
+pub fn format_fold_status(state: FoldState, messages: [FoldMessage], config: FoldConfig) -> str {
+    let active: u64 = 0u64
+    let t1: u64 = 0u64
+    let t2: u64 = 0u64
+    let t3: u64 = 0u64
+    let old: u64 = 0u64
+    for b in state.blocks {
+        if b.active && !b.restored_inline {
+            active += 1u64
+            if b.tier == 1u8 { t1 += 1u64 }
+            if b.tier == 2u8 { t2 += 1u64 }
+            if b.tier == 3u8 { t3 += 1u64 }
+            if b.generation == .Old { old += 1u64 }
+        }
+    }
+    let s_active = ""
+    std.text.push_u64(mut s_active, active)
+    let s_t1 = ""
+    std.text.push_u64(mut s_t1, t1)
+    let s_t2 = ""
+    std.text.push_u64(mut s_t2, t2)
+    let s_t3 = ""
+    std.text.push_u64(mut s_t3, t3)
+    let s_old = ""
+    std.text.push_u64(mut s_old, old)
+    let s_total = ""
+    std.text.push_u64(mut s_total, state.blocks.len())
+    let s_msgs = ""
+    std.text.push_u64(mut s_msgs, messages.len())
+    let s_tok = ""
+    std.text.push_u64(mut s_tok, state.tokens_compressed)
+    let s_rec = ""
+    std.text.push_u64(mut s_rec, config.preserve_recent_messages)
+
+    "Fold status: ${s_active} active blocks (T1:${s_t1}, T2:${s_t2}, T3:${s_t3}, Old:${s_old}), ${s_total} total blocks, ${s_msgs} messages, ${s_tok} tokens compressed, preserve_recent=${s_rec}"
+}
+
+/// Plan which active ancestor fold blocks can be safely adopted into a forked child session.
+pub fn plan_fork_adoption(parent: FoldState, child_messages: [FoldMessage]) -> ForkAdoptionPlan {
+    let child_ids = Set.new<str>()
+    for m in child_messages {
+        let _ = child_ids.insert(m.id.clone())
+    }
+    let adopted_block_ids: Vec<str> = []
+    let skipped_block_ids: Vec<str> = []
+
+    for block in parent.blocks {
+        if !block.active || block.restored_inline {
+            continue
+        }
+        let contained = !block.effective_message_ids.is_empty()
+        if contained {
+            for id in block.effective_message_ids {
+                if !child_ids.contains(id) {
+                    contained = false
+                }
+            }
+        }
+        if contained {
+            adopted_block_ids.push(block.block_id.clone())
+        } else {
+            skipped_block_ids.push(block.block_id.clone())
+        }
+    }
+
+    ForkAdoptionPlan {
+        adopted_block_ids: move adopted_block_ids
+        skipped_block_ids: move skipped_block_ids
+    }
+}
+
+/// Copy planned active blocks and their reference mappings from `parent` into `child`
+/// without mutating `parent`.
+pub fn apply_fork_adoption(parent: FoldState, mut child: FoldState, plan: ForkAdoptionPlan) {
+    let wanted = Set.new<str>()
+    for id in plan.adopted_block_ids {
+        let _ = wanted.insert(id.clone())
+    }
+    let existing = Set.new<str>()
+    for b in child.blocks {
+        let _ = existing.insert(b.block_id.clone())
+    }
+
+    for block in parent.blocks {
+        if wanted.contains(block.block_id) && !existing.contains(block.block_id) {
+            child.blocks.push(block.clone())
+            for raw_id in block.effective_message_ids {
+                if parent.ref_by_raw.get_view_str(raw_id) is .Some(r_v) {
+                    let r = r_v.to_owned()
+                    if !child.ref_by_raw.contains(raw_id) {
+                        child.ref_by_raw.insert(raw_id.clone(), r.clone())
+                    }
+                    if !child.raw_by_ref.contains(r) {
+                        child.raw_by_ref.insert(move r, raw_id.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    child.next_block_id = max_u64(child.next_block_id, parent.next_block_id)
+    child.next_run_id = max_u64(child.next_run_id, parent.next_run_id)
+    child.next_ref_num = max_u64(child.next_ref_num, parent.next_ref_num)
+}
+
+/// Build the fold nudge directive when `decision.should_inject` is true.
+/// Never discloses fill-ratio percentages.
+pub fn build_nudge_directive(decision: FoldNudgeDecision) -> Option<str> {
+    if !decision.should_inject {
+        return .None
+    }
+    let tier = match decision.target_tier {
+        .Some(t) => t
+        .None => 1u8
+    }
+    let doctrine = match tier {
+        2u8 => DOCTRINE_T2
+        3u8 => DOCTRINE_T3
+        _ => DOCTRINE_T1
+    }
+    let out = doctrine.clone()
+    out.push("\nCompressible spans (oldest-first):\n")
+    for r in decision.compressible_ranges {
+        let sc = ""
+        std.text.push_u64(mut sc, r.count)
+        let st = ""
+        std.text.push_u64(mut st, r.tokens)
+        let stp = ""
+        std.text.push_u64(mut stp, r.tool_pct.to_u64())
+        let sxp = ""
+        std.text.push_u64(mut sxp, r.text_pct.to_u64())
+        out.push("- ${r.start_ref}..${r.end_ref}: ${sc} msgs, ~${st} tokens (tool/text mix ${stp}:${sxp})\n")
+    }
+    .Some(move out)
+}
+
+/// Persist `FoldState` into the `fold_sessions` SQLite table.
+pub fn save_fold_state(mut db: bsqlite.Database, session_id: str, parent_session_id: Option<str>, state: FoldState) needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let state_json = std.json.encode(state)
+    let now = kite_ctx.store.now_unix_secs()
+    let parent_val = match parent_session_id {
+        .Some(p) => bsqlite.OwnedVal.text(p)
+        .None => bsqlite.OwnedVal.Null
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id)
+        bsqlite.OwnedVal.text(state_json)
+        move parent_val
+        bsqlite.OwnedVal.Int(now)
+    ]
+    let sql = "INSERT INTO fold_sessions (session_id, state_json, parent_session_id, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(session_id) DO UPDATE SET state_json = excluded.state_json, parent_session_id = COALESCE(excluded.parent_session_id, fold_sessions.parent_session_id), updated_at = excluded.updated_at"
+    let _ = db.exec_params(sql, params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+}
+
+/// Load `FoldState` from the `fold_sessions` SQLite table, returning `.None` if absent.
+pub fn load_fold_state(mut db: bsqlite.Database, session_id: str) -> Option<FoldState> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id)]
+    let rows = db.query_params("SELECT state_json FROM fold_sessions WHERE session_id = ?1", params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    let .Some(raw) = rows.rows[0u64].vals[0u64].as_str() else {
+        return .None
+    }
+    let decoded = std.json.decode<FoldState>(raw) catch {
+        _ => fail kite_ctx.core.CtxError.Json { message: "invalid fold state JSON" }
+    }
+    .Some(move decoded)
+}

@@ -1,0 +1,2090 @@
+namespace kite_ctx.runtime.hooks
+
+// Port of `kite-ctx/src/hooks.rs` and `hooks_build_guard.rs` to Blood v0.0.28.
+// Self-contained on `kite_ctx.core` + `std` so `runtime/hooks` compiles cleanly
+// in isolation and inside the full workspace.
+
+/// Supported coding-agent targets for non-destructive hook, plugin, and rule installation.
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub enum AgentTarget {
+    Claude
+    Antigravity
+    Cursor
+    Codex
+    Gemini
+    OpenCode
+    Grok
+    Copilot
+    Agents
+    All
+}
+
+pub fn AgentTarget.parse(raw: str) -> AgentTarget fails { kite_ctx.core.CtxError } {
+    let key = std.text.ascii_lower_str(raw.trim())
+    match key {
+        "claude" | "claude-code" => .Claude
+        "antigravity" | "agy" => .Antigravity
+        "cursor" => .Cursor
+        "codex" => .Codex
+        "gemini" | "gemini-cli" => .Gemini
+        "opencode" | "open-code" => .OpenCode
+        "grok" => .Grok
+        "copilot" | "github-copilot" => .Copilot
+        "agents" => .Agents
+        "all" | "auto" => .All
+        other => fail kite_ctx.core.CtxError.InvalidInput {
+            message: "unknown agent target '${other}' (expected claude|antigravity|cursor|codex|gemini|opencode|grok|copilot|agents|all)"
+        }
+    }
+}
+
+pub fn AgentTarget.as_str(target: AgentTarget) -> str {
+    match target {
+        .Claude => "claude"
+        .Antigravity => "antigravity"
+        .Cursor => "cursor"
+        .Codex => "codex"
+        .Gemini => "gemini"
+        .OpenCode => "opencode"
+        .Grok => "grok"
+        .Copilot => "copilot"
+        .Agents => "agents"
+        .All => "all"
+    }
+}
+
+/// Outcome per agent configuration surface after `init` or `--check`.
+@derive(Eq, Show, std.Json)
+pub struct HookInstallAction {
+    pub target: str
+    pub path: str
+    pub status: str
+}
+
+pub const KITE_CTX_INSTRUCTION: str = "<!-- kite-ctx:start -->\n## Kite Context Engine (`kite ctx`) — Hybrid Routing & Cache Hygiene\n\n- **Tier-1 native reads first**: Keep `1–2` small files (`<=800` lines) and known line ranges on built-in `read_file` (fast local path, zero extra process overhead). Do not shell out `kite ctx read` for simple single-file reads.\n- **Batch multi-op work (`1/N` turns)**:\n  - `>=2` text/regex/glob/fuzzy/read-only-git/codegraph queries -> `kite_batch_search` (or `kite ctx tool search` in workers without MCP).\n  - Single unknown file `>800` lines or `>=3` unknown `>300`-line files -> `kite_outline` / `kite_read_slices` (with automatic session `read_cache` stubs/diffs; or `kite ctx tool outline|slice`).\n  - `>=2` independent build/lint/test commands (or noisy `>10 KB` logs) -> `kite_run_checks` (compact pass summaries + Head-Tail failure folding under `8.8 KB`; or `kite ctx tool check`).\n- **Tiered multimodal hygiene (`>150k` context)**: In `<150k`-token sessions, `1–2` direct UI/design screenshots are fine (suggest `/compact` before long coding). In `>=150k`-token sessions or bulk screenshot/QA audits, delegate image inspection to a subagent returning **text-only** findings so prompt caches stay hot.\n- **Cache & session hygiene**: Read the `SessionStart` workspace snapshot before running `ls`/`git status`. Avoid mid-session model/Plan-Mode switching and solo progress-only turns. Wrap noisy single shell commands with `kite ctx exec -- <command>`, retrieve `<<ccr:HASH>>` blocks with `kite ctx retrieve <hash> [--search <term>] [--lines N-M]`, share handoffs via `kite ctx share put|get`, and audit with `kite ctx stats` / `kite ctx benchmark` / `kite ctx cache-report` / `kite ctx bench-replay` / `kite ctx doctor`.\n- **Cross-session controls**: Inspect or adjust adaptive economy state with `kite ctx facts`, `kite ctx toolprune`, `kite ctx loopguard`, and `kite ctx storage <backup|repair|gc>`.\n- **Local overrides**: Place personal rules in `rules/AGENTS.local.md` (preserved across `kite ctx init` syncs).\n<!-- kite-ctx:end -->"
+
+pub const OPENCODE_PLUGIN_TS: str = "// kite-ctx OpenCode plugin — automatically rewrites eligible shell commands through `kite ctx exec`.\nimport { execFileSync } from \"node:child_process\";\n\nfunction rewriteCommand(raw: unknown): string | null {\n  if (typeof raw !== \"string\" || !raw.trim()) return null;\n  try {\n    const out = execFileSync(\n      \"kite\",\n      [\"ctx\", \"hook-rewrite\", \"--agent\", \"opencode\", \"--command\", raw],\n      { encoding: \"utf8\", timeout: 4000, stdio: [\"ignore\", \"pipe\", \"ignore\"], windowsHide: true }\n    );\n    const parsed = JSON.parse(out.trim() || \"{}\");\n    if (typeof parsed.command === \"string\" && parsed.command.trim() && parsed.command !== raw) {\n      return parsed.command;\n    }\n  } catch {\n    // Fail-open passthrough\n  }\n  return null;\n}\n\nexport default {\n  id: \"kite-ctx\",\n  name: \"Kite Context Engine\",\n  async server() {\n    return {\n      \"tool.execute.before\": async (input: any, output: any) => {\n        const tool = String(input?.tool ?? input?.name ?? \"\").toLowerCase();\n        if (tool !== \"bash\" && tool !== \"shell\") return;\n        const args = output?.args ?? input?.args;\n        if (!args || typeof args.command !== \"string\") return;\n        const rewritten = rewriteCommand(args.command);\n        if (rewritten) {\n          args.command = rewritten;\n        }\n      },\n      \"tool.execute.after\": async (input: any, output: any) => {\n        try {\n          const payload = JSON.stringify({\n            session_id: input?.sessionID ?? input?.sessionId ?? input?.session_id ?? \"\",\n            tool_name: input?.tool ?? input?.name ?? \"\",\n            tool_input: input?.args ?? {},\n            tool_response: output?.output ?? output?.text ?? \"\",\n            is_error: Boolean(output?.isError ?? output?.is_error),\n          });\n          const res = execFileSync(\n            \"kite\",\n            [\"ctx\", \"hook-event\", \"--agent\", \"opencode\", \"--event\", \"PostToolUse\"],\n            {\n              input: payload,\n              encoding: \"utf8\",\n              timeout: 4000,\n              stdio: [\"pipe\", \"pipe\", \"ignore\"],\n              windowsHide: true,\n            }\n          );\n          const parsed = JSON.parse(res.trim() || \"{}\");\n          const msg = parsed?.additionalContext ?? parsed?.systemMessage;\n          if (typeof msg === \"string\" && msg.trim() && typeof output?.output === \"string\") {\n            output.output = `$${output.output}\\n\\n$${msg}`;\n          }\n        } catch {\n          // Fail-open passthrough\n        }\n      },\n    };\n  },\n  setup(ctx: any) {\n    if (ctx?.tool?.hook) {\n      ctx.tool.hook(\"execute.before\", async (event: any) => {\n        const tool = String(event?.tool ?? event?.name ?? \"\").toLowerCase();\n        if (tool !== \"bash\" && tool !== \"shell\") return;\n        const args = event?.args;\n        if (!args || typeof args.command !== \"string\") return;\n        const rewritten = rewriteCommand(args.command);\n        if (rewritten) {\n          args.command = rewritten;\n        }\n      });\n    }\n  },\n};\n"
+
+// ============================================================================
+// Small internal helpers (mirrors `cmd_filters` + `std.json.Value` helpers)
+// ============================================================================
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn trim_quotes_str(s: str) -> str {
+    let start: u64 = 0u64
+    let end = s.len()
+    while start < end && (s.byte(start) == '"' || s.byte(start) == '\'') {
+        start += 1u64
+    }
+    while end > start && (s.byte(end - 1u64) == '"' || s.byte(end - 1u64) == '\'') {
+        end -= 1u64
+    }
+    let v: view str = s[start..end]
+    v.to_owned()
+}
+
+priv fn strip_exe_suffix(lower: str) -> str {
+    let suffixes: [str] = [".exe", ".cmd", ".bat", ".ps1"]
+    for suf in suffixes {
+        if lower.ends_with(suf) && lower.len() > suf.len() {
+            let cut = lower.len() - suf.len()
+            let v: view str = lower[0u64..cut]
+            return v.to_owned()
+        }
+    }
+    lower.clone()
+}
+
+priv fn normalize_bin_local(raw: str) -> str {
+    let trimmed = trim_quotes_str(raw.trim())
+    let n = trimmed.len()
+    let end = n
+    let base = trimmed.clone()
+    let found = false
+    while end > 0u64 && !found {
+        let seg_start = end
+        while seg_start > 0u64 {
+            let b = trimmed.byte(seg_start - 1u64)
+            if b == '/' || b == '\\' {
+                break
+            }
+            seg_start -= 1u64
+        }
+        if seg_start < end {
+            let v: view str = trimmed[seg_start..end]
+            base = v.to_owned()
+            found = true
+        } else {
+            end -= 1u64
+        }
+    }
+    let lower = std.text.ascii_lower_str(base)
+    strip_exe_suffix(lower)
+}
+
+priv fn token_base_guard(tok: str) -> str {
+    let unq = trim_quotes_str(tok)
+    let n = unq.len()
+    let seg_start = n
+    while seg_start > 0u64 {
+        let b = unq.byte(seg_start - 1u64)
+        if b == '/' || b == '\\' {
+            break
+        }
+        seg_start -= 1u64
+    }
+    let v: view str = unq[seg_start..n]
+    let base = v.to_owned()
+    if base.ends_with(".exe") && base.len() > 4u64 {
+        let v2: view str = base[0u64..base.len() - 4u64]
+        return v2.to_owned()
+    }
+    if base.ends_with(".cmd") && base.len() > 4u64 {
+        let v2: view str = base[0u64..base.len() - 4u64]
+        return v2.to_owned()
+    }
+    base
+}
+
+priv fn split_ws_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ws_byte(s.byte(i)) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && !is_ws_byte(s.byte(i)) {
+            i += 1u64
+        }
+        let v: view str = s[start..i]
+        out.push(v.to_owned())
+    }
+    out
+}
+
+priv fn str_vec_contains(xs: [str], needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_git_subcommand(args: [str]) -> Option<(u64, str)> {
+    let value_flags: Vec<str> = [
+        "-C", "-c", "--git-dir", "--work-tree", "--namespace",
+        "--super-prefix", "--exec-path", "--config-env",
+    ]
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let arg = args[i]
+        if arg == "--" {
+            if i + 1u64 < n {
+                return .Some((i + 1u64, std.text.ascii_lower_str(args[i + 1u64])))
+            }
+            return .None
+        }
+        if str_vec_contains(value_flags.view_of(), arg) {
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("-") {
+            i += 1u64
+            continue
+        }
+        return .Some((i, std.text.ascii_lower_str(arg)))
+    }
+    .None
+}
+
+priv fn j_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn j_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for item in items {
+        b.push(item.clone())
+    }
+    std.json.Value.List { items: move b }
+}
+
+priv fn j_obj(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value {
+    let bk = std.buf.new<str>()
+    let bv = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    let n = keys.len()
+    while i < n {
+        bk.push(keys[i].clone())
+        bv.push(values[i].clone())
+        i += 1u64
+    }
+    std.json.Value.Object { keys: move bk, values: move bv }
+}
+
+priv fn j_obj_set(obj: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value {
+    let bk = std.buf.new<str>()
+    let bv = std.buf.new<std.json.Value>()
+    let replaced = false
+    match obj {
+        .Object { keys, values } => {
+            let n = keys.len()
+            let i: u64 = 0u64
+            while i < n {
+                let k = keys[i].clone()
+                if k == key {
+                    bk.push(k)
+                    bv.push(val.clone())
+                    replaced = true
+                } else {
+                    bk.push(k)
+                    bv.push(values[i].clone())
+                }
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    if !replaced {
+        bk.push(key.clone())
+        bv.push(move val)
+    }
+    std.json.Value.Object { keys: move bk, values: move bv }
+}
+
+priv fn j_get_opt(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        .Some(v.get(key)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn j_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn j_as_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn j_is_object(v: std.json.Value) -> bool {
+    match v {
+        .Object { .. } => true
+        _ => false
+    }
+}
+
+priv fn j_is_array(v: std.json.Value) -> bool {
+    match v {
+        .List { .. } => true
+        _ => false
+    }
+}
+
+priv fn j_parse(raw: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse(raw)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn strip_bom(s: str) -> str {
+    if s.starts_with("\u{feff}") {
+        let v: view str = s[3u64..s.len()]
+        return v.to_owned()
+    }
+    s.clone()
+}
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(s.find(needle)?)
+    } catch {
+        NotFound => .None
+    }
+}
+
+// ============================================================================
+// Build-cache & test-graph sabotage guard (from `hooks_build_guard.rs`)
+// ============================================================================
+
+priv fn split_guard_segments(lower: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = lower.len()
+    let i: u64 = 0u64
+    let seg_start: u64 = 0u64
+    while i < n {
+        let b = lower.byte(i)
+        if b == ';' || b == '\n' {
+            let v: view str = lower[seg_start..i]
+            let t = v.to_owned().trim()
+            if !t.is_empty() {
+                out.push(t)
+            }
+            i += 1u64
+            seg_start = i
+            continue
+        }
+        if i + 1u64 < n && ((b == '&' && lower.byte(i + 1u64) == '&') || (b == '|' && lower.byte(i + 1u64) == '|')) {
+            let v: view str = lower[seg_start..i]
+            let t = v.to_owned().trim()
+            if !t.is_empty() {
+                out.push(t)
+            }
+            i += 2u64
+            seg_start = i
+            continue
+        }
+        i += 1u64
+    }
+    if seg_start < n {
+        let v: view str = lower[seg_start..n]
+        let t = v.to_owned().trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn is_vitest_value_flag(arg: str) -> bool {
+    match arg {
+        "-c" | "--config" | "-r" | "--root" | "--reporter" | "--reporters"
+        | "--environment" | "--pool" | "--maxworkers" | "--minworkers"
+        | "--maxconcurrency" | "--testtimeout" | "--hooktimeout"
+        | "--outputfile" | "--dir" | "--mode" | "--project" => true
+        _ => false
+    }
+}
+
+priv fn detect_vitest_segment_violation(segment: str, is_worker_mode: bool) -> Option<(str, str)> {
+    let tokens = split_ws_tokens(segment)
+    if tokens.is_empty() {
+        return .None
+    }
+
+    let first = token_base_guard(tokens[0u64])
+    if is_worker_mode && first == "npm" {
+        let is_npm_test = (tokens.len() > 1u64 && tokens[1u64] == "test")
+            || (tokens.len() > 2u64 && tokens[1u64] == "run" && tokens[2u64] == "test")
+        if is_npm_test {
+            let dd_idx: u64 = tokens.len()
+            let k: u64 = 0u64
+            while k < tokens.len() {
+                if tokens[k] == "--" {
+                    dd_idx = k
+                    break
+                }
+                k += 1u64
+            }
+            let has_target = false
+            let j = dd_idx + 1u64
+            while j < tokens.len() {
+                if !tokens[j].starts_with("-") {
+                    has_target = true
+                    break
+                }
+                j += 1u64
+            }
+            if !has_target {
+                return .Some((
+                    "unfiltered_worker_vitest",
+                    "Blocked by kite-ctx build-cache guard: do NOT run unfiltered `npm test` inside subagent/worker runs (executes all 570+ test files). Target specific suites with `npx vitest run <path/to/file.test.ts>` or `npm run verify:gate -- --tier micro`.",
+                ))
+            }
+        }
+    }
+
+    let vitest_idx = tokens.len()
+    let ti: u64 = 0u64
+    while ti < tokens.len() {
+        if token_base_guard(tokens[ti]) == "vitest" {
+            vitest_idx = ti
+            break
+        }
+        ti += 1u64
+    }
+    if vitest_idx >= tokens.len() {
+        return .None
+    }
+
+    let args_start = vitest_idx + 1u64
+    if args_start < tokens.len() && tokens[args_start] == "related" {
+        return .Some((
+            "raw_vitest_related",
+            "Blocked by kite-ctx build-cache guard: do NOT run raw `vitest related` (Vitest's full-graph crawler stalls for 5-47 min across 1,900+ files). Run targeted `npx vitest run <path/to/file.test.ts>` or `npm run verify:gate -- --tier micro` (which uses the static reverse-import resolver).",
+        ))
+    }
+
+    if is_worker_mode {
+        let is_run_mode = false
+        let ri = args_start
+        while ri < tokens.len() {
+            if tokens[ri] == "run" || tokens[ri] == "--run" {
+                is_run_mode = true
+                break
+            }
+            ri += 1u64
+        }
+        if is_run_mode {
+            let has_target_or_filter = false
+            let idx = args_start
+            while idx < tokens.len() {
+                let arg = tokens[idx]
+                if arg == "run" || arg == "--run" {
+                    idx += 1u64
+                    continue
+                }
+                if arg == "-t" || arg == "--testnamepattern" || arg.starts_with("--testnamepattern=") {
+                    has_target_or_filter = true
+                    break
+                }
+                if is_vitest_value_flag(arg) {
+                    idx += 2u64
+                    continue
+                }
+                if arg.starts_with("-") {
+                    idx += 1u64
+                    continue
+                }
+                has_target_or_filter = true
+                break
+            }
+            if !has_target_or_filter {
+                return .Some((
+                    "unfiltered_worker_vitest",
+                    "Blocked by kite-ctx build-cache guard: do NOT run unfiltered `vitest run` inside subagent/worker runs (executes all 570+ test files). Target specific suites with `npx vitest run <path/to/file.test.ts>` or `npm run verify:gate -- --tier micro`.",
+                ))
+            }
+        }
+    }
+
+    .None
+}
+
+/// Detect catastrophic build-cache and test-graph sabotage commands before execution.
+pub fn detect_build_cache_violation(
+    command: str,
+    env_has_shared_target: bool,
+    is_worker_mode: bool,
+) -> Option<(str, str)> {
+    let trimmed = command.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    let has_shell_chain = lower.contains("&&")
+        || lower.contains("||")
+        || lower.contains(";")
+        || lower.contains("\n")
+
+    if !has_shell_chain {
+        let head = split_ws_tokens(lower)
+        if !head.is_empty() {
+            let first_base = token_base_guard(head[0u64])
+            let second_tok = if head.len() > 1u64 { head[1u64] } else { "" }
+            match first_base {
+                "rg" | "grep" | "select-string" | "echo" | "write-output" => return .None
+                _ => {}
+            }
+            if first_base == "git" {
+                match second_tok {
+                    "commit" | "tag" | "log" | "grep" | "show" | "diff" | "status" | "branch" => return .None
+                    _ => {}
+                }
+                if second_tok == "-c" && head.len() > 3u64 {
+                    match head[3u64] {
+                        "commit" | "tag" | "log" | "grep" | "show" | "diff" | "status" | "branch" => return .None
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let segs = split_guard_segments(lower)
+    for seg in segs {
+        let hit = detect_vitest_segment_violation(seg, is_worker_mode)
+        if hit is .Some(_) {
+            return hit
+        }
+    }
+
+    let invokes_cargo = lower.contains("cargo ")
+        || lower.starts_with("cargo\t")
+        || lower.ends_with(" cargo")
+        || lower == "cargo"
+    if !invokes_cargo {
+        return .None
+    }
+
+    if lower.contains("vcvars64.bat") || lower.contains("vcvarsall.bat") || lower.contains("vsdevcmd.bat") {
+        return .Some((
+            "vcvars_cargo_poison",
+            "Blocked by kite-ctx build-cache guard: do NOT wrap cargo with vcvars64.bat/vcvarsall.bat (it mutates PATH/LIB/INCLUDE and forces full recompilation of ring/tauri/rusqlite on the shared cache). Use the tracked `.cargo/config.toml` (`rust-lld`) and run cargo directly with `BypassSandbox: true`.",
+        ))
+    }
+
+    let sets_target_env = lower.contains("cargo_target_dir=")
+        || lower.contains("cargo_target_dir =")
+        || lower.contains("env:cargo_target_dir")
+    let passes_target_flag = lower.contains("--target-dir ") || lower.contains("--target-dir=")
+    if (sets_target_env || passes_target_flag)
+        && (env_has_shared_target
+            || lower.contains("scratch")
+            || lower.contains("worktrees")
+            || lower.contains("$$pwd")
+            || lower.contains("src-tauri/target")
+            || lower.contains("src-tauri\\target"))
+    {
+        return .Some((
+            "cargo_target_dir_override",
+            "Blocked by kite-ctx build-cache guard: do NOT override `CARGO_TARGET_DIR` or pass `--target-dir` (triggers 15-40 min cold Rust rebuilds and disk bloat). Reuse the inherited warm shared `CARGO_TARGET_DIR` and run with `BypassSandbox: true` if sandbox access was denied.",
+        ))
+    }
+
+    if lower.contains("--no-default-features")
+        && (lower.contains("kite-code")
+            || lower.contains("src-tauri/cargo.toml")
+            || lower.contains("src-tauri\\cargo.toml"))
+    {
+        return .Some((
+            "no_default_features_kite_code",
+            "Blocked by kite-ctx build-cache guard: do NOT pass `--no-default-features` on `kite-code` (default features are already `[]` so dev/test/E2E share one warm cache; release builds pass `--features custom-protocol`).",
+        ))
+    }
+
+    if is_worker_mode && lower.contains("cargo test") {
+        let targets_workspace = lower.contains("--workspace") || lower.contains("--all-targets")
+        let targets_crate = lower.contains(" -p ") || lower.contains(" --package ") || lower.contains(" --package=")
+        let targets_bin = lower.contains(" --bin ") || lower.contains(" --bin=")
+        let targets_kite_repo = lower.contains("src-tauri/cargo.toml")
+            || lower.contains("src-tauri\\cargo.toml")
+            || lower.contains("kite-code")
+        if targets_workspace && targets_kite_repo {
+            return .Some((
+                "monolith_workspace_cargo_test",
+                "Blocked by kite-ctx build-cache guard: do NOT run `cargo test --workspace` inside agent/worker runs. Use `cargo check --manifest-path src-tauri/Cargo.toml --bins`, `cargo test --manifest-path src-tauri/Cargo.toml -p <crate>`, or batched `--bin kite-code -- --test-threads=1 <mod1>:: <mod2>::`.",
+            ))
+        }
+        if targets_kite_repo && !targets_crate && !targets_bin {
+            return .Some((
+                "monolith_unfiltered_cargo_test",
+                "Blocked by kite-ctx build-cache guard: do NOT run unfiltered `cargo test` on the `kite-code` monolith. Target `-p <crate>` for workspace crates or `--bin kite-code -- --test-threads=1 <module>::` for touched monolith modules.",
+            ))
+        }
+    }
+
+    .None
+}
+
+// ============================================================================
+// Shell chain rewriting (`rewrite_hook_command`)
+// ============================================================================
+
+priv struct ChainSegment {
+    text: str
+    sep_after: str
+}
+
+priv fn is_stderr_merge_at(s: str, i: u64, allow_amp_after: bool) -> bool {
+    let n = s.len()
+    if i + 4u64 > n {
+        return false
+    }
+    if s.byte(i) != '2' || s.byte(i + 1u64) != '>' || s.byte(i + 2u64) != '&' || s.byte(i + 3u64) != '1' {
+        return false
+    }
+    let left_ok = i == 0u64 || is_ws_byte(s.byte(i - 1u64))
+    let right_ok = if i + 4u64 == n {
+        true
+    } else {
+        let rb = s.byte(i + 4u64)
+        is_ws_byte(rb) || (allow_amp_after && (rb == ';' || rb == '&'))
+    }
+    left_ok && right_ok
+}
+
+priv fn split_shell_chain(command: str) -> Option<Vec<ChainSegment>> {
+    let n = command.len()
+    let i: u64 = 0u64
+    let in_single = false
+    let in_double = false
+    let seg_start: u64 = 0u64
+    let out: Vec<ChainSegment> = []
+
+    while i < n {
+        let b = command.byte(i)
+        if b == '\\' && !in_single && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if b == '\'' && !in_double {
+            in_single = !in_single
+            i += 1u64
+            continue
+        }
+        if b == '"' && !in_single {
+            in_double = !in_double
+            i += 1u64
+            continue
+        }
+        if !in_single && !in_double {
+            if is_stderr_merge_at(command, i, true) {
+                i += 4u64
+                continue
+            }
+            if b == '>' || b == '<' || b == '`' || b == '|' {
+                return .None
+            }
+            if b == '$' && i + 1u64 < n && command.byte(i + 1u64) == '(' {
+                return .None
+            }
+            if b == '&' {
+                if i + 1u64 < n && command.byte(i + 1u64) == '&' {
+                    let v: view str = command[seg_start..i]
+                    let seg = v.to_owned().trim()
+                    if seg.is_empty() {
+                        return .None
+                    }
+                    out.push(ChainSegment { text: seg, sep_after: "&&" })
+                    i += 2u64
+                    seg_start = i
+                    continue
+                }
+                return .None
+            }
+            if b == ';' {
+                let v: view str = command[seg_start..i]
+                let seg = v.to_owned().trim()
+                if !seg.is_empty() {
+                    out.push(ChainSegment { text: seg, sep_after: ";" })
+                }
+                i += 1u64
+                seg_start = i
+                continue
+            }
+        }
+        i += 1u64
+    }
+
+    if in_single || in_double {
+        return .None
+    }
+
+    let tail_v: view str = command[seg_start..n]
+    let tail = tail_v.to_owned().trim()
+    if !tail.is_empty() {
+        out.push(ChainSegment { text: tail, sep_after: "" })
+    } else if !out.is_empty() {
+        let last_idx = out.len() - 1u64
+        out[last_idx].sep_after = ""
+    }
+
+    if out.is_empty() {
+        .None
+    } else {
+        .Some(move out)
+    }
+}
+
+priv fn split_shell_words(segment: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let current = std.bytes.Bytes.new()
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0u64
+    let n = segment.len()
+
+    while i < n {
+        let dec = std.text.decode_char(segment, i)
+        let ch = dec.c
+        let step = dec.len
+        if ch == '\\' && !in_single {
+            i += step
+            if i < n {
+                let next = std.text.decode_char(segment, i)
+                let nv: view str = segment[i..i + next.len]
+                current.push_str(nv)
+                i += next.len
+            }
+            continue
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single
+            i += step
+            continue
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double
+            i += step
+            continue
+        }
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') && !in_single && !in_double {
+            if !current.is_empty() {
+                let w = try {
+                    current.to_str()?
+                } catch {
+                    Malformed { .. } => ""
+                }
+                words.push(w)
+                current.clear()
+            }
+            i += step
+            continue
+        }
+        let cv: view str = segment[i..i + step]
+        current.push_str(cv)
+        i += step
+    }
+
+    if !current.is_empty() {
+        let w = try {
+            current.to_str()?
+        } catch {
+            Malformed { .. } => ""
+        }
+        words.push(w)
+    }
+    words
+}
+
+priv fn strip_standalone_stderr_merge(segment: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(segment.len())
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0u64
+    let n = segment.len()
+
+    while i < n {
+        let b = segment.byte(i)
+        if b == '\\' && !in_single {
+            out.push_byte(b)
+            i += 1u64
+            if i < n {
+                let next = std.text.decode_char(segment, i)
+                let nv: view str = segment[i..i + next.len]
+                out.push_str(nv)
+                i += next.len
+            }
+            continue
+        }
+        if b == '\'' && !in_double {
+            in_single = !in_single
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == '"' && !in_single {
+            in_double = !in_double
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if !in_single && !in_double && is_stderr_merge_at(segment, i, false) {
+            i += 4u64
+            continue
+        }
+        let dec = std.text.decode_char(segment, i)
+        let dv: view str = segment[i..i + dec.len]
+        out.push_str(dv)
+        i += dec.len
+    }
+
+    let raw = try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed { .. } => segment.clone()
+    }
+    std.text.join(split_ws_tokens(raw), " ")
+}
+
+priv fn has_interactive_or_streaming_flags(args: [str]) -> bool {
+    for arg in args {
+        let lower = std.text.ascii_lower_str(arg)
+        match lower {
+            "-f" | "--follow" | "-i" | "--interactive" | "-t" | "--tty"
+            | "-it" | "-ti" | "-w" | "--watch" | "--web" | "-d" | "--detach"
+            | "-e" | "--editor" => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn is_safe_gh_read_command(args: [str]) -> bool {
+    if has_interactive_or_streaming_flags(args) || args.is_empty() {
+        return false
+    }
+    let sub = std.text.ascii_lower_str(args[0u64])
+    let action = if args.len() > 1u64 { std.text.ascii_lower_str(args[1u64]) } else { "" }
+    match sub {
+        "pr" => match action {
+            "list" | "view" | "status" | "diff" | "checks" => true
+            _ => false
+        }
+        "issue" | "repo" => match action {
+            "list" | "view" | "status" => true
+            _ => false
+        }
+        "run" => action == "list" || action == "view"
+        "api" => {
+            for a in args {
+                let l = std.text.ascii_lower_str(a)
+                match l {
+                    "-x" | "--method" | "-f" | "-f@" | "--field" | "--raw-field" | "--input" => return false
+                    _ => {}
+                }
+                if l.starts_with("--method=") {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn is_safe_docker_read_command(args: [str]) -> bool {
+    if has_interactive_or_streaming_flags(args) || args.is_empty() {
+        return false
+    }
+    let sub = std.text.ascii_lower_str(args[0u64])
+    match sub {
+        "ps" | "images" | "info" | "version" | "inspect" | "history" | "logs" => true
+        "stats" => str_vec_contains(args, "--no-stream")
+        "compose" => {
+            if args.len() > 1u64 {
+                let act = std.text.ascii_lower_str(args[1u64])
+                match act {
+                    "ps" | "config" | "images" | "ls" => true
+                    _ => false
+                }
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn rewrite_single_segment(segment: str) -> Option<str> {
+    let trimmed = segment.trim()
+    if trimmed.is_empty()
+        || trimmed.starts_with("kite ")
+        || trimmed.starts_with("kite.exe ")
+        || trimmed.starts_with("kite-ctx ")
+        || trimmed.starts_with("kite-ctx.exe ")
+        || trimmed.contains("kite ctx ")
+        || trimmed.contains("kite-ctx exec")
+    {
+        return .None
+    }
+
+    let cleaned = if trimmed.contains("2>&1") {
+        strip_standalone_stderr_merge(trimmed)
+    } else {
+        trimmed
+    }
+    let words = split_shell_words(cleaned)
+    if words.is_empty() {
+        return .None
+    }
+    let bin = normalize_bin_local(words[0u64])
+    let tail: Vec<str> = []
+    let wi: u64 = 1u64
+    while wi < words.len() {
+        tail.push(words[wi].clone())
+        wi += 1u64
+    }
+
+    if bin == "git" {
+        let sub_opt = resolve_git_subcommand(tail.view_of())
+        let .Some((_, sub)) = sub_opt else {
+            return .None
+        }
+        match sub {
+            "status" | "diff" | "show" | "grep" | "log" => {}
+            _ => return .None
+        }
+    }
+
+    let gh_eligible = bin == "gh" && is_safe_gh_read_command(tail.view_of())
+    let docker_eligible = bin == "docker" && is_safe_docker_read_command(tail.view_of())
+    let lower = std.text.ascii_lower_str(cleaned)
+
+    let direct_eligible = match bin {
+        "git" | "cargo" | "vitest" | "jest" | "playwright" | "tsc"
+        | "eslint" | "prettier" | "pytest" | "ruff" | "mypy" | "rg"
+        | "grep" | "tree" | "curl" => true
+        _ => false
+    }
+
+    let pkg_runner = bin == "npx" || bin == "npm" || bin == "pnpm" || bin == "yarn" || bin == "bun"
+    let pkg_eligible = pkg_runner && (
+        lower.contains("test")
+        || lower.contains("vitest")
+        || lower.contains("jest")
+        || lower.contains("playwright")
+        || lower.contains("tsc")
+        || lower.contains("lint")
+        || lower.contains("eslint")
+        || lower.contains("prettier")
+        || lower.contains("typecheck")
+        || lower.contains("build")
+        || lower.contains("verify")
+        || lower.contains("check")
+    )
+
+    if direct_eligible || gh_eligible || docker_eligible || pkg_eligible {
+        .Some("kite ctx exec -- $cleaned")
+    } else {
+        .None
+    }
+}
+
+/// Rewrite a shell command (including top-level `&&` and `;` compound chains)
+/// if any segment is eligible for `kite ctx exec`.
+pub fn rewrite_hook_command(command: str) -> Option<str> {
+    let trimmed = command.trim()
+    if trimmed.is_empty() || trimmed.contains("\n") || trimmed.contains("\r") {
+        return .None
+    }
+
+    let .Some(segments) = split_shell_chain(trimmed) else {
+        return .None
+    }
+    let rewritten_any = false
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 32u64)
+
+    for seg in segments {
+        match rewrite_single_segment(seg.text) {
+            .Some(rewritten_seg) => {
+                out.push_str(rewritten_seg)
+                rewritten_any = true
+            }
+            .None => {
+                out.push_str(seg.text.trim())
+            }
+        }
+        if seg.sep_after == "&&" {
+            out.push_str(" && ")
+        } else if seg.sep_after == ";" {
+            out.push_str("; ")
+        }
+    }
+
+    if rewritten_any {
+        try {
+            .Some(std.bytes.Bytes.into_str(move out)?)
+        } catch {
+            Malformed { .. } => .None
+        }
+    } else {
+        .None
+    }
+}
+
+// ============================================================================
+// Hook protocol evaluation (`evaluate_hook_input`, `evaluate_pre_tool_use_json`)
+// ============================================================================
+
+priv fn is_fast_local_readonly_git(cmd: str) -> bool {
+    let trimmed = cmd.trim()
+    if trimmed.contains("&&") || trimmed.contains(";") || trimmed.contains("|") {
+        return false
+    }
+    let words = split_shell_words(trimmed)
+    if words.is_empty() {
+        return false
+    }
+    if normalize_bin_local(words[0u64]) != "git" {
+        return false
+    }
+    let tail: Vec<str> = []
+    let wi: u64 = 1u64
+    while wi < words.len() {
+        tail.push(words[wi].clone())
+        wi += 1u64
+    }
+    let .Some((sub_idx, sub)) = resolve_git_subcommand(tail.view_of()) else {
+        return false
+    }
+    let rest_start = sub_idx + 1u64
+    match sub {
+        "status" => true
+        "diff" => {
+            let k = rest_start
+            while k < tail.len() {
+                let a = tail[k]
+                if a == "--stat" || a == "--name-only" || a == "--name-status" {
+                    return true
+                }
+                k += 1u64
+            }
+            false
+        }
+        "log" => {
+            let k = rest_start
+            while k < tail.len() {
+                let a = tail[k]
+                if a == "--oneline" || a.starts_with("-n") || a == "--max-count" {
+                    return true
+                }
+                k += 1u64
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn env_is_one(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v == "1"
+        .None => false
+    }
+}
+
+priv fn env_is_non_empty(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty(name) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+priv fn check_runtime_build_cache_violation(command: str) -> Option<(str, str)> needs { std.sys.Env } {
+    if env_is_one("KITE_CTX_ALLOW_TARGET_OVERRIDE") {
+        return .None
+    }
+    let has_shared_target = env_is_non_empty("CARGO_TARGET_DIR")
+    let is_worker = env_is_one("KITE_THREAD_MODE")
+        || env_is_one("KITE_IS_SUBAGENT")
+        || env_is_non_empty("KITE_SUBAGENT_ROLE")
+        || env_is_non_empty("KITE_SWARM_MEMBER")
+    detect_build_cache_violation(command, has_shared_target, is_worker)
+}
+
+/// Fail-open JSON response for each supported agent protocol.
+pub fn fail_open_response(agent_hint: Option<AgentTarget>) -> Option<str> {
+    match agent_hint {
+        .Some(.Antigravity) | .Some(.Gemini) => .Some("{\"decision\":\"allow\"}")
+        .Some(.Cursor) | .Some(.OpenCode) => .Some("{}")
+        _ => .None
+    }
+}
+
+/// Wrap a hook command so hosts fail open with `fallback_json` and exit 0.
+pub fn format_fail_open_hook_command_for_platform(
+    raw_cmd: str,
+    fallback_json: Option<str>,
+    is_windows: bool,
+) -> str {
+    if is_windows {
+        if raw_cmd.starts_with("kite ") {
+            let sub_v: view str = raw_cmd[5u64..raw_cmd.len()]
+            let sub_args = sub_v.to_owned()
+            return match fallback_json {
+                .Some(fb) => "if exist \"%APPDATA%\\Kite Code\\bin\\kite.exe\" (\"%APPDATA%\\Kite Code\\bin\\kite.exe\" $sub_args || echo $fb) else (where /q kite >nul 2>nul && ($raw_cmd) || echo $fb)"
+                .None => "if exist \"%APPDATA%\\Kite Code\\bin\\kite.exe\" (\"%APPDATA%\\Kite Code\\bin\\kite.exe\" $sub_args || exit /b 0) else (where /q kite >nul 2>nul && ($raw_cmd) || exit /b 0)"
+            }
+        }
+        return match fallback_json {
+            .Some(fb) => "where /q kite >nul 2>nul && ($raw_cmd) || echo $fb"
+            .None => "where /q kite >nul 2>nul && ($raw_cmd) || exit /b 0"
+        }
+    }
+    match fallback_json {
+        .Some(fb) => "command -v kite >/dev/null 2>&1 && $raw_cmd || printf '%s\\n' '$fb'"
+        .None => "command -v kite >/dev/null 2>&1 && $raw_cmd || true"
+    }
+}
+
+/// Wrap a hook command using the default Windows shell convention.
+pub fn format_fail_open_hook_command(raw_cmd: str, fallback_json: Option<str>) -> str {
+    format_fail_open_hook_command_for_platform(raw_cmd, fallback_json, true)
+}
+
+priv fn evaluate_antigravity_hook(parsed: std.json.Value, is_windows: bool) -> Option<str> needs { std.sys.Env } {
+    let .Some(tool_call) = j_get_opt(parsed, "toolCall") else {
+        return .Some("{\"decision\":\"allow\"}")
+    }
+    let name = match j_get_opt(tool_call, "name") {
+        .Some(v) => match j_as_str(v) {
+            .Some(s) => s
+            .None => ""
+        }
+        .None => ""
+    }
+    match name {
+        "run_command" | "Bash" | "bash" | "PowerShell" => {}
+        _ => return .Some("{\"decision\":\"allow\"}")
+    }
+    let .Some(args) = j_get_opt(tool_call, "args") else {
+        return .Some("{\"decision\":\"allow\"}")
+    }
+
+    let cmd_key = ""
+    let cmd_val = ""
+    let cl_opt: Option<str> = match j_get_opt(args, "CommandLine") {
+        .Some(v) => j_as_str(v)
+        .None => .None
+    }
+    if cl_opt is .Some(c) {
+        cmd_key = "CommandLine"
+        cmd_val = c
+    } else {
+        let c_opt: Option<str> = match j_get_opt(args, "command") {
+            .Some(v) => j_as_str(v)
+            .None => .None
+        }
+        if c_opt is .Some(c) {
+            cmd_key = "command"
+            cmd_val = c
+        } else {
+            return .Some("{\"decision\":\"allow\"}")
+        }
+    }
+
+    if check_runtime_build_cache_violation(cmd_val) is .Some((_, reason)) {
+        return .Some(j_obj(["decision", "reason"], [j_str("deny"), j_str(reason)]).encode())
+    }
+
+    let bypass_true = match j_get_opt(args, "BypassSandbox") {
+        .Some(v) => match j_as_bool(v) {
+            .Some(b) => b
+            .None => false
+        }
+        .None => false
+    }
+    if is_windows && name == "run_command" && !bypass_true {
+        return .Some("{\"decision\":\"allow\"}")
+    }
+
+    if is_fast_local_readonly_git(cmd_val) {
+        return .Some("{\"decision\":\"allow\"}")
+    }
+
+    let .Some(rewritten) = rewrite_hook_command(cmd_val) else {
+        return .Some("{\"decision\":\"allow\"}")
+    }
+
+    let overwrite = j_obj_set(args, cmd_key, move j_str(rewritten))
+    .Some(j_obj(
+        ["decision", "reason", "overwrite"],
+        [j_str("allow"), j_str("Rewritten by kite-ctx for token optimization."), move overwrite],
+    ).encode())
+}
+
+priv fn evaluate_gemini_hook(parsed: std.json.Value) -> Option<str> needs { std.sys.Env } {
+    let tool = match j_get_opt(parsed, "tool_name") {
+        .Some(v) => match j_as_str(v) {
+            .Some(s) => s
+            .None => "run_shell_command"
+        }
+        .None => "run_shell_command"
+    }
+    match tool {
+        "run_shell_command" | "Bash" | "bash" | "shell" => {}
+        _ => return .Some("{\"decision\":\"allow\"}")
+    }
+    let .Some(input) = j_get_opt(parsed, "tool_input") else {
+        return .Some("{\"decision\":\"allow\"}")
+    }
+    let .Some(cmd_v) = j_get_opt(input, "command") else {
+        return .Some("{\"decision\":\"allow\"}")
+    }
+    let .Some(cmd) = j_as_str(cmd_v) else {
+        return .Some("{\"decision\":\"allow\"}")
+    }
+    if check_runtime_build_cache_violation(cmd) is .Some((_, reason)) {
+        return .Some(j_obj(["decision", "reason"], [j_str("deny"), j_str(reason)]).encode())
+    }
+    let .Some(rewritten) = rewrite_hook_command(cmd) else {
+        return .Some("{\"decision\":\"allow\"}")
+    }
+    let updated_input = j_obj_set(input, "command", move j_str(rewritten))
+    let spec = j_obj(["tool_input"], [move updated_input])
+    .Some(j_obj(["decision", "hookSpecificOutput"], [j_str("allow"), move spec]).encode())
+}
+
+priv fn evaluate_cursor_hook(parsed: std.json.Value) -> Option<str> needs { std.sys.Env } {
+    let .Some(input) = j_get_opt(parsed, "tool_input") else {
+        return .Some("{}")
+    }
+    let .Some(cmd_v) = j_get_opt(input, "command") else {
+        return .Some("{}")
+    }
+    let .Some(cmd) = j_as_str(cmd_v) else {
+        return .Some("{}")
+    }
+    if check_runtime_build_cache_violation(cmd) is .Some((_, reason)) {
+        return .Some(j_obj(
+            ["continue", "permission", "user_message", "agent_message"],
+            [std.json.Value.Bool { value: false }, j_str("deny"), j_str(reason), j_str(reason)],
+        ).encode())
+    }
+    let .Some(rewritten) = rewrite_hook_command(cmd) else {
+        return .Some("{}")
+    }
+    let updated_input = j_obj_set(input, "command", move j_str(rewritten))
+    .Some(j_obj(
+        ["continue", "permission", "updated_input"],
+        [std.json.Value.Bool { value: true }, j_str("allow"), move updated_input],
+    ).encode())
+}
+
+priv fn evaluate_copilot_camel_hook(parsed: std.json.Value) -> Option<str> needs { std.sys.Env } {
+    let .Some(tool_v) = j_get_opt(parsed, "toolName") else {
+        return .None
+    }
+    let .Some(tool) = j_as_str(tool_v) else {
+        return .None
+    }
+    match tool {
+        "bash" | "Bash" | "run_in_terminal" | "runTerminalCommand" | "shell" => {}
+        _ => return .None
+    }
+    let .Some(raw_args_v) = j_get_opt(parsed, "toolArgs") else {
+        return .None
+    }
+    let .Some(raw_args) = j_as_str(raw_args_v) else {
+        return .None
+    }
+    let .Some(args_val) = j_parse(raw_args) else {
+        return .None
+    }
+    let .Some(cmd_v) = j_get_opt(args_val, "command") else {
+        return .None
+    }
+    let .Some(cmd) = j_as_str(cmd_v) else {
+        return .None
+    }
+    if check_runtime_build_cache_violation(cmd) is .Some((_, reason)) {
+        return .Some(j_obj(
+            ["permissionDecision", "permissionDecisionReason"],
+            [j_str("deny"), j_str(reason)],
+        ).encode())
+    }
+    let .Some(rewritten) = rewrite_hook_command(cmd) else {
+        return .None
+    }
+    let updated = j_obj_set(args_val, "command", move j_str(rewritten))
+    .Some(j_obj(
+        ["permissionDecision", "modifiedArgs"],
+        [j_str("allow"), j_str(updated.encode())],
+    ).encode())
+}
+
+priv fn evaluate_claude_or_codex_hook(parsed: std.json.Value) -> Option<str> needs { std.sys.Env } {
+    let .Some(tool_v) = j_get_opt(parsed, "tool_name") else {
+        return .None
+    }
+    let .Some(tool) = j_as_str(tool_v) else {
+        return .None
+    }
+    match tool {
+        "Bash" | "bash" | "PowerShell" | "run_in_terminal" | "runTerminalCommand" => {}
+        _ => return .None
+    }
+    let .Some(input) = j_get_opt(parsed, "tool_input") else {
+        return .None
+    }
+    let .Some(cmd_v) = j_get_opt(input, "command") else {
+        return .None
+    }
+    let .Some(cmd) = j_as_str(cmd_v) else {
+        return .None
+    }
+    if check_runtime_build_cache_violation(cmd) is .Some((_, reason)) {
+        let spec = j_obj(
+            ["hookEventName", "permissionDecision", "permissionDecisionReason"],
+            [j_str("PreToolUse"), j_str("deny"), j_str(reason)],
+        )
+        return .Some(j_obj(["hookSpecificOutput"], [move spec]).encode())
+    }
+    let .Some(rewritten) = rewrite_hook_command(cmd) else {
+        return .None
+    }
+    let updated_input = j_obj_set(input, "command", move j_str(rewritten))
+    let spec = j_obj(
+        ["hookEventName", "permissionDecision", "updatedInput"],
+        [j_str("PreToolUse"), j_str("allow"), move updated_input],
+    )
+    .Some(j_obj(["hookSpecificOutput"], [move spec]).encode())
+}
+
+/// Evaluate a hook event for any supported coding agent with explicit platform flag.
+pub fn evaluate_hook_input_with_platform(
+    agent_hint: Option<AgentTarget>,
+    stdin_json: str,
+    command_override: Option<str>,
+    is_windows: bool,
+) -> Option<str> needs { std.sys.Env } {
+    if command_override is .Some(raw_cmd) {
+        if rewrite_hook_command(raw_cmd) is .Some(rewritten) {
+            return .Some(j_obj(["command"], [j_str(rewritten)]).encode())
+        }
+        return .Some("{}")
+    }
+
+    let cleaned = strip_bom(stdin_json).trim()
+    if cleaned.is_empty() {
+        return fail_open_response(agent_hint)
+    }
+
+    let .Some(parsed) = j_parse(cleaned) else {
+        return fail_open_response(agent_hint)
+    }
+
+    let is_agy_hint = match agent_hint {
+        .Some(.Antigravity) => true
+        _ => false
+    }
+    if is_agy_hint || (j_get_opt(parsed, "toolCall") is .Some(_)) {
+        return evaluate_antigravity_hook(parsed, is_windows)
+    }
+
+    if (j_get_opt(parsed, "toolName") is .Some(_)) || (j_get_opt(parsed, "toolArgs") is .Some(_)) {
+        return evaluate_copilot_camel_hook(parsed)
+    }
+
+    let event_name = match j_get_opt(parsed, "hook_event_name") {
+        .Some(v) => match j_as_str(v) {
+            .Some(s) => s
+            .None => ""
+        }
+        .None => match j_get_opt(parsed, "hookEventName") {
+            .Some(v2) => match j_as_str(v2) {
+                .Some(s2) => s2
+                .None => ""
+            }
+            .None => ""
+        }
+    }
+    let tool_name = match j_get_opt(parsed, "tool_name") {
+        .Some(v) => match j_as_str(v) {
+            .Some(s) => s
+            .None => ""
+        }
+        .None => ""
+    }
+
+    let is_gemini_hint = match agent_hint {
+        .Some(.Gemini) => true
+        _ => false
+    }
+    if is_gemini_hint || event_name == "BeforeTool" || tool_name == "run_shell_command" {
+        return evaluate_gemini_hook(parsed)
+    }
+
+    let is_cursor_hint = match agent_hint {
+        .Some(.Cursor) => true
+        _ => false
+    }
+    if is_cursor_hint || event_name == "preToolUse" || tool_name == "Shell" {
+        return evaluate_cursor_hook(parsed)
+    }
+
+    evaluate_claude_or_codex_hook(parsed)
+}
+
+/// Evaluate a hook event for any supported coding agent.
+pub fn evaluate_hook_input(
+    agent_hint: Option<AgentTarget>,
+    stdin_json: str,
+    command_override: Option<str>,
+) -> Option<str> needs { std.sys.Env } {
+    evaluate_hook_input_with_platform(agent_hint, stdin_json, command_override, true)
+}
+
+/// Handle a `PreToolUse` JSON stdin hook event without mutating failing commands.
+pub fn evaluate_pre_tool_use_json(stdin_json: str) -> Option<str> needs { std.sys.Env } {
+    evaluate_hook_input(.None, stdin_json, .None)
+}
+
+// ============================================================================
+// Filesystem helpers & `apply_agent_setup`
+// ============================================================================
+
+/// Resolve current OS user's home directory (`USERPROFILE` then `HOME`).
+pub fn resolve_home_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("USERPROFILE") {
+        .Some(p) => p
+        .None => match std.sys.Env.var_non_empty("HOME") {
+            .Some(h) => h
+            .None => "."
+        }
+    }
+}
+
+priv fn fs_exists_safe(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => false
+    }
+}
+
+priv fn fs_is_file_safe(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == std.sys.FileKind.File
+    } catch {
+        _ => false
+    }
+}
+
+priv fn fs_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn path_parent_dir(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0u64 {
+        let b = path.byte(i - 1u64)
+        if b == '/' || b == '\\' {
+            if i == 1u64 {
+                let v: view str = path[0u64..1u64]
+                return v.to_owned()
+            }
+            let v: view str = path[0u64..i - 1u64]
+            return v.to_owned()
+        }
+        i -= 1u64
+    }
+    ""
+}
+
+priv fn fs_write_string_atomic(path: str, content: str) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let parent = path_parent_dir(path)
+    if !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            e => fail kite_ctx.core.CtxError.Io { message: "failed to create dir '$parent': ${e.kind}" }
+        }
+    }
+    let buf = std.bytes.Bytes.from_vec(move std.bytes.of_str(content))
+    try {
+        std.sys.Fs.write_atomic(path, buf.view_of())?
+    } catch {
+        e => fail kite_ctx.core.CtxError.Io { message: "failed to write '$path': ${e.kind}" }
+    }
+}
+
+priv fn skipped_action(target: str, path: str) -> HookInstallAction {
+    HookInstallAction { target: target.clone(), path: path.clone(), status: "skipped_missing_dir" }
+}
+
+priv fn merge_hook_actions(target_label: str, path: str, actions: [HookInstallAction]) -> HookInstallAction {
+    let any_installed = false
+    let any_would = false
+    for a in actions {
+        if a.status == "installed" {
+            any_installed = true
+        } else if a.status == "would_install" {
+            any_would = true
+        }
+    }
+    let status = if any_installed {
+        "installed"
+    } else if any_would {
+        "would_install"
+    } else {
+        "already_installed"
+    }
+    HookInstallAction { target: target_label.clone(), path: path.clone(), status: status }
+}
+
+priv fn upsert_skill_file(target: str, path: str, check_only: bool) -> HookInstallAction needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let body = "---\nname: kite-ctx\ndescription: \"Optimize file reads, shell outputs, and context handoffs using kite ctx.\"\n---\n\n$KITE_CTX_INSTRUCTION\n"
+    if fs_is_file_safe(path) {
+        if fs_read_text_opt(path) is .Some(existing) {
+            if existing == body {
+                return HookInstallAction { target: target.clone(), path: path.clone(), status: "already_installed" }
+            }
+        }
+    }
+    if check_only {
+        return HookInstallAction { target: target.clone(), path: path.clone(), status: "would_install" }
+    }
+    fs_write_string_atomic(path, body)?
+    HookInstallAction { target: target.clone(), path: path.clone(), status: "installed" }
+}
+
+priv fn nested_hook_has_cmd(root: std.json.Value, event_key: str, hook_cmd: str) -> bool {
+    let .Some(hooks) = j_get_opt(root, "hooks") else {
+        return false
+    }
+    let .Some(ev) = j_get_opt(hooks, event_key) else {
+        return false
+    }
+    match ev {
+        .List { items } => {
+            let ii: u64 = 0u64
+            while ii < items.len() {
+                if j_get_opt(items[ii], "hooks") is .Some(inner) {
+                    match inner {
+                        .List { items: inner_items } => {
+                            let ji: u64 = 0u64
+                            while ji < inner_items.len() {
+                                if j_get_opt(inner_items[ji], "command") is .Some(cv) {
+                                    if j_as_str(cv) is .Some(cs) {
+                                        if cs == hook_cmd {
+                                            return true
+                                        }
+                                    }
+                                }
+                                ji += 1u64
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ii += 1u64
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn entry_contains_needle(item: std.json.Value, needle: str) -> bool {
+    if j_get_opt(item, "command") is .Some(cv) {
+        if j_as_str(cv) is .Some(cs) {
+            if cs.contains(needle) {
+                return true
+            }
+        }
+    }
+    if j_get_opt(item, "hooks") is .Some(inner) {
+        match inner {
+            .List { items } => {
+                let ii: u64 = 0u64
+                while ii < items.len() {
+                    if j_get_opt(items[ii], "command") is .Some(cv) {
+                        if j_as_str(cv) is .Some(cs) {
+                            if cs.contains(needle) {
+                                return true
+                            }
+                        }
+                    }
+                    ii += 1u64
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn upsert_nested_hook_entry(
+    target_label: str,
+    json_path: str,
+    event_key: str,
+    matcher: str,
+    hook_cmd: str,
+    timeout_secs: Option<u64>,
+    check_only: bool,
+) -> HookInstallAction needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let root = if fs_is_file_safe(json_path) {
+        match fs_read_text_opt(json_path) {
+            .Some(raw) => match j_parse(strip_bom(raw)) {
+                .Some(v) => if j_is_object(v) { v } else { j_obj([], []) }
+                .None => j_obj([], [])
+            }
+            .None => j_obj([], [])
+        }
+    } else {
+        j_obj([], [])
+    }
+
+    if nested_hook_has_cmd(root, event_key, hook_cmd) {
+        return HookInstallAction { target: target_label.clone(), path: json_path.clone(), status: "already_installed" }
+    }
+    if check_only {
+        return HookInstallAction { target: target_label.clone(), path: json_path.clone(), status: "would_install" }
+    }
+
+    let hooks_obj = match j_get_opt(root, "hooks") {
+        .Some(v) => if j_is_object(v) { v } else { j_obj([], []) }
+        .None => j_obj([], [])
+    }
+    let needle = if hook_cmd.contains("kite ctx hook-event") {
+        "kite ctx hook-event"
+    } else {
+        "kite ctx hook-rewrite"
+    }
+    let kept: Vec<std.json.Value> = []
+    if j_get_opt(hooks_obj, event_key) is .Some(ev) {
+        match ev {
+            .List { items } => {
+                let ii: u64 = 0u64
+                while ii < items.len() {
+                    if !entry_contains_needle(items[ii], needle) {
+                        kept.push(items[ii].clone())
+                    }
+                    ii += 1u64
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let hook_item = j_obj(["type", "command"], [j_str("command"), j_str(hook_cmd)])
+    if timeout_secs is .Some(t) {
+        hook_item = j_obj_set(hook_item, "timeout", move std.json.Value.Number { value: std.json.Number { text: "${t}" } })
+    }
+    let wrapper = j_obj(
+        ["matcher", "hooks"],
+        [j_str(matcher), j_list([move hook_item])],
+    )
+    kept.push(move wrapper)
+    hooks_obj = j_obj_set(hooks_obj, event_key, move j_list(kept))
+    root = j_obj_set(root, "hooks", move hooks_obj)
+
+    fs_write_string_atomic(json_path, "${root.encode()}\n")?
+    HookInstallAction { target: target_label.clone(), path: json_path.clone(), status: "installed" }
+}
+
+priv fn install_claude_hook(settings_path: str, check_only: bool) -> HookInstallAction needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let actions: Vec<HookInstallAction> = []
+    actions.push(upsert_nested_hook_entry(
+        "claude", settings_path, "PreToolUse", "Bash|PowerShell",
+        "kite ctx hook-rewrite --agent claude", .Some(5u64), check_only,
+    )?)
+    let events: [str] = ["UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Stop", "SessionEnd"]
+    for ev in events {
+        let cmd = format_fail_open_hook_command("kite ctx hook-event --agent claude --event $ev", .Some("{}"))
+        actions.push(upsert_nested_hook_entry("claude", settings_path, ev, "*", cmd, .Some(5u64), check_only)?)
+    }
+    merge_hook_actions("claude", settings_path, actions.view_of())
+}
+
+priv fn install_codex_hook(hooks_path: str, check_only: bool) -> HookInstallAction needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let actions: Vec<HookInstallAction> = []
+    actions.push(upsert_nested_hook_entry(
+        "codex_hook", hooks_path, "PreToolUse", "Bash",
+        "kite ctx hook-rewrite --agent codex", .None, check_only,
+    )?)
+    let events: [str] = ["UserPromptSubmit", "PostToolUse", "Stop", "SessionEnd"]
+    for ev in events {
+        let cmd = format_fail_open_hook_command("kite ctx hook-event --agent codex --event $ev", .Some("{}"))
+        actions.push(upsert_nested_hook_entry("codex_hook", hooks_path, ev, "*", cmd, .Some(5u64), check_only)?)
+    }
+    merge_hook_actions("codex_hook", hooks_path, actions.view_of())
+}
+
+priv fn install_gemini_hook(settings_path: str, check_only: bool) -> HookInstallAction needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let cmd = format_fail_open_hook_command("kite ctx hook-rewrite --agent gemini", .Some("{\"decision\":\"allow\"}"))
+    upsert_nested_hook_entry("gemini_hook", settings_path, "BeforeTool", "run_shell_command", cmd, .Some(5u64), check_only)?
+}
+
+priv fn cursor_hook_has_cmd(root: std.json.Value, event_key: str, expected: str) -> bool {
+    let .Some(hooks) = j_get_opt(root, "hooks") else {
+        return false
+    }
+    let .Some(ev) = j_get_opt(hooks, event_key) else {
+        return false
+    }
+    match ev {
+        .List { items } => {
+            let ii: u64 = 0u64
+            while ii < items.len() {
+                if j_get_opt(items[ii], "command") is .Some(cv) {
+                    if j_as_str(cv) is .Some(cs) {
+                        if cs == expected {
+                            return true
+                        }
+                    }
+                }
+                ii += 1u64
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn install_cursor_hook(hooks_path: str, check_only: bool) -> HookInstallAction needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let default_root = j_obj(
+        ["version", "hooks"],
+        [std.json.Value.Number { value: std.json.Number { text: "1" } }, j_obj([], [])],
+    )
+    let root = if fs_is_file_safe(hooks_path) {
+        match fs_read_text_opt(hooks_path) {
+            .Some(raw) => match j_parse(strip_bom(raw)) {
+                .Some(v) => if j_is_object(v) { v } else { default_root }
+                .None => default_root
+            }
+            .None => default_root
+        }
+    } else {
+        default_root
+    }
+
+    let hook_cmd = format_fail_open_hook_command("kite ctx hook-rewrite --agent cursor", .Some("{}"))
+    let post_cmd = format_fail_open_hook_command("kite ctx hook-event --agent cursor --event PostToolUse", .Some("{}"))
+    let stop_cmd = format_fail_open_hook_command("kite ctx hook-event --agent cursor --event Stop", .Some("{}"))
+    let end_cmd = format_fail_open_hook_command("kite ctx hook-event --agent cursor --event SessionEnd", .Some("{}"))
+
+    let already = cursor_hook_has_cmd(root, "preToolUse", hook_cmd)
+        && cursor_hook_has_cmd(root, "postToolUse", post_cmd)
+        && cursor_hook_has_cmd(root, "stop", stop_cmd)
+        && cursor_hook_has_cmd(root, "sessionEnd", end_cmd)
+    if already {
+        return HookInstallAction { target: "cursor_hook", path: hooks_path.clone(), status: "already_installed" }
+    }
+    if check_only {
+        return HookInstallAction { target: "cursor_hook", path: hooks_path.clone(), status: "would_install" }
+    }
+
+    let hooks_obj = match j_get_opt(root, "hooks") {
+        .Some(v) => if j_is_object(v) { v } else { j_obj([], []) }
+        .None => j_obj([], [])
+    }
+
+    let pre_kept: Vec<std.json.Value> = []
+    if j_get_opt(hooks_obj, "preToolUse") is .Some(ev) {
+        match ev {
+            .List { items } => {
+                let ii: u64 = 0u64
+                while ii < items.len() {
+                    if !entry_contains_needle(items[ii], "kite ctx hook-rewrite") {
+                        pre_kept.push(items[ii].clone())
+                    }
+                    ii += 1u64
+                }
+            }
+            _ => {}
+        }
+    }
+    pre_kept.push(j_obj(["matcher", "command"], [j_str("Shell"), j_str(hook_cmd)]))
+    hooks_obj = j_obj_set(hooks_obj, "preToolUse", move j_list(pre_kept))
+
+    let ev_pairs: Vec<(str, str)> = [
+        ("postToolUse", post_cmd),
+        ("stop", stop_cmd),
+        ("sessionEnd", end_cmd),
+    ]
+    for pair in ev_pairs {
+        let kept: Vec<std.json.Value> = []
+        if j_get_opt(hooks_obj, pair.0) is .Some(ev) {
+            match ev {
+                .List { items } => {
+                    let ii: u64 = 0u64
+                    while ii < items.len() {
+                        if !entry_contains_needle(items[ii], "kite ctx hook-event") {
+                            kept.push(items[ii].clone())
+                        }
+                        ii += 1u64
+                    }
+                }
+                _ => {}
+            }
+        }
+        kept.push(j_obj(["matcher", "command"], [j_str("*"), j_str(pair.1)]))
+        hooks_obj = j_obj_set(hooks_obj, pair.0, move j_list(kept))
+    }
+
+    if j_get_opt(root, "version") is .None {
+        root = j_obj_set(root, "version", move std.json.Value.Number { value: std.json.Number { text: "1" } })
+    }
+    root = j_obj_set(root, "hooks", move hooks_obj)
+    fs_write_string_atomic(hooks_path, "${root.encode()}\n")?
+    HookInstallAction { target: "cursor_hook", path: hooks_path.clone(), status: "installed" }
+}
+
+priv fn install_opencode_plugin(plugin_path: str, check_only: bool) -> HookInstallAction needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    if fs_is_file_safe(plugin_path) {
+        if fs_read_text_opt(plugin_path) is .Some(existing) {
+            if existing == OPENCODE_PLUGIN_TS {
+                return HookInstallAction { target: "opencode_plugin", path: plugin_path.clone(), status: "already_installed" }
+            }
+        }
+    }
+    if check_only {
+        return HookInstallAction { target: "opencode_plugin", path: plugin_path.clone(), status: "would_install" }
+    }
+    fs_write_string_atomic(plugin_path, OPENCODE_PLUGIN_TS)?
+    HookInstallAction { target: "opencode_plugin", path: plugin_path.clone(), status: "installed" }
+}
+
+priv fn make_copilot_hook_entry(cmd: str) -> std.json.Value {
+    j_obj(
+        ["type", "command", "cwd", "timeout"],
+        [j_str("command"), j_str(cmd), j_str("."), std.json.Value.Number { value: std.json.Number { text: "5" } }],
+    )
+}
+
+priv fn make_agy_cmd_obj(c: str) -> std.json.Value {
+    j_obj(
+        ["type", "command", "timeout"],
+        [j_str("command"), j_str(c), std.json.Value.Number { value: std.json.Number { text: "5" } }],
+    )
+}
+
+priv fn install_copilot_hook(hook_path: str, check_only: bool) -> HookInstallAction needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let hook_cmd = format_fail_open_hook_command("kite ctx hook-rewrite --agent copilot", .None)
+    let prompt_cmd = format_fail_open_hook_command("kite ctx hook-event --agent copilot --event UserPromptSubmit", .Some("{}"))
+    let post_cmd = format_fail_open_hook_command("kite ctx hook-event --agent copilot --event PostToolUse", .Some("{}"))
+    let end_cmd = format_fail_open_hook_command("kite ctx hook-event --agent copilot --event SessionEnd", .Some("{}"))
+
+    let hooks_obj = j_obj(
+        ["PreToolUse", "UserPromptSubmit", "PostToolUse", "SessionEnd"],
+        [
+            j_list([make_copilot_hook_entry(hook_cmd)]),
+            j_list([make_copilot_hook_entry(prompt_cmd)]),
+            j_list([make_copilot_hook_entry(post_cmd)]),
+            j_list([make_copilot_hook_entry(end_cmd)]),
+        ],
+    )
+    let body = j_obj(
+        ["version", "hooks"],
+        [std.json.Value.Number { value: std.json.Number { text: "1" } }, move hooks_obj],
+    ).encode()
+
+    if fs_is_file_safe(hook_path) {
+        if fs_read_text_opt(hook_path) is .Some(existing) {
+            if existing == body {
+                return HookInstallAction { target: "copilot_hook", path: hook_path.clone(), status: "already_installed" }
+            }
+        }
+    }
+    if check_only {
+        return HookInstallAction { target: "copilot_hook", path: hook_path.clone(), status: "would_install" }
+    }
+    fs_write_string_atomic(hook_path, body)?
+    HookInstallAction { target: "copilot_hook", path: hook_path.clone(), status: "installed" }
+}
+
+priv fn install_antigravity_plugin(plugin_dir: str, check_only: bool) -> HookInstallAction needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let plugin_json_path = std.path.join(plugin_dir, "plugin.json")
+    let hooks_json_path = std.path.join(plugin_dir, "hooks.json")
+    let rules_md_path = std.path.join(std.path.join(plugin_dir, "rules"), "AGENTS.md")
+
+    let parent = path_parent_dir(plugin_dir)
+    if !parent.is_empty() && fs_is_file_safe(std.path.join(std.path.join(parent, "kite-harness"), "hooks.json")) {
+        return HookInstallAction { target: "antigravity_plugin", path: hooks_json_path, status: "skipped_managed_by_harness" }
+    }
+
+    let plugin_json = j_obj(
+        ["name", "version", "description"],
+        [j_str("kite-ctx"), j_str("0.1.0"), j_str("Kite Context Engine mandatory command optimization hook and rules for Antigravity")],
+    ).encode()
+
+    let hook_cmd = format_fail_open_hook_command("kite ctx hook-rewrite --agent antigravity", .Some("{\"decision\":\"allow\"}"))
+    let session_cmd = format_fail_open_hook_command("kite ctx session-start", .Some("{}"))
+    let pre_inv_cmd = format_fail_open_hook_command("kite ctx hook-event --agent antigravity --event PreInvocation", .Some("{}"))
+    let stop_cmd = format_fail_open_hook_command("kite ctx hook-event --agent antigravity --event Stop", .Some("{}"))
+
+    let pre_tool_use = j_obj(
+        ["matcher", "hooks"],
+        [j_str("run_command"), j_list([make_agy_cmd_obj(hook_cmd)])],
+    )
+    let kite_ctx_obj = j_obj(
+        ["SessionStart", "PreInvocation", "Stop", "PreToolUse"],
+        [
+            j_list([make_agy_cmd_obj(session_cmd)]),
+            j_list([make_agy_cmd_obj(pre_inv_cmd)]),
+            j_list([make_agy_cmd_obj(stop_cmd)]),
+            j_list([move pre_tool_use]),
+        ],
+    )
+    let hooks_json = j_obj(["kite-ctx"], [move kite_ctx_obj]).encode()
+    let rules_body = "$KITE_CTX_INSTRUCTION\n"
+
+    let up_to_date = fs_is_file_safe(plugin_json_path)
+        && fs_is_file_safe(hooks_json_path)
+        && fs_is_file_safe(rules_md_path)
+        && fs_read_text_opt(plugin_json_path) == .Some(plugin_json.clone())
+        && fs_read_text_opt(hooks_json_path) == .Some(hooks_json.clone())
+        && fs_read_text_opt(rules_md_path) == .Some(rules_body.clone())
+    if up_to_date {
+        return HookInstallAction { target: "antigravity_plugin", path: hooks_json_path, status: "already_installed" }
+    }
+    if check_only {
+        return HookInstallAction { target: "antigravity_plugin", path: hooks_json_path, status: "would_install" }
+    }
+    fs_write_string_atomic(plugin_json_path, plugin_json)?
+    fs_write_string_atomic(hooks_json_path, hooks_json)?
+    fs_write_string_atomic(rules_md_path, rules_body)?
+    HookInstallAction { target: "antigravity_plugin", path: hooks_json_path, status: "installed" }
+}
+
+/// Install or check mandatory hooks, plugins, and skill files under explicit `home_dir` and `workspace_dir`.
+pub fn apply_agent_setup(
+    target: AgentTarget,
+    home_dir: str,
+    workspace_dir: str,
+    check_only: bool,
+) -> Vec<HookInstallAction> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let actions: Vec<HookInstallAction> = []
+    let targets: Vec<AgentTarget> = match target {
+        .All => [
+            .Claude, .Antigravity, .Cursor, .Codex,
+            .Gemini, .OpenCode, .Grok, .Copilot, .Agents,
+        ]
+        single => [single]
+    }
+    let explicit_single = target != .All
+
+    for item in targets {
+        match item {
+            .Claude => {
+                let claude_dir = std.path.join(home_dir, ".claude")
+                let settings_path = std.path.join(claude_dir, "settings.json")
+                let skill_path = std.path.join(std.path.join(std.path.join(claude_dir, "skills"), "kite-ctx"), "SKILL.md")
+                if explicit_single || fs_exists_safe(claude_dir) {
+                    actions.push(install_claude_hook(settings_path, check_only)?)
+                    actions.push(upsert_skill_file("claude_skill", skill_path, check_only)?)
+                } else {
+                    actions.push(skipped_action("claude", settings_path))
+                }
+            }
+            .Antigravity => {
+                let gemini_dir = std.path.join(home_dir, ".gemini")
+                let agy_cli_dir = std.path.join(gemini_dir, "antigravity-cli")
+                let agy_dir = std.path.join(gemini_dir, "antigravity")
+                let agy_plugin_dir = std.path.join(std.path.join(std.path.join(gemini_dir, "config"), "plugins"), "kite-ctx")
+                let agy_cli_skill = std.path.join(std.path.join(std.path.join(agy_cli_dir, "skills"), "kite-ctx"), "SKILL.md")
+                let agy_skill = std.path.join(std.path.join(std.path.join(agy_dir, "skills"), "kite-ctx"), "SKILL.md")
+                let any = false
+                if fs_exists_safe(agy_cli_dir) {
+                    actions.push(upsert_skill_file("antigravity-cli", agy_cli_skill, check_only)?)
+                    any = true
+                }
+                if fs_exists_safe(agy_dir) {
+                    actions.push(upsert_skill_file("antigravity", agy_skill, check_only)?)
+                    any = true
+                }
+                if any || explicit_single || fs_is_file_safe(std.path.join(agy_plugin_dir, "hooks.json")) {
+                    if !any {
+                        actions.push(upsert_skill_file("antigravity", agy_skill, check_only)?)
+                    }
+                    actions.push(install_antigravity_plugin(agy_plugin_dir, check_only)?)
+                } else {
+                    actions.push(skipped_action("antigravity", agy_skill))
+                }
+            }
+            .Cursor => {
+                let cursor_ws_dir = std.path.join(workspace_dir, ".cursor")
+                let rule_path = std.path.join(std.path.join(cursor_ws_dir, "rules"), "kite-ctx.mdc")
+                let cursor_home_dir = std.path.join(home_dir, ".cursor")
+                let home_skill = std.path.join(std.path.join(std.path.join(cursor_home_dir, "skills"), "kite-ctx"), "SKILL.md")
+                let home_hooks = std.path.join(cursor_home_dir, "hooks.json")
+                let any = false
+                if explicit_single || fs_exists_safe(cursor_ws_dir) {
+                    actions.push(upsert_skill_file("cursor", rule_path, check_only)?)
+                    any = true
+                }
+                if explicit_single || fs_exists_safe(cursor_home_dir) {
+                    actions.push(install_cursor_hook(home_hooks, check_only)?)
+                    actions.push(upsert_skill_file("cursor_skill", home_skill, check_only)?)
+                    any = true
+                }
+                if !any {
+                    actions.push(skipped_action("cursor", rule_path))
+                }
+            }
+            .Codex => {
+                let codex_dir = std.path.join(home_dir, ".codex")
+                let hooks_path = std.path.join(codex_dir, "hooks.json")
+                let skill_path = std.path.join(std.path.join(std.path.join(codex_dir, "skills"), "kite-ctx"), "SKILL.md")
+                if explicit_single || fs_exists_safe(codex_dir) {
+                    actions.push(install_codex_hook(hooks_path, check_only)?)
+                    actions.push(upsert_skill_file("codex", skill_path, check_only)?)
+                } else {
+                    actions.push(skipped_action("codex", skill_path))
+                }
+            }
+            .Gemini => {
+                let gemini_dir = std.path.join(home_dir, ".gemini")
+                let settings_path = std.path.join(gemini_dir, "settings.json")
+                let skill_path = std.path.join(std.path.join(std.path.join(gemini_dir, "skills"), "kite-ctx"), "SKILL.md")
+                if explicit_single || fs_exists_safe(gemini_dir) {
+                    actions.push(install_gemini_hook(settings_path, check_only)?)
+                    actions.push(upsert_skill_file("gemini", skill_path, check_only)?)
+                } else {
+                    actions.push(skipped_action("gemini", skill_path))
+                }
+            }
+            .OpenCode => {
+                let oc_dir = std.path.join(std.path.join(home_dir, ".config"), "opencode")
+                let plugin_path = std.path.join(std.path.join(oc_dir, "plugins"), "kite-ctx.ts")
+                let skill_path = std.path.join(std.path.join(std.path.join(oc_dir, "skills"), "kite-ctx"), "SKILL.md")
+                if explicit_single || fs_exists_safe(oc_dir) {
+                    actions.push(install_opencode_plugin(plugin_path, check_only)?)
+                    actions.push(upsert_skill_file("opencode", skill_path, check_only)?)
+                } else {
+                    actions.push(skipped_action("opencode", skill_path))
+                }
+            }
+            .Grok => {
+                let grok_dir = std.path.join(home_dir, ".grok")
+                let skill_path = std.path.join(std.path.join(std.path.join(grok_dir, "skills"), "kite-ctx"), "SKILL.md")
+                if explicit_single || fs_exists_safe(grok_dir) {
+                    actions.push(upsert_skill_file("grok", skill_path, check_only)?)
+                } else {
+                    actions.push(skipped_action("grok", skill_path))
+                }
+            }
+            .Copilot => {
+                let copilot_dir = std.path.join(home_dir, ".copilot")
+                let hook_path = std.path.join(std.path.join(copilot_dir, "hooks"), "kite-ctx.json")
+                let skill_path = std.path.join(std.path.join(std.path.join(copilot_dir, "skills"), "kite-ctx"), "SKILL.md")
+                if explicit_single || fs_exists_safe(copilot_dir) {
+                    actions.push(install_copilot_hook(hook_path, check_only)?)
+                    actions.push(upsert_skill_file("copilot", skill_path, check_only)?)
+                } else {
+                    actions.push(skipped_action("copilot", skill_path))
+                }
+            }
+            .Agents => {
+                let agents_dir = std.path.join(home_dir, ".agents")
+                let cfg_agents_dir = std.path.join(std.path.join(home_dir, ".config"), "agents")
+                let primary = std.path.join(std.path.join(std.path.join(agents_dir, "skills"), "kite-ctx"), "SKILL.md")
+                let secondary = std.path.join(std.path.join(std.path.join(cfg_agents_dir, "skills"), "kite-ctx"), "SKILL.md")
+                let any = false
+                if explicit_single || fs_exists_safe(agents_dir) {
+                    actions.push(upsert_skill_file("agents", primary, check_only)?)
+                    any = true
+                }
+                if fs_exists_safe(cfg_agents_dir) {
+                    actions.push(upsert_skill_file("config_agents", secondary, check_only)?)
+                    any = true
+                }
+                if !any {
+                    actions.push(skipped_action("agents", primary))
+                }
+            }
+            .All => {}
+        }
+    }
+
+    actions
+}

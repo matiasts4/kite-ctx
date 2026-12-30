@@ -1,0 +1,618 @@
+namespace kite_ctx.core.compaction
+
+priv const MAX_OBJECTIVE_CHARS: u64 = 360u64
+priv const MAX_CORRECTION_CHARS: u64 = 320u64
+priv const MAX_ERROR_TAIL_CHARS: u64 = 320u64
+priv const MAX_RECEIPTS: u64 = 24u64
+priv const MAX_TOUCHED_FILES: u64 = 32u64
+priv const MAX_CORRECTIONS: u64 = 12u64
+priv const MAX_ERRORS: u64 = 12u64
+priv const HEAVY_TURN_MIN_ITEMS: u64 = 20u64
+priv const HEAVY_TURN_FALLBACK_TAIL_ITEMS: u64 = 12u64
+priv const MAX_VERBATIM_TAIL_TOKENS: u64 = 48000u64
+
+/// Input item for deterministic 4-layer thread compaction.
+/// Mirrors Rust `kite_ctx::thread_compactor::CompactableItem`.
+@derive(Eq, Show, std.Json)
+pub struct CompactableItem {
+    pub id: str
+    pub kind: str
+    pub text: str
+    pub tool_name: Option<str> = .None
+    pub failed: bool = false
+}
+
+/// Configuration for `compact_thread_items`.
+/// Mirrors Rust `kite_ctx::thread_compactor::ThreadCompactionConfig`.
+@derive(Eq, Show, std.Json)
+pub struct ThreadCompactionConfig {
+    pub keep_recent_turns: u64
+    pub max_checkpoint_chars: u64
+    pub max_tool_preview_chars: u64
+}
+
+pub fn ThreadCompactionConfig.default() -> ThreadCompactionConfig {
+    ThreadCompactionConfig {
+        keep_recent_turns: 4u64
+        max_checkpoint_chars: 6000u64
+        max_tool_preview_chars: 280u64
+    }
+}
+
+/// Outcome returned by `compact_thread_items`.
+/// Mirrors Rust `kite_ctx::thread_compactor::ThreadCompactionResult`.
+@derive(Eq, Show, std.Json)
+pub struct ThreadCompactionResult {
+    pub checkpoint_markdown: str
+    pub tokens_before: u64
+    pub tokens_after: u64
+    pub masked_tool_outputs: u64
+    pub dropped_reasoning_blocks: u64
+    pub preserved_corrections: u64
+    pub kept_tail_from_index: u64
+    pub ccr_hashes: Vec<str>
+}
+
+/// Returns `true` only when compaction actually split older history and achieved a net
+/// token reduction.
+pub fn ThreadCompactionResult.made_meaningful_reduction(r: ThreadCompactionResult) -> bool {
+    r.kept_tail_from_index > 0u64 && r.tokens_before > 0u64 && r.tokens_after < r.tokens_before && (r.masked_tool_outputs > 0u64 || r.dropped_reasoning_blocks > 0u64 || !r.checkpoint_markdown.trim_view().is_empty())
+}
+
+/// Detects English and Spanish user-correction cues in conversational text.
+/// Mirrors Rust `kite_ctx::trajectory_distiller::detect_user_correction`.
+pub fn detect_user_correction(text: str) -> bool {
+    let trimmed: view str = text.trim_view()
+    if trimmed.is_empty() {
+        return false
+    }
+    let normalized = collapse_whitespace(trimmed)
+    let pattern = "(?i)(?:\\bno,?\\s+actually\\b|\\bactually,?\\s+no\\b|\\bwait,?\\s+no\\b|\\b(?:don['\u{2019}]t|do\\s+not)\\s+(?:do|use)\\b|\\bstop\\s+(?:doing|using)\\b|\\binstead\\s+of\\b|\\brather\\s+than\\b|\\bnever\\s+(?:do|use)\\b|\\b(?:that['\u{2019}]?s|that\\s+is|you['\u{2019}]?re|you\\s+are)\\s+wrong\\b|\\bwrong\\s+approach\\b|\\bnot\\s+like\\s+that\\b|\\bnot\\s+what\\s+i\\s+(?:asked|wanted)\\b|\\byou\\s+forgot\\s+to\\b|\\balways\\s+use\\b|\\bcorrige\\b|\\bcorregir\\b|\\ben\\s+vez\\s+de\\b|\\ben\\s+lugar\\s+de\\b|\\bno\\s+(?:hagas|uses)\\b|\\bnunca\\s+(?:hagas|uses)\\b|\\bdeja\\s+de\\s+(?:hacer|usar)\\b|\\bsiempre\\s+(?:usa|utiliza|haz)\\b|\\busa\\s+siempre\\b|\\bprefiero\\s+que\\b|\\bno,?\\s+en\\s+realidad\\b|\\ben\\s+realidad\\s+no\\b|\\bespera,?\\s+no\\b|\\bas[i\u{00ED}]\\s+no\\b|\\beso\\s+est[a\u{00E1}]\\s+mal\\b|\\b(?:est[a\u{00E1}]|es)\\s+incorrect[oa]\\b|\\bequivocad[oa]\\b)"
+    try {
+        let m = regex.Matcher.compile(pattern, .{})?
+        regex.is_match(m, normalized)
+    } catch {
+        regex.Refused { .. } => false
+    }
+}
+
+priv fn is_user_kind(kind: str) -> bool {
+    std.text.eq_ignore_ascii_case(kind.trim_view(), "user")
+}
+
+priv fn is_tool_kind(kind: str) -> bool {
+    let lower = std.text.ascii_lower_str(kind.trim())
+    lower == "tool" || lower == "command" || lower == "exec" || lower == "filechange" || lower == "file_change"
+}
+
+priv fn is_reasoning_kind(kind: str) -> bool {
+    let lower = std.text.ascii_lower_str(kind.trim())
+    lower == "reasoning" || lower == "thinking"
+}
+
+priv fn item_label(item: CompactableItem) -> str {
+    if item.tool_name is .Some(tn) {
+        let t: view str = tn.trim_view()
+        if !t.is_empty() {
+            return t.to_owned()
+        }
+    }
+    item.kind.clone()
+}
+
+priv fn collapse_whitespace(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let in_ws = false
+    let wrote_any = false
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        let b = text.byte(at)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            if wrote_any {
+                in_ws = true
+            }
+            at += 1u64
+        } else {
+            if in_ws {
+                out.push_byte(' ')
+                in_ws = false
+            }
+            let dec = std.text.decode_char(text, at)
+            out.push_str(text[at..(at + dec.len)])
+            wrote_any = true
+            at += dec.len
+        }
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed { .. } => text.trim()
+    }
+}
+
+priv fn count_chars(text: str) -> u64 {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        let dec = std.text.decode_char(text, at)
+        count += 1u64
+        at += dec.len
+    }
+    count
+}
+
+priv fn take_chars(text: str, max_c: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n && count < max_c {
+        let dec = std.text.decode_char(text, at)
+        out.push_str(text[at..(at + dec.len)])
+        count += 1u64
+        at += dec.len
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed { .. } => text.clone()
+    }
+}
+
+priv fn skip_chars(text: str, skip_c: u64) -> str {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n && count < skip_c {
+        let dec = std.text.decode_char(text, at)
+        count += 1u64
+        at += dec.len
+    }
+    text[at..n].clone()
+}
+
+priv fn compact_single_line(text: str, max_chars: u64) -> str {
+    let collapsed = collapse_whitespace(text)
+    if max_chars == 0u64 || count_chars(collapsed) <= max_chars {
+        return collapsed
+    }
+    let keep: u64 = if max_chars > 3u64 { max_chars - 3u64 } else { 0u64 }
+    let prefix = take_chars(collapsed, keep)
+    "${prefix}..."
+}
+
+priv fn compact_tail_preview(text: str, max_chars: u64) -> str {
+    let collapsed = collapse_whitespace(text)
+    let total = count_chars(collapsed)
+    if max_chars == 0u64 || total <= max_chars {
+        return collapsed
+    }
+    let keep: u64 = if max_chars > 3u64 { max_chars - 3u64 } else { 0u64 }
+    let drop_c: u64 = if total > keep { total - keep } else { 0u64 }
+    let tail = skip_chars(collapsed, drop_c)
+    "...${tail}"
+}
+
+priv fn collect_file_paths(text: str, mut seen: Set<str>, mut order: Vec<str>) {
+    if seen.len() >= MAX_TOUCHED_FILES {
+        return
+    }
+    let pattern = "(?:^|[\\s`'\"\\(\\[])([A-Za-z0-9_.\\-]+(?:[\\\\/][A-Za-z0-9_.\\-]+)+\\.[A-Za-z0-9]{1,8})"
+    let opt = try {
+        let m = regex.Matcher.compile(pattern, .{})?
+        Option.Some(move m)
+    } catch {
+        regex.Refused { .. } => .None
+    }
+    if opt is .Some(m) {
+        let caps_list = m.captures_all(text)
+        let i: u64 = 0u64
+        while i < caps_list.len() {
+            if seen.len() >= MAX_TOUCHED_FILES {
+                break
+            }
+            let c = caps_list[i]
+            if c.get(1u64) is .Some(sp) {
+                let raw_cand: str = text[sp.lo..sp.hi].clone()
+                let candidate = raw_cand.replace("\\", "/")
+                if !candidate.contains("://") && !seen.contains(candidate) {
+                    let _ = seen.insert(candidate.clone())
+                    order.push(move candidate)
+                }
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn sum_slice_tokens(items: [CompactableItem], from: u64) -> u64 {
+    let total: u64 = 0u64
+    let i = from
+    while i < items.len() {
+        total += kite_ctx.core.estimate_tokens(items[i].text)
+        i += 1u64
+    }
+    total
+}
+
+priv fn trim_tail_to_token_budget(
+    items: [CompactableItem],
+    initial_start: u64,
+    user_indices: [u64],
+) -> u64 {
+    let start: u64 = if initial_start > items.len() { items.len() } else { initial_start }
+    if sum_slice_tokens(items, start) <= MAX_VERBATIM_TAIL_TOKENS {
+        return start
+    }
+    // Step down retained user turns along clean human-turn boundaries before trimming intra-turn.
+    let ui: u64 = 0u64
+    while ui < user_indices.len() {
+        let u_idx = user_indices[ui]
+        if u_idx > start {
+            start = u_idx
+            if sum_slice_tokens(items, start) <= MAX_VERBATIM_TAIL_TOKENS {
+                return start
+            }
+        }
+        ui += 1u64
+    }
+    // Single heavy turn still exceeds verbatim budget: advance while keeping at least the last 2 items.
+    let max_start: u64 = if items.len() > 2u64 { items.len() - 2u64 } else { 0u64 }
+    while start < max_start && sum_slice_tokens(items, start) > MAX_VERBATIM_TAIL_TOKENS {
+        start += 1u64
+    }
+    start
+}
+
+priv fn find_tail_start(items: [CompactableItem], keep_recent_turns: u64) -> u64 {
+    if items.is_empty() {
+        return 0u64
+    }
+    if keep_recent_turns == 0u64 {
+        return items.len()
+    }
+    let user_indices: Vec<u64> = []
+    let idx: u64 = 0u64
+    while idx < items.len() {
+        if is_user_kind(items[idx].kind) {
+            user_indices.push(idx)
+        }
+        idx += 1u64
+    }
+    if user_indices.is_empty() {
+        let initial: u64 = if items.len() >= HEAVY_TURN_MIN_ITEMS {
+            items.len() - HEAVY_TURN_FALLBACK_TAIL_ITEMS
+        } else {
+            items.len()
+        }
+        return trim_tail_to_token_budget(items, initial, user_indices)
+    }
+    if user_indices.len() > keep_recent_turns {
+        return trim_tail_to_token_budget(
+            items,
+            user_indices[user_indices.len() - keep_recent_turns],
+            user_indices,
+        )
+    }
+    if items.len() >= HEAVY_TURN_MIN_ITEMS {
+        if user_indices.len() > 2u64 {
+            let c2 = user_indices[user_indices.len() - 2u64]
+            if c2 >= 4u64 && items.len() - c2 <= HEAVY_TURN_MIN_ITEMS * 3u64 {
+                return trim_tail_to_token_budget(items, c2, user_indices)
+            }
+        }
+        if user_indices.len() > 1u64 {
+            let c1 = user_indices[user_indices.len() - 1u64]
+            if c1 >= 4u64 && items.len() - c1 <= HEAVY_TURN_MIN_ITEMS * 3u64 {
+                return trim_tail_to_token_budget(items, c1, user_indices)
+            }
+        }
+        let fallback: u64 = if items.len() > HEAVY_TURN_FALLBACK_TAIL_ITEMS {
+            items.len() - HEAVY_TURN_FALLBACK_TAIL_ITEMS
+        } else {
+            0u64
+        }
+        if fallback > 0u64 {
+            return trim_tail_to_token_budget(items, fallback, user_indices)
+        }
+    }
+    user_indices[0u64]
+}
+
+priv fn push_section(mut sections: Vec<str>, heading: str, lines: [str]) {
+    if lines.is_empty() {
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("## ")
+    out.push_str(heading)
+    out.push_byte('\n')
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        out.push_str(lines[i])
+        i += 1u64
+    }
+    try {
+        sections.push(std.bytes.Bytes.into_str(move out)?)
+    } catch {
+        Malformed { .. } => {}
+    }
+}
+
+priv fn build_checkpoint_markdown(
+    instructions: Option<str>,
+    first_user: Option<str>,
+    latest_user: Option<str>,
+    corrections: [str],
+    touched_files: [str],
+    tool_receipts: [str],
+    open_errors: [str],
+    max_checkpoint_chars: u64,
+) -> str {
+    let sections: Vec<str> = []
+    if instructions is .Some(focus_raw) {
+        let focus: view str = focus_raw.trim_view()
+        if !focus.is_empty() {
+            let fl: Vec<str> = ["- ${compact_single_line(focus.to_owned(), MAX_OBJECTIVE_CHARS)}"]
+            push_section(mut sections, "Focus", fl)
+        }
+    }
+
+    let obj_lines: Vec<str> = []
+    if first_user is .Some(first) {
+        obj_lines.push("- Initial ask: ${compact_single_line(first, MAX_OBJECTIVE_CHARS)}")
+        if latest_user is .Some(latest) {
+            if first != latest {
+                obj_lines.push("- Latest pre-tail ask: ${compact_single_line(latest, MAX_OBJECTIVE_CHARS)}")
+            }
+        }
+    }
+    push_section(mut sections, "Objective", obj_lines)
+    push_section(mut sections, "User Corrections & Constraints", corrections)
+
+    let touched_lines: Vec<str> = []
+    if !touched_files.is_empty() {
+        let files_copy: Vec<str> = []
+        let fi: u64 = 0u64
+        while fi < touched_files.len() {
+            files_copy.push(touched_files[fi].clone())
+            fi += 1u64
+        }
+        files_copy.sort()
+        let joined_files = std.text.join(files_copy, ", ")
+        touched_lines.push("- Files: ${joined_files}")
+    }
+    let ri: u64 = 0u64
+    while ri < tool_receipts.len() {
+        touched_lines.push(tool_receipts[ri].clone())
+        ri += 1u64
+    }
+    push_section(mut sections, "Touched Files & Tool Receipts", touched_lines)
+    push_section(mut sections, "Open Errors & Unresolved Issues", open_errors)
+
+    let raw_checkpoint = std.text.join(sections, "\n\n")
+    if max_checkpoint_chars == 0u64 || raw_checkpoint.is_empty() {
+        ""
+    } else {
+        truncate_utf8_head_tail(raw_checkpoint, max_checkpoint_chars, FAILURE_HEAD_RATIO, .None)
+    }
+}
+
+/// Deterministically compacts older thread items into a bounded markdown checkpoint
+/// while keeping recent turns verbatim (pure deterministic short-hash CCR mode).
+/// Mirrors Rust `kite_ctx::thread_compactor::compact_thread_items`.
+pub fn compact_thread_items(
+    items: [CompactableItem],
+    instructions: Option<str>,
+    config: ThreadCompactionConfig,
+    spill_to_ccr: bool,
+) -> ThreadCompactionResult {
+    let tokens_before = sum_slice_tokens(items, 0u64)
+    let kept_tail_from_index = find_tail_start(items, config.keep_recent_turns)
+
+    let masked_tool_outputs: u64 = 0u64
+    let dropped_reasoning_blocks: u64 = 0u64
+    let preserved_corrections: u64 = 0u64
+    let ccr_hashes: Vec<str> = []
+    let first_user: Option<str> = .None
+    let latest_user: Option<str> = .None
+    let corrections: Vec<str> = []
+    let touched_seen: Set<str> = Set.new<str>()
+    let touched_order: Vec<str> = []
+    let tool_receipts: Vec<str> = []
+    let open_errors: Vec<str> = []
+
+    let i: u64 = 0u64
+    while i < kept_tail_from_index {
+        let item = items[i]
+        if is_reasoning_kind(item.kind) {
+            dropped_reasoning_blocks += 1u64
+            i += 1u64
+            continue
+        }
+        if is_user_kind(item.kind) {
+            let trimmed: view str = item.text.trim_view()
+            if !trimmed.is_empty() {
+                if first_user is .None {
+                    first_user = .Some(trimmed.to_owned())
+                }
+                latest_user = .Some(trimmed.to_owned())
+                if detect_user_correction(trimmed.to_owned()) {
+                    preserved_corrections += 1u64
+                    if corrections.len() < MAX_CORRECTIONS {
+                        corrections.push("- ${compact_single_line(trimmed.to_owned(), MAX_CORRECTION_CHARS)}")
+                    }
+                }
+            }
+            i += 1u64
+            continue
+        }
+
+        let spilled_marker: Option<str> = .None
+        let label = item_label(item)
+        if is_tool_kind(item.kind) {
+            collect_file_paths(item.text, mut touched_seen, mut touched_order)
+            if count_chars(item.text) > config.max_tool_preview_chars {
+                let preview = compact_single_line(item.text, config.max_tool_preview_chars)
+                let marker: Option<str> = if spill_to_ccr {
+                    let hash = kite_ctx.core.short_hash(item.text)
+                    ccr_hashes.push(hash.clone())
+                    .Some("<<ccr:${hash}>>")
+                } else {
+                    .None
+                }
+                masked_tool_outputs += 1u64
+                if tool_receipts.len() < MAX_RECEIPTS {
+                    let suffix: str = if marker is .Some(m) { " ${m}" } else { "" }
+                    tool_receipts.push("- [${label}] ${preview}${suffix}")
+                }
+                spilled_marker = move marker
+            } else if !item.text.trim_view().is_empty() && tool_receipts.len() < MAX_RECEIPTS {
+                let preview = compact_single_line(item.text, config.max_tool_preview_chars)
+                tool_receipts.push("- [${label}] ${preview}")
+            }
+        }
+
+        if item.failed && open_errors.len() < MAX_ERRORS {
+            let tail_preview = compact_tail_preview(item.text, MAX_ERROR_TAIL_CHARS)
+            let suffix: str = if spilled_marker is .Some(m) { " ${m}" } else { "" }
+            open_errors.push("- [${label}] ${tail_preview}${suffix}")
+        }
+        i += 1u64
+    }
+
+    let checkpoint_markdown = build_checkpoint_markdown(
+        instructions,
+        first_user,
+        latest_user,
+        corrections,
+        touched_order,
+        tool_receipts,
+        open_errors,
+        config.max_checkpoint_chars,
+    )
+    let tail_tokens = sum_slice_tokens(items, kept_tail_from_index)
+    let tokens_after = kite_ctx.core.estimate_tokens(checkpoint_markdown) + tail_tokens
+
+    ThreadCompactionResult {
+        checkpoint_markdown: move checkpoint_markdown
+        tokens_before: tokens_before
+        tokens_after: tokens_after
+        masked_tool_outputs: masked_tool_outputs
+        dropped_reasoning_blocks: dropped_reasoning_blocks
+        preserved_corrections: preserved_corrections
+        kept_tail_from_index: kept_tail_from_index
+        ccr_hashes: move ccr_hashes
+    }
+}
+
+/// Deterministically compacts older thread items using the injected `kite_ctx.core.CcrSink`
+/// service for spilling oversized tool outputs.
+pub fn compact_thread_items_with_sink(
+    items: [CompactableItem],
+    instructions: Option<str>,
+    config: ThreadCompactionConfig,
+) -> ThreadCompactionResult needs { kite_ctx.core.CcrSink } {
+    let tokens_before = sum_slice_tokens(items, 0u64)
+    let kept_tail_from_index = find_tail_start(items, config.keep_recent_turns)
+
+    let masked_tool_outputs: u64 = 0u64
+    let dropped_reasoning_blocks: u64 = 0u64
+    let preserved_corrections: u64 = 0u64
+    let ccr_hashes: Vec<str> = []
+    let first_user: Option<str> = .None
+    let latest_user: Option<str> = .None
+    let corrections: Vec<str> = []
+    let touched_seen: Set<str> = Set.new<str>()
+    let touched_order: Vec<str> = []
+    let tool_receipts: Vec<str> = []
+    let open_errors: Vec<str> = []
+
+    let i: u64 = 0u64
+    while i < kept_tail_from_index {
+        let item = items[i]
+        if is_reasoning_kind(item.kind) {
+            dropped_reasoning_blocks += 1u64
+            i += 1u64
+            continue
+        }
+        if is_user_kind(item.kind) {
+            let trimmed: view str = item.text.trim_view()
+            if !trimmed.is_empty() {
+                if first_user is .None {
+                    first_user = .Some(trimmed.to_owned())
+                }
+                latest_user = .Some(trimmed.to_owned())
+                if detect_user_correction(trimmed.to_owned()) {
+                    preserved_corrections += 1u64
+                    if corrections.len() < MAX_CORRECTIONS {
+                        corrections.push("- ${compact_single_line(trimmed.to_owned(), MAX_CORRECTION_CHARS)}")
+                    }
+                }
+            }
+            i += 1u64
+            continue
+        }
+
+        let spilled_marker: Option<str> = .None
+        let label = item_label(item)
+        if is_tool_kind(item.kind) {
+            collect_file_paths(item.text, mut touched_seen, mut touched_order)
+            if count_chars(item.text) > config.max_tool_preview_chars {
+                let preview = compact_single_line(item.text, config.max_tool_preview_chars)
+                let marker: Option<str> = try {
+                    let hash = kite_ctx.core.CcrSink.put(item.text, preview, "thread_compaction", label.clone())?
+                    ccr_hashes.push(hash.clone())
+                    .Some("<<ccr:${hash}>>")
+                } catch {
+                    _ => .None
+                }
+                masked_tool_outputs += 1u64
+                if tool_receipts.len() < MAX_RECEIPTS {
+                    let suffix: str = if marker is .Some(m) { " ${m}" } else { "" }
+                    tool_receipts.push("- [${label}] ${preview}${suffix}")
+                }
+                spilled_marker = move marker
+            } else if !item.text.trim_view().is_empty() && tool_receipts.len() < MAX_RECEIPTS {
+                let preview = compact_single_line(item.text, config.max_tool_preview_chars)
+                tool_receipts.push("- [${label}] ${preview}")
+            }
+        }
+
+        if item.failed && open_errors.len() < MAX_ERRORS {
+            let tail_preview = compact_tail_preview(item.text, MAX_ERROR_TAIL_CHARS)
+            let suffix: str = if spilled_marker is .Some(m) { " ${m}" } else { "" }
+            open_errors.push("- [${label}] ${tail_preview}${suffix}")
+        }
+        i += 1u64
+    }
+
+    let checkpoint_markdown = build_checkpoint_markdown(
+        instructions,
+        first_user,
+        latest_user,
+        corrections,
+        touched_order,
+        tool_receipts,
+        open_errors,
+        config.max_checkpoint_chars,
+    )
+    let tail_tokens = sum_slice_tokens(items, kept_tail_from_index)
+    let tokens_after = kite_ctx.core.estimate_tokens(checkpoint_markdown) + tail_tokens
+
+    ThreadCompactionResult {
+        checkpoint_markdown: move checkpoint_markdown
+        tokens_before: tokens_before
+        tokens_after: tokens_after
+        masked_tool_outputs: masked_tool_outputs
+        dropped_reasoning_blocks: dropped_reasoning_blocks
+        preserved_corrections: preserved_corrections
+        kept_tail_from_index: kept_tail_from_index
+        ccr_hashes: move ccr_hashes
+    }
+}

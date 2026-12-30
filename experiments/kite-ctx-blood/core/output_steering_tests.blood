@@ -1,0 +1,131 @@
+namespace kite_ctx.core.steering
+
+priv fn user_text(text: str) -> StructuralMessage {
+    StructuralMessage {
+        role: "user"
+        text: .Some(text.clone())
+        blocks: []
+    }
+}
+
+priv fn user_blocks(move blocks: Vec<StructuralBlock>) -> StructuralMessage {
+    StructuralMessage {
+        role: "user"
+        text: .None
+        blocks: move blocks
+    }
+}
+
+test "classifies turn kinds structurally without content regexes" {
+    let empty: Vec<StructuralMessage> = []
+    assert classify_turn(empty) == .Unknown
+
+    let asst: Vec<StructuralMessage> = [
+        StructuralMessage { role: "assistant", text: .Some("done"), blocks: [] }
+    ]
+    assert classify_turn(asst) == .Unknown
+
+    let ask: Vec<StructuralMessage> = [user_text("fix the bug")]
+    assert classify_turn(ask) == .NewUserAsk
+
+    let img_blocks: Vec<StructuralBlock> = [
+        .ToolResult { is_error: false }
+        .Image
+    ]
+    let img_msgs: Vec<StructuralMessage> = [user_blocks(move img_blocks)]
+    assert classify_turn(img_msgs) == .NewUserAsk
+
+    let mech_blocks: Vec<StructuralBlock> = [
+        .ToolResult { is_error: false }
+        .ToolResult { is_error: false }
+    ]
+    let mech_msgs: Vec<StructuralMessage> = [user_blocks(move mech_blocks)]
+    assert classify_turn(mech_msgs) == .MechanicalContinuation
+
+    let err_blocks: Vec<StructuralBlock> = [
+        .ToolResult { is_error: false }
+        .ToolResult { is_error: true }
+    ]
+    let err_msgs: Vec<StructuralMessage> = [user_blocks(move err_blocks)]
+    assert classify_turn(err_msgs) == .ErrorContinuation
+
+    let empty_blocks: Vec<StructuralBlock> = []
+    let empty_blk_msgs: Vec<StructuralMessage> = [user_blocks(move empty_blocks)]
+    assert classify_turn(empty_blk_msgs) == .Unknown
+}
+
+test "effort clamp is monotonically non-increasing" {
+    assert clamp_effort_to_floor(.Some("xhigh"), "low") == .Some("low")
+    assert clamp_effort_to_floor(.Some("high"), "medium") == .Some("medium")
+    assert clamp_effort_to_floor(.Some("low"), "low") == .None
+    assert clamp_effort_to_floor(.Some("minimal"), "low") == .None
+    assert clamp_effort_to_floor(.None, "low") == .None
+    assert clamp_effort_to_floor(.Some("custom_unknown"), "low") == .None
+    assert clamp_effort_to_floor(.Some("high"), "unknown_floor") == .None
+}
+
+test "steering prompt application is tail-only and idempotent" {
+    let base = "System prompt header.\nFollow project rules."
+    let .Some(block_l2) = render_steering_block(2u8, DEFAULT_STEERING_SENTINEL) else {
+        assert false
+        return
+    }
+    let (applied, changed1) = apply_steering_to_prompt(base, block_l2, DEFAULT_STEERING_SENTINEL)
+    assert changed1
+    assert applied.starts_with(base)
+    assert applied.ends_with(block_l2)
+
+    let (reapplied, changed2) = apply_steering_to_prompt(applied, block_l2, DEFAULT_STEERING_SENTINEL)
+    assert !changed2
+    assert reapplied == applied
+
+    let .Some(block_l4) = render_steering_block(4u8, DEFAULT_STEERING_SENTINEL) else {
+        assert false
+        return
+    }
+    let (updated, changed3) = apply_steering_to_prompt(applied, block_l4, DEFAULT_STEERING_SENTINEL)
+    assert changed3
+    assert updated.starts_with(base)
+    assert updated.ends_with(block_l4)
+    assert !updated.contains("Keep responses concise and structured")
+}
+
+test "verbosity levels zero through four and decision routing" {
+    assert verbosity_directive(0u8) == .None
+    assert render_steering_block(0u8, DEFAULT_STEERING_SENTINEL) == .None
+    let lvl: u8 = 1u8
+    while lvl <= 4u8 {
+        let .Some(dir) = verbosity_directive(lvl) else {
+            assert false
+            return
+        }
+        assert dir.contains("negations")
+        assert dir.contains("safety warnings")
+        lvl += 1u8
+    }
+
+    let cfg = OutputSteeringConfig.default()
+    let mech_blocks: Vec<StructuralBlock> = [.ToolResult { is_error: false }]
+    let mech: Vec<StructuralMessage> = [user_blocks(move mech_blocks)]
+    let d_mech = decide_output_steering(mech, cfg)
+    assert d_mech.turn_kind == .MechanicalContinuation
+    assert d_mech.lower_effort
+    assert d_mech.effort_floor == "low"
+    assert d_mech.verbosity_level == 2u8
+
+    let err_blocks: Vec<StructuralBlock> = [.ToolResult { is_error: true }]
+    let err: Vec<StructuralMessage> = [user_blocks(move err_blocks)]
+    let d_err = decide_output_steering(err, cfg)
+    assert d_err.turn_kind == .ErrorContinuation
+    assert !d_err.lower_effort
+
+    let off_cfg = OutputSteeringConfig {
+        enabled: false
+        verbosity_level: 2u8
+        effort_routing: true
+        effort_floor: "low"
+    }
+    let d_off = decide_output_steering(mech, off_cfg)
+    assert !d_off.lower_effort
+    assert d_off.verbosity_level == 0u8
+}

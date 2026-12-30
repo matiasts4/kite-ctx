@@ -1,0 +1,165 @@
+namespace kite_ctx.core.cmd_filters
+
+/// Filter `gh` CLI output without CCR spillover.
+pub fn filter_gh(args: [str], output: str) -> Option<(str, str)> {
+    filter_gh_with_ccr(args, output, .None)
+}
+
+/// Filter `gh` CLI output with optional CCR marker.
+/// Mirrors Rust `kite_ctx::cmd_filters::ops::filter_gh_with_ccr`.
+pub fn filter_gh_with_ccr(args: [str], output: str, ccr_hash: Option<str>) -> Option<(str, str)> {
+    let kind = kite_ctx.core.detect_content_kind(output)
+    let sub = if args.is_empty() { "" } else { args[0u64] }
+    let is_list_sub = sub == "pr" || sub == "issue" || sub == "run" || sub == "checks"
+    if is_list_sub && count_lines(output) > 50u64 {
+        let lines = split_lines_owned(output)
+        let kept: Vec<str> = []
+        let i: u64 = 0u64
+        while i < lines.len() && kept.len() < 45u64 {
+            let t: view str = lines[i].trim_view()
+            if !t.is_empty() && !t.starts_with("──") {
+                kept.push(lines[i].clone())
+            }
+            i += 1u64
+        }
+        let rendered = std.text.join(kept, "\n")
+        let omitted = if lines.len() > kept.len() { lines.len() - kept.len() } else { 0u64 }
+        if omitted > 0u64 {
+            if ccr_hash is .Some(hash) {
+                rendered.push("\n... (+$omitted lines in CCR — `kite ctx retrieve $hash --search <term>`) <<ccr:$hash>>")
+            } else {
+                rendered.push("\n... (+$omitted lines omitted)")
+            }
+        }
+        if rendered.len() < output.len() {
+            return .Some(("gh", rendered))
+        }
+    }
+
+    let folded = compact_lossless_basic(output, kind)
+    .Some(("gh", folded))
+}
+
+/// Filter `docker` CLI output without CCR spillover.
+pub fn filter_docker(args: [str], output: str, exit_code: i32) -> Option<(str, str)> {
+    filter_docker_with_ccr(args, output, exit_code, .None)
+}
+
+/// Filter `docker` CLI output with optional CCR marker.
+/// Mirrors Rust `kite_ctx::cmd_filters::ops::filter_docker_with_ccr`.
+pub fn filter_docker_with_ccr(
+    args: [str],
+    output: str,
+    exit_code: i32,
+    ccr_hash: Option<str>
+) -> Option<(str, str)> {
+    let sub = if args.is_empty() { "" } else { args[0u64] }
+    if sub == "build" || sub == "compose" {
+        let lines = split_lines_owned(output)
+        let kept: Vec<str> = []
+        let stripped: u64 = 0u64
+        let i: u64 = 0u64
+        while i < lines.len() {
+            let line = lines[i]
+            let t: view str = line.trim_view()
+            let lower = std.text.ascii_lower_str(t.to_owned())
+            let is_err = exit_code != 0 && (lower.contains("error") || lower.contains("failed") || lower.contains("exit code"))
+            if is_err || t.starts_with("Step ") || t.starts_with("=> ERROR") || t.starts_with("Successfully ") {
+                kept.push(line.clone())
+                i += 1u64
+                continue
+            }
+            if t.starts_with("#") && (t.contains("CACHED") || t.contains("sha256:") || t.contains("[internal]")) {
+                stripped += 1u64
+                i += 1u64
+                continue
+            }
+            kept.push(line.clone())
+            i += 1u64
+        }
+        if stripped > 0u64 && !kept.is_empty() {
+            let body = std.text.join(kept, "\n")
+            if char_count(body) > 8000u64 {
+                body = spill_tail_preserving_ccr_preview(output, body, 8000u64, "docker", "error", ccr_hash)
+            }
+            return .Some(("docker_build", body))
+        }
+    }
+
+    let folded = compact_lossless_basic(output, kite_ctx.core.detect_content_kind(output))
+    .Some(("docker", folded))
+}
+
+/// Filter `curl` output without CCR spillover.
+pub fn filter_curl(output: str) -> Option<(str, str)> {
+    filter_curl_with_ccr(output, .None)
+}
+
+/// Filter `curl` output with optional CCR marker.
+/// Mirrors Rust `kite_ctx::cmd_filters::ops::filter_curl_with_ccr`.
+pub fn filter_curl_with_ccr(output: str, ccr_hash: Option<str>) -> Option<(str, str)> {
+    if output.len() > 8000u64 {
+        let preview = take_chars(output, 3500u64)
+        let total_chars = char_count(output)
+        if ccr_hash is .Some(hash) {
+            return .Some((
+                "curl",
+                "$preview\n... [full response ($total_chars chars) in CCR — `kite ctx retrieve $hash --search <term>`] <<ccr:$hash>>"
+            ))
+        }
+    }
+    .None
+}
+
+/// Compact `kubectl` output, preserving warnings/errors and bounding long `get`/`logs`/`describe` dumps.
+pub fn filter_kubectl(
+    args: [str],
+    output: str,
+    exit_code: i32,
+    ccr_hash: Option<str>
+) -> Option<(str, str)> {
+    let sub = if args.is_empty() { "" } else { args[0u64] }
+    let lines = split_lines_owned(output)
+    let is_verbose = sub == "logs" || sub == "describe" || sub == "get"
+    if is_verbose && lines.len() > 60u64 {
+        let kept: Vec<str> = []
+        let i: u64 = 0u64
+        while i < lines.len() {
+            let line = lines[i]
+            let t: view str = line.trim_view()
+            let lower = std.text.ascii_lower_str(t.to_owned())
+            let is_sig = exit_code != 0 || lower.contains("error") || lower.contains("warn") || lower.contains("crashloop") || lower.contains("oomkilled") || lower.contains("pending")
+            if i < 20u64 || i + 20u64 >= lines.len() || is_sig {
+                kept.push(line.clone())
+            }
+            i += 1u64
+        }
+        let body = std.text.join(kept, "\n")
+        if char_count(body) > 6000u64 {
+            body = spill_tail_preserving_ccr_preview(output, body, 6000u64, "kubectl", "error", ccr_hash)
+        }
+        if body.len() < output.len() {
+            return .Some(("kubectl", body))
+        }
+    }
+    let folded = compact_lossless_basic(output, kite_ctx.core.detect_content_kind(output))
+    .Some(("kubectl", folded))
+}
+
+/// Compact `aws` CLI output, preserving errors and bounding long responses with optional CCR marker.
+pub fn filter_aws(
+    args: [str],
+    output: str,
+    exit_code: i32,
+    ccr_hash: Option<str>
+) -> Option<(str, str)> {
+    let _ = args
+    let _ = exit_code
+    let kind = kite_ctx.core.detect_content_kind(output)
+    let folded = compact_lossless_basic(output, kind)
+    if char_count(folded) > 6000u64 {
+        let bounded = spill_tail_preserving_ccr_preview(output, folded, 6000u64, "aws", "error", ccr_hash)
+        return .Some(("aws", bounded))
+    }
+    .Some(("aws", folded))
+}

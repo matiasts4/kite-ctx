@@ -1,0 +1,378 @@
+namespace kite_ctx.core.budget
+
+priv fn make_lines(count: u64, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < count {
+        let line = prefix.clone()
+        std.text.push_u64(mut line, i)
+        line.push(": áéíóú 🚀 payload segment")
+        out.push(move line)
+        i += 1u64
+    }
+    out
+}
+
+test "slice_utf8_prefix and suffix never split multibyte" {
+    let sample = "hola áé🚀日本!"
+    let max_bytes: u64 = 0u64
+    while max_bytes <= sample.len() + 4u64 {
+        let p = slice_utf8_prefix(sample, max_bytes)
+        assert p.len() <= max_bytes
+        assert sample.starts_with(p)
+        let s = slice_utf8_suffix(sample, max_bytes)
+        assert s.len() <= max_bytes
+        assert sample.ends_with(s)
+        max_bytes += 1u64
+    }
+    assert slice_utf8_prefix("🚀🔥", 3u64) == ""
+    assert slice_utf8_prefix("🚀🔥", 4u64) == "🚀"
+    assert slice_utf8_prefix("🚀🔥", 7u64) == "🚀"
+    assert slice_utf8_suffix("🚀🔥", 3u64) == ""
+    assert slice_utf8_suffix("🚀🔥", 4u64) == "🔥"
+    assert slice_utf8_suffix("🚀🔥", 7u64) == "🔥"
+}
+
+test "truncate_utf8_head_tail respects ratios newlines and ccr" {
+    let lines = make_lines(120u64, "line-")
+    let plain = std.text.join(lines, "\n")
+    let text = plain.clone()
+    text.push("\n<<ccr:deadbeef1234>>")
+
+    let general = truncate_utf8_head_tail(text, 900u64, GENERAL_HEAD_RATIO, .None)
+    assert general.len() <= 900u64
+    assert general.contains("line-0:")
+    assert general.contains("line-119:")
+    assert general.ends_with("<<ccr:deadbeef1234>>")
+
+    let failure = truncate_utf8_head_tail(plain, 900u64, FAILURE_HEAD_RATIO, .Some("<<ccr:cafebabe9999>>"))
+    assert failure.len() <= 900u64
+    assert failure.contains("<<ccr:cafebabe9999>>")
+
+    let g = truncate_utf8_head_tail(plain, 1200u64, GENERAL_HEAD_RATIO, .None)
+    let f = truncate_utf8_head_tail(plain, 1200u64, FAILURE_HEAD_RATIO, .None)
+    let g_pos = g.find("...")?
+    let f_pos = f.find("...")?
+    assert f_pos < g_pos
+    assert (f.len() - f_pos) > (g.len() - g_pos)
+}
+
+test "truncate_utf8_head_tail snaps newlines only above half" {
+    let first_line = ""
+    let i: u64 = 0u64
+    while i < 120u64 {
+        first_line.push("A")
+        i += 1u64
+    }
+    let filler = ""
+    let j: u64 = 0u64
+    while j < 400u64 {
+        filler.push("B")
+        j += 1u64
+    }
+    let text = first_line
+    text.push("\n")
+    text.push(filler)
+    text.push("\nlast-line")
+    let out = truncate_utf8_head_tail(text, 260u64, GENERAL_HEAD_RATIO, .None)
+    assert out.len() <= 260u64
+    assert out.starts_with("AAAA")
+
+    let row_text = ""
+    let k: u64 = 0u64
+    while k < 40u64 {
+        row_text.push("row-")
+        std.text.push_u64(mut row_text, k)
+        row_text.push("-payload\n")
+        k += 1u64
+    }
+    let snapped = truncate_utf8_head_tail(row_text, 280u64, GENERAL_HEAD_RATIO, .None)
+    assert snapped.len() <= 280u64
+    let sep_pos = snapped.find("\n...")?
+    let head: view str = snapped[0u64..sep_pos]
+    assert head.ends_with("-payload")
+}
+
+test "water_fill_budgets preserve short items and fairly split oversized" {
+    let sizes: Vec<u64> = [100u64, 250u64, 4000u64, 4000u64]
+    let budgets = compute_water_fill_budgets(sizes, 2000u64, 200u64)
+    assert budgets[0u64] == 100u64
+    assert budgets[1u64] == 250u64
+    assert budgets[0u64] + budgets[1u64] + budgets[2u64] + budgets[3u64] == 2000u64
+    let diff = if budgets[2u64] > budgets[3u64] { budgets[2u64] - budgets[3u64] } else { budgets[3u64] - budgets[2u64] }
+    assert diff <= 1u64
+
+    let big_a = ""
+    let big_b = ""
+    let i: u64 = 0u64
+    while i < 400u64 {
+        big_a.push("alpha 🚀\n")
+        big_b.push("beta 日\n")
+        i += 1u64
+    }
+    let sections: Vec<(str, str)> = [
+        ("short.rs", "fn ok() -> i32 { 1 }")
+        ("big_a.log", big_a.clone())
+        ("big_b.log", big_b.clone())
+    ]
+    let fitted = fit_sections_to_byte_budget(sections, 1500u64, GENERAL_HEAD_RATIO)
+    assert fitted.len() == 3u64
+    let (_, f0) = fitted[0u64]
+    assert f0 == "fn ok() -> i32 { 1 }"
+    let total_bytes: u64 = 0u64
+    let j: u64 = 0u64
+    while j < 3u64 {
+        let (k, v) = fitted[j]
+        total_bytes += k.len() + v.len()
+        j += 1u64
+    }
+    assert total_bytes <= 1500u64
+    let (_, f1) = fitted[1u64]
+    let (_, f2) = fitted[2u64]
+    assert f1.len() < big_a.len()
+    assert f2.len() < big_b.len()
+}
+
+test "strip_benign_zero_counts removes zeros only" {
+    let clean = strip_benign_zero_counts("Done: 0 Errors, 0 warnings, 0 failed, 0 failures, errors: 0, warnings: 0")
+    let lower = std.text.ascii_lower_str(clean)
+    assert !lower.contains("error")
+    assert !lower.contains("warning")
+    assert !lower.contains("failed")
+    assert !lower.contains("failure")
+
+    let nonzero = strip_benign_zero_counts("Done: 10 errors, 2 warnings, errors: 5")
+    assert nonzero.contains("10 errors")
+    assert nonzero.contains("2 warnings")
+    assert nonzero.contains("errors: 5")
+}
+
+test "json low level log detection strips info and spares 5xx or errors" {
+    assert is_json_low_level_log_line("{\"level\":10,\"msg\":\"trace tick\"}")
+    assert is_json_low_level_log_line("{\"level\":20,\"msg\":\"debug cache\"}")
+    assert is_json_low_level_log_line("{\"level\":30,\"msg\":\"GET /health 200\"}")
+    assert is_json_low_level_log_line("{\"level\":\"info\",\"msg\":\"completed with 0 errors\"}")
+    assert is_json_low_level_log_line("{\"level\":\"debug\",\"msg\":\"loaded config\"}")
+    assert is_json_low_level_log_line("{\"level\":\"trace\",\"msg\":\"span enter\"}")
+
+    assert !is_json_low_level_log_line("{\"level\":40,\"msg\":\"slow query\"}")
+    assert !is_json_low_level_log_line("{\"level\":50,\"msg\":\"db failed\"}")
+    assert !is_json_low_level_log_line("{\"level\":\"error\",\"msg\":\"boom\"}")
+    assert !is_json_low_level_log_line("{\"level\":\"info\",\"status\":502,\"msg\":\"upstream\"}")
+    assert !is_json_low_level_log_line("{\"level\":30,\"msg\":\"HTTP 503 service unavailable\"}")
+    assert !is_json_low_level_log_line("{\"level\":\"info\",\"msg\":\"Unhandled exception in job\"}")
+    assert !is_json_low_level_log_line("{\"level\":\"info\",\"msg\":\"worker panic\"}")
+    assert !is_json_low_level_log_line("{\"level\":\"info\",\"msg\":\"stacktrace captured\"}")
+    assert !is_json_low_level_log_line("not json at all")
+}
+
+test "fold_green_build_lines collapses runs outside tail and spares danger" {
+    let lines: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let l = "   Compiling crate_"
+        std.text.push_u64(mut l, i)
+        l.push(" v0.1.0")
+        lines.push(move l)
+        i += 1u64
+    }
+    lines.push("   Compiling thiserror v1.0.69")
+    lines.push("✓ step ok (0 errors, 0 warnings)")
+    lines.push("✓ danger step (2 errors)")
+    lines.push("error[E0308]: mismatched types")
+    let t: u64 = 0u64
+    while t < 15u64 {
+        let l = "✓ tail_test_"
+        std.text.push_u64(mut l, t)
+        l.push(" passed")
+        lines.push(move l)
+        t += 1u64
+    }
+    let folded = fold_green_build_lines(lines, 15u64)
+    let joined = std.text.join(folded, "\n")
+
+    assert joined.contains("passing/build lines collapsed")
+    assert !joined.contains("crate_0")
+    assert !joined.contains("thiserror")
+    assert joined.contains("✓ danger step (2 errors)")
+    assert joined.contains("error[E0308]: mismatched types")
+    assert joined.contains("✓ tail_test_0 passed")
+    assert joined.contains("✓ tail_test_14 passed")
+}
+
+test "compact_failure_output retains clusters tail and ccr within budget" {
+    let raw = "\x1b[36m⠋\x1b[0m Starting...\r\x1b[2K\x1b[32m✔\x1b[0m Ready\n"
+    let i: u64 = 0u64
+    while i < 12u64 {
+        raw.push("{\"level\":30,\"msg\":\"noise ")
+        std.text.push_u64(mut raw, i)
+        raw.push("\"}\n")
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 10u64 {
+        raw.push("   Compiling mod_")
+        std.text.push_u64(mut raw, j)
+        raw.push(" v0.1.0\n")
+        j += 1u64
+    }
+    raw.push("pre-context-line\n")
+    raw.push("error[E0425]: cannot find value `missing_sym`\n")
+    let r: u64 = 1u64
+    while r <= 8u64 {
+        raw.push("root-detail-")
+        std.text.push_u64(mut raw, r)
+        raw.push("\n")
+        r += 1u64
+    }
+    let u: u64 = 0u64
+    while u < 40u64 {
+        raw.push("unrelated-middle-line-")
+        std.text.push_u64(mut raw, u)
+        raw.push("\n")
+        u += 1u64
+    }
+    raw.push("secondary-pre\n")
+    raw.push("FAIL src/app.test.ts > renders\n")
+    let s: u64 = 1u64
+    while s <= 3u64 {
+        raw.push("sec-detail-")
+        std.text.push_u64(mut raw, s)
+        raw.push("\n")
+        s += 1u64
+    }
+    let t: u64 = 0u64
+    while t < 15u64 {
+        raw.push("tail-line-")
+        std.text.push_u64(mut raw, t)
+        raw.push("\n")
+        t += 1u64
+    }
+
+    let compacted = compact_failure_output(raw, 1_800u64, .Some("<<ccr:ab12cd34>>"))
+    assert compacted.len() <= 1_800u64
+    assert !compacted.contains("\x1b[")
+    assert !compacted.contains("Starting...")
+    assert !compacted.contains("\"noise 0\"")
+    assert compacted.contains("pre-context-line")
+    assert compacted.contains("error[E0425]")
+    assert compacted.contains("root-detail-8")
+    assert compacted.contains("FAIL src/app.test.ts")
+    assert compacted.contains("sec-detail-3")
+    assert compacted.contains("tail-line-14")
+    assert compacted.contains("<<ccr:ab12cd34>>")
+
+    let tight = compact_failure_output(raw, 350u64, .Some("<<ccr:ab12cd34>>"))
+    assert tight.len() <= 350u64
+    assert tight.contains("<<ccr:ab12cd34>>")
+    assert tight.contains("tail-line-14")
+}
+
+test "water_fill and truncate handle edge budgets" {
+    assert DEFAULT_INLINE_MAX_BYTES == 8_800u64
+    let empty: Vec<u64> = []
+    assert compute_water_fill_budgets(empty, 100u64, 10u64).is_empty()
+    let small: Vec<u64> = [50u64, 80u64]
+    let small_out = compute_water_fill_budgets(small, 500u64, 100u64)
+    assert small_out[0u64] == 50u64
+    assert small_out[1u64] == 80u64
+    let eq: Vec<u64> = [100u64, 100u64, 100u64]
+    let tight_floor = compute_water_fill_budgets(eq, 100u64, 50u64)
+    assert tight_floor[0u64] + tight_floor[1u64] + tight_floor[2u64] == 100u64
+    assert truncate_utf8_head_tail("hello", 0u64, GENERAL_HEAD_RATIO, .None) == ""
+    assert truncate_utf8_head_tail("short text", 100u64, GENERAL_HEAD_RATIO, .Some("<<ccr:1111>>")) == "short text"
+    let rockets = ""
+    let i: u64 = 0u64
+    while i < 40u64 {
+        rockets.push("🚀")
+        i += 1u64
+    }
+    let tiny = truncate_utf8_head_tail(rockets, 22u64, GENERAL_HEAD_RATIO, .Some("<<ccr:1111>>"))
+    assert tiny.len() <= 22u64
+    assert tiny.contains("<<ccr:1111>>")
+}
+
+test "summarize_passing_output strips noise and caps bytes" {
+    let raw = "========================================\n"
+    raw.push("\x1b[36m⠋\x1b[0m Running\r\x1b[2K")
+    raw.push("{\"level\":\"info\",\"msg\":\"starting runner\"}\n")
+    let i: u64 = 0u64
+    while i < 40u64 {
+        raw.push("test unit::case_")
+        std.text.push_u64(mut raw, i)
+        raw.push(" ... ok\n")
+        i += 1u64
+    }
+    raw.push("----------------------------------------\n")
+    raw.push("test result: ok. 40 passed; 0 failed; 0 ignored\n")
+
+    let summary = summarize_passing_output(raw, 400u64)
+    assert summary.len() <= 400u64
+    assert !summary.contains("========")
+    assert !summary.contains("unit::case_0")
+    assert !summary.contains("starting runner")
+    assert summary.contains("test result: ok. 40 passed; 0 failed; 0 ignored")
+}
+
+test "fence_tracker and fence_safe truncation close open blocks" {
+    assert fence_marker("```rust") == .Some(('`', 3u64))
+    assert fence_marker("   ~~~~python") == .Some(('~', 4u64))
+    assert fence_marker("    ```rust") == .None
+    assert fence_marker("```foo`bar") == .None
+    assert fence_marker("``rust") == .None
+
+    let tracker = FenceTracker.new()
+    tracker.feed_line("```rust")
+    assert tracker.is_open()
+    assert tracker.closing_fence() == .Some("```")
+    tracker.feed_line("```not-closing")
+    assert tracker.is_open()
+    tracker.feed_line("  ```   ")
+    assert !tracker.is_open()
+    assert tracker.closing_fence() == .None
+
+    let md = "Intro line\n```rust\nfn alpha() {}\nfn beta() {}\nfn gamma() {}\n```\nOutro"
+    let truncated = truncate_utf8_fence_safe(md, 42u64)
+    assert truncated.len() <= 42u64
+    let check = FenceTracker.new()
+    check.feed_text(truncated)
+    assert !check.is_open()
+    assert truncated.ends_with("```")
+
+    let tilde_md = "~~~~bash\necho hello\necho world\necho more\n~~~~\n"
+    let tilde_trunc = truncate_utf8_fence_safe(tilde_md, 24u64)
+    assert tilde_trunc.len() <= 24u64
+    let tcheck = FenceTracker.new()
+    tcheck.feed_text(tilde_trunc)
+    assert !tcheck.is_open()
+}
+
+test "host_default_inline_mtu and reserved budgets behave as specified" {
+    assert host_default_inline_mtu("claude-code") == 16_384u64
+    assert host_default_inline_mtu("Claude-Desktop") == 16_384u64
+    assert host_default_inline_mtu("codex") == 16_384u64
+    assert host_default_inline_mtu("cursor") == 16_384u64
+    assert host_default_inline_mtu("antigravity") == 8_800u64
+    assert host_default_inline_mtu("unknown-client") == 8_800u64
+
+    let n1: Vec<u64> = [100u64, 1000u64, 1000u64]
+    let r1: Vec<Option<u64>> = [.Some(600u64), .None, .None]
+    let a1 = fit_sections_with_reservations(n1, r1, 1100u64)
+    assert a1[0u64] == 100u64
+    assert a1[1u64] == 500u64
+    assert a1[2u64] == 500u64
+
+    let n2: Vec<u64> = [2000u64, 2000u64, 500u64]
+    let r2: Vec<Option<u64>> = [.Some(400u64), .Some(800u64), .None]
+    let a2 = fit_sections_with_reservations(n2, r2, 600u64)
+    assert a2[0u64] + a2[1u64] + a2[2u64] == 600u64
+    assert a2[0u64] == 200u64
+    assert a2[1u64] == 400u64
+    assert a2[2u64] == 0u64
+
+    let n3: Vec<u64> = [1000u64, 100u64]
+    let r3: Vec<Option<u64>> = [.Some(300u64), .None]
+    let a3 = fit_sections_with_reservations(n3, r3, 800u64)
+    assert a3[0u64] == 700u64
+    assert a3[1u64] == 100u64
+}

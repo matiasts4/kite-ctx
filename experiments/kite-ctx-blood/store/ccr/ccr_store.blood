@@ -1,0 +1,769 @@
+namespace kite_ctx.store.ccr
+
+pub const DEFAULT_CCR_TTL_SECS: i64 = 3600i64
+pub const DEFAULT_CCR_MAX_ENTRIES: u64 = 2000u64
+pub const DEFAULT_RETRIEVE_MAX_CHARS: u64 = 16000u64
+
+priv const FTS_CHUNK_LINES: u64 = 20u64
+priv const FTS_MAX_CHUNKS: u64 = 500u64
+priv const FTS_MAX_RANKED_CHUNKS: i64 = 12i64
+
+/// Stored original payload retrievable by content hash.
+@derive(Eq, Show, std.Json)
+pub struct CcrEntry {
+    pub hash: str
+    pub original_text: str
+    pub compressed_preview: str
+    pub strategy: str
+    pub tool_name: str
+    pub original_tokens: u64
+    pub compressed_tokens: u64
+    pub created_at: i64
+    pub expires_at: i64
+}
+
+/// Filtered or full retrieval view over a stored CCR entry.
+@derive(Eq, Show, std.Json)
+pub struct CcrRetrieveResult {
+    pub hash: str
+    pub content: str
+    pub total_lines: u64
+    pub returned_lines: u64
+    pub original_tokens: u64
+    pub strategy: str
+    pub tool_name: str
+    pub truncated: bool
+    pub search_mode: str
+}
+
+/// Guard against storing bare `<<ccr:...>>` sentinel strings as originals.
+pub fn is_bare_marker(text: str) -> bool {
+    let trimmed: view str = text.trim_view()
+    !trimmed.contains("\n") && trimmed.starts_with("<<ccr:") && trimmed.ends_with(">>")
+}
+
+priv fn count_chars(s: str) -> u64 {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n {
+        let dec = std.text.decode_char(s, at)
+        count += 1u64
+        at += dec.len
+    }
+    count
+}
+
+priv fn take_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n && count < max_chars {
+        let dec = std.text.decode_char(s, at)
+        count += 1u64
+        at += dec.len
+    }
+    s[0u64..at].clone()
+}
+
+priv fn sql_exec(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let _ = db.exec_params(sql, params) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+}
+
+priv fn sql_exec_changes(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    db.exec_params(sql, params) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+}
+
+priv fn sql_query(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    db.query_params(sql, params) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+}
+
+priv fn next_lru_stamp(mut db: bsqlite.Database, now: i64) -> i64 needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let empty: Vec<bsqlite.OwnedVal> = []
+    let rs = sql_query(mut db, "SELECT COALESCE(MAX(last_accessed_at), 0) FROM ccr_entries", empty.view_of())?
+    let prev_max: i64 = if rs.rows.len() > 0u64 {
+        rs.rows[0u64].vals[0u64].as_i64() ?? 0i64
+    } else {
+        0i64
+    }
+    let now_ms = now * 1000i64
+    let bumped = prev_max + 1i64
+    if now_ms > bumped { now_ms } else { bumped }
+}
+
+priv fn resolve_ccr_hash(mut db: bsqlite.Database, full_sha: str, original: str) -> str needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let c1 = full_sha[0u64..16u64].clone()
+    let c2 = full_sha[0u64..24u64].clone()
+    let c3 = full_sha[0u64..32u64].clone()
+    let c4 = full_sha.clone()
+    let candidates: Vec<str> = [move c1, move c2, move c3, move c4]
+    let sql = "SELECT original_text FROM ccr_entries WHERE hash = ?1"
+
+    for candidate in candidates {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(candidate.clone())]
+        let rs = sql_query(mut db, sql, p.view_of())?
+        if rs.rows.len() == 0u64 {
+            return candidate.clone()
+        }
+        let prev = rs.rows[0u64].vals[0u64].as_str() ?? ""
+        if prev == original {
+            return candidate.clone()
+        }
+    }
+
+    let base = full_sha[0u64..16u64].clone()
+    let suffix: u64 = 1u64
+    while true {
+        let candidate = "${base}-${suffix}"
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(candidate.clone())]
+        let rs = sql_query(mut db, sql, p.view_of())?
+        if rs.rows.len() == 0u64 {
+            return candidate.clone()
+        }
+        let prev = rs.rows[0u64].vals[0u64].as_str() ?? ""
+        if prev == original {
+            return candidate.clone()
+        }
+        suffix += 1u64
+    }
+    base
+}
+
+priv fn index_ccr_chunks(mut db: bsqlite.Database, hash: str, original: str) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let del_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(hash.clone())]
+    sql_exec(mut db, "DELETE FROM ccr_chunks WHERE hash = ?1", del_p.view_of())?
+
+    let all_lines = original.lines()
+    let total = all_lines.len()
+    if total == 0u64 {
+        return
+    }
+    let chunk_size: u64 = if total <= FTS_CHUNK_LINES * FTS_MAX_CHUNKS {
+        FTS_CHUNK_LINES
+    } else {
+        (total + FTS_MAX_CHUNKS - 1u64) / FTS_MAX_CHUNKS
+    }
+
+    let ins_sql = "INSERT INTO ccr_chunks (hash, start_line, end_line, content) VALUES (?1, ?2, ?3, ?4)"
+    let start_idx: u64 = 0u64
+    while start_idx < total {
+        let end_idx = start_idx + chunk_size
+        if end_idx > total {
+            end_idx = total
+        }
+        let buf = std.bytes.Bytes.with_capacity(256u64)
+        let i = start_idx
+        while i < end_idx {
+            if i > start_idx {
+                buf.push_byte(10u8)
+            }
+            buf.push_str(all_lines[i])
+            i += 1u64
+        }
+        let body = std.bytes.Bytes.into_str(move buf) catch {
+            _ => ""
+        }
+        let line_start = (start_idx + 1u64).to_i64()
+        let line_end = end_idx.to_i64()
+        let p: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(hash.clone()),
+            bsqlite.OwnedVal.Int(line_start),
+            bsqlite.OwnedVal.Int(line_end),
+            bsqlite.OwnedVal.text(body),
+        ]
+        sql_exec(mut db, ins_sql, p.view_of())?
+        start_idx = end_idx
+    }
+}
+
+/// Persist an uncompressed payload in CCR and return its 16-hex-char SHA-256 key
+/// (expanding to 24/32/64 chars or `-N` suffix on prefix collision).
+pub fn ccr_put(
+    mut db: bsqlite.Database,
+    original: str,
+    compressed_preview: str,
+    strategy: str,
+    tool_name: str,
+    ttl_secs: i64,
+    max_entries: u64
+) -> str needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    if original.is_empty() {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "cannot store empty payload in CCR" }
+    }
+    if is_bare_marker(original) {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "refusing to store bare CCR marker as original payload" }
+    }
+
+    let eff_ttl = if ttl_secs < 1i64 { 1i64 } else { ttl_secs }
+    let eff_max = if max_entries < 1u64 { 1u64 } else { max_entries }
+    let full_sha = kite_ctx.core.sha256_hex(original)
+    let now = kite_ctx.store.now_unix_secs()
+    let expires_at = now + eff_ttl
+    let original_tokens = kite_ctx.core.estimate_tokens(original).to_i64()
+    let compressed_tokens = kite_ctx.core.estimate_tokens(compressed_preview).to_i64()
+
+    let exp_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now)]
+    sql_exec(mut db, "DELETE FROM ccr_chunks WHERE hash IN (SELECT hash FROM ccr_entries WHERE expires_at <= ?1)", exp_p.view_of())?
+    sql_exec(mut db, "DELETE FROM ccr_entries WHERE expires_at <= ?1", exp_p.view_of())?
+
+    let chosen_hash = resolve_ccr_hash(mut db, full_sha, original)?
+    let lru_stamp = next_lru_stamp(mut db, now)?
+
+    let up_sql = "INSERT INTO ccr_entries (hash, original_text, compressed_preview, strategy, tool_name, original_tokens, compressed_tokens, created_at, last_accessed_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(hash) DO UPDATE SET compressed_preview = excluded.compressed_preview, last_accessed_at = excluded.last_accessed_at, expires_at = excluded.expires_at"
+    let up_p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(chosen_hash.clone()),
+        bsqlite.OwnedVal.text(original.clone()),
+        bsqlite.OwnedVal.text(compressed_preview.clone()),
+        bsqlite.OwnedVal.text(strategy.clone()),
+        bsqlite.OwnedVal.text(tool_name.clone()),
+        bsqlite.OwnedVal.Int(original_tokens),
+        bsqlite.OwnedVal.Int(compressed_tokens),
+        bsqlite.OwnedVal.Int(now),
+        bsqlite.OwnedVal.Int(lru_stamp),
+        bsqlite.OwnedVal.Int(expires_at),
+    ]
+    sql_exec(mut db, up_sql, up_p.view_of())?
+
+    let chk_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(chosen_hash.clone())]
+    let chk_rs = sql_query(mut db, "SELECT EXISTS(SELECT 1 FROM ccr_chunks WHERE hash = ?1)", chk_p.view_of())?
+    let has_chunks: i64 = if chk_rs.rows.len() > 0u64 {
+        chk_rs.rows[0u64].vals[0u64].as_i64() ?? 0i64
+    } else {
+        0i64
+    }
+    if has_chunks == 0i64 {
+        index_ccr_chunks(mut db, chosen_hash, original)?
+    }
+
+    let empty: Vec<bsqlite.OwnedVal> = []
+    let cnt_rs = sql_query(mut db, "SELECT COUNT(*) FROM ccr_entries", empty.view_of())?
+    let count: i64 = if cnt_rs.rows.len() > 0u64 {
+        cnt_rs.rows[0u64].vals[0u64].as_i64() ?? 0i64
+    } else {
+        0i64
+    }
+    if count > 0i64 && count.to_u64() > eff_max {
+        let excess = count - eff_max.to_i64()
+        let ev_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(excess)]
+        sql_exec(mut db, "DELETE FROM ccr_chunks WHERE hash IN (SELECT hash FROM ccr_entries ORDER BY last_accessed_at ASC, created_at ASC LIMIT ?1)", ev_p.view_of())?
+        sql_exec(mut db, "DELETE FROM ccr_entries WHERE hash IN (SELECT hash FROM ccr_entries ORDER BY last_accessed_at ASC, created_at ASC LIMIT ?1)", ev_p.view_of())?
+    }
+
+    chosen_hash
+}
+
+/// Retrieve the verbatim uncompressed entry if still present and unexpired.
+pub fn ccr_retrieve(mut db: bsqlite.Database, hash: str) -> CcrEntry needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let normalized = hash.trim()
+    let now = kite_ctx.store.now_unix_secs()
+    let sql = "SELECT hash, original_text, compressed_preview, strategy, tool_name, original_tokens, compressed_tokens, created_at, expires_at FROM ccr_entries WHERE hash = ?1 AND expires_at > ?2"
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(normalized.clone()),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let rs = sql_query(mut db, sql, p.view_of())?
+    if rs.rows.len() == 0u64 {
+        fail kite_ctx.core.CtxError.NotFound { message: "CCR entry '${normalized}' missing or expired" }
+    }
+    let row = rs.rows[0u64].vals.view_of()
+    let entry = CcrEntry {
+        hash: (row[0u64].as_str() ?? "").clone()
+        original_text: (row[1u64].as_str() ?? "").clone()
+        compressed_preview: (row[2u64].as_str() ?? "").clone()
+        strategy: (row[3u64].as_str() ?? "").clone()
+        tool_name: (row[4u64].as_str() ?? "").clone()
+        original_tokens: (row[5u64].as_i64() ?? 0i64).to_u64()
+        compressed_tokens: (row[6u64].as_i64() ?? 0i64).to_u64()
+        created_at: row[7u64].as_i64() ?? 0i64
+        expires_at: row[8u64].as_i64() ?? 0i64
+    }
+
+    let lru_stamp = next_lru_stamp(mut db, now)?
+    let upd_p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(lru_stamp),
+        bsqlite.OwnedVal.text(normalized),
+    ]
+    sql_exec(mut db, "UPDATE ccr_entries SET last_accessed_at = ?1 WHERE hash = ?2", upd_p.view_of())?
+    entry
+}
+
+/// Retrieve original content optionally sliced by 1-based line range or search query.
+pub fn ccr_retrieve_filtered(
+    mut db: bsqlite.Database,
+    hash: str,
+    lines: Option<(u64, u64)>,
+    search: Option<str>
+) -> CcrRetrieveResult needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    ccr_retrieve_filtered_with_options(mut db, hash, lines, search, false, 0u64)?
+}
+
+/// Retrieve original content with BM25 FTS5 chunk search, `+-context_lines` expansion,
+/// substring fallback, and default safe output ceiling unless `force_full` is enabled.
+pub fn ccr_retrieve_filtered_with_options(
+    mut db: bsqlite.Database,
+    hash: str,
+    lines: Option<(u64, u64)>,
+    search: Option<str>,
+    force_full: bool,
+    context_lines: u64
+) -> CcrRetrieveResult needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let entry = ccr_retrieve(mut db, hash)?
+    let non_empty_search: Option<str> = match search {
+        .Some(q) => {
+            if !q.trim_view().is_empty() {
+                .Some(q.clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+
+    let total_lines: u64 = 0u64
+    let content = ""
+    let returned_lines: u64 = 0u64
+    let truncated = false
+    let search_mode = "full"
+
+    match non_empty_search {
+        .Some(query) => {
+            let all_lines = entry.original_text.lines()
+            total_lines = all_lines.len()
+            let (c, r, t, m) = search_entry_lines(mut db, entry.hash, all_lines.view_of(), query, force_full, context_lines)
+            content = move c
+            returned_lines = r
+            truncated = t
+            search_mode = move m
+        }
+        .None => {
+            match lines {
+                .Some(range) => {
+                    let (tot, c, r, t) = slice_lines_bounded(entry.original_text, range.0, range.1, force_full)
+                    total_lines = tot
+                    content = move c
+                    returned_lines = r
+                    truncated = t
+                    search_mode = "lines"
+                }
+                .None => {
+                    if !force_full && count_chars(entry.original_text) > DEFAULT_RETRIEVE_MAX_CHARS {
+                        let all_lines = entry.original_text.lines()
+                        total_lines = all_lines.len()
+                        let capped = cap_unfiltered_output(all_lines.view_of(), entry.hash, entry.original_tokens)
+                        returned_lines = capped.lines().len()
+                        content = move capped
+                        truncated = true
+                        search_mode = "capped"
+                    } else {
+                        let tot = entry.original_text.lines().len()
+                        total_lines = tot
+                        content = entry.original_text.clone()
+                        returned_lines = tot
+                        truncated = false
+                        search_mode = "full"
+                    }
+                }
+            }
+        }
+    }
+
+    CcrRetrieveResult {
+        hash: entry.hash
+        content: move content
+        total_lines: total_lines
+        returned_lines: returned_lines
+        original_tokens: entry.original_tokens
+        strategy: entry.strategy
+        tool_name: entry.tool_name
+        truncated: truncated
+        search_mode: move search_mode
+    }
+}
+
+priv fn is_fts_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+priv fn tokenize_fts_terms(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = query.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && !is_fts_word_byte(query.byte(i)) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && is_fts_word_byte(query.byte(i)) {
+            i += 1u64
+        }
+        if i > start && (i - start) >= 2u64 {
+            out.push(query[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn query_fts_chunks(mut db: bsqlite.Database, hash: str, terms: [str]) -> Vec<(u64, u64)> needs { std.sys.Fs } {
+    let chunks: Vec<(u64, u64)> = []
+    if terms.len() == 0u64 {
+        return chunks
+    }
+    let seen: Set<u64> = Set.new<u64>()
+    let limit = if terms.len() > 8u64 { 8u64 } else { terms.len() }
+    let max_rows = FTS_MAX_RANKED_CHUNKS.to_u64()
+    let sql = "SELECT c.start_line, c.end_line FROM ccr_chunks_fts f JOIN ccr_chunks c ON c.id = f.rowid WHERE ccr_chunks_fts MATCH ?1 AND c.hash = ?2 ORDER BY bm25(ccr_chunks_fts)"
+    let i: u64 = 0u64
+    while i < limit && chunks.len() < max_rows {
+        let cleaned = terms[i].replace("\"", "")
+        let p: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(cleaned),
+            bsqlite.OwnedVal.text(hash.clone()),
+        ]
+        let rs = db.query_params(sql, p.view_of()) catch {
+            _ => {
+                i += 1u64
+                continue
+            }
+        }
+        let r: u64 = 0u64
+        while r < rs.rows.len() && chunks.len() < max_rows {
+            let s_raw = rs.rows[r].vals[0u64].as_i64() ?? 1i64
+            let e_raw = rs.rows[r].vals[1u64].as_i64() ?? 1i64
+            let s = if s_raw < 1i64 { 1u64 } else { s_raw.to_u64() }
+            let e = if e_raw < 1i64 { 1u64 } else { e_raw.to_u64() }
+            let key = s * 1000000u64 + e
+            if seen.insert(key) {
+                chunks.push((s, e))
+            }
+            r += 1u64
+        }
+        i += 1u64
+    }
+    chunks
+}
+
+priv fn insert_sorted_unique(mut indices: Vec<u64>, val: u64) {
+    let n = indices.len()
+    let i: u64 = 0u64
+    while i < n {
+        if indices[i] == val {
+            return
+        }
+        if indices[i] > val {
+            break
+        }
+        i += 1u64
+    }
+    indices.push(val)
+    let j = indices.len() - 1u64
+    while j > i {
+        let prev = indices[j - 1u64]
+        indices[j] = prev
+        j -= 1u64
+    }
+    indices[i] = val
+}
+
+priv fn search_entry_lines(
+    mut db: bsqlite.Database,
+    hash: str,
+    all_lines: [str],
+    query: str,
+    force_full: bool,
+    context_lines: u64
+) -> (str, u64, bool, str) needs { std.sys.Fs } {
+    let total = all_lines.len()
+    if total == 0u64 {
+        return ("", 0u64, false, "substring")
+    }
+
+    let terms = tokenize_fts_terms(query)
+    let ranked_chunks = query_fts_chunks(mut db, hash, terms.view_of())
+    let lower_needle = std.text.ascii_lower_str(query.trim())
+    let lower_terms: Vec<str> = []
+    for t in terms {
+        lower_terms.push(std.text.ascii_lower_str(t))
+    }
+
+    let selected: Vec<u64> = []
+    let seen: Set<u64> = Set.new<u64>()
+    let mode = "substring"
+
+    if ranked_chunks.len() > 0u64 {
+        mode = "fts5_bm25"
+        for ch in ranked_chunks {
+            let start_idx = if ch.0 > 0u64 { ch.0 - 1u64 } else { 0u64 }
+            if start_idx >= total {
+                start_idx = total - 1u64
+            }
+            let end_idx = if ch.1 > 0u64 { ch.1 - 1u64 } else { 0u64 }
+            if end_idx >= total {
+                end_idx = total - 1u64
+            }
+            let chunk_hits: Vec<u64> = []
+            let idx = start_idx
+            while idx <= end_idx {
+                let lower_line = std.text.ascii_lower_str(all_lines[idx])
+                let matched = lower_line.contains(lower_needle)
+                if !matched {
+                    for lt in lower_terms {
+                        if lower_line.contains(lt) {
+                            matched = true
+                            break
+                        }
+                    }
+                }
+                if matched {
+                    chunk_hits.push(idx)
+                }
+                idx += 1u64
+            }
+            if chunk_hits.len() == 0u64 {
+                let cap = start_idx + 9u64
+                let stop = if cap < end_idx { cap } else { end_idx }
+                let j = start_idx
+                while j <= stop {
+                    if seen.insert(j) {
+                        selected.push(j)
+                    }
+                    j += 1u64
+                }
+            } else {
+                for hit in chunk_hits {
+                    let lo = if hit > context_lines { hit - context_lines } else { 0u64 }
+                    let hi = hit + context_lines
+                    if hi >= total {
+                        hi = total - 1u64
+                    }
+                    let j = lo
+                    while j <= hi {
+                        if seen.insert(j) {
+                            selected.push(j)
+                        }
+                        j += 1u64
+                    }
+                }
+            }
+        }
+    } else {
+        let idx: u64 = 0u64
+        while idx < total {
+            let lower_line = std.text.ascii_lower_str(all_lines[idx])
+            if lower_line.contains(lower_needle) {
+                let lo = if idx > context_lines { idx - context_lines } else { 0u64 }
+                let hi = idx + context_lines
+                if hi >= total {
+                    hi = total - 1u64
+                }
+                let j = lo
+                while j <= hi {
+                    if seen.insert(j) {
+                        selected.push(j)
+                    }
+                    j += 1u64
+                }
+            }
+            idx += 1u64
+        }
+    }
+
+    if selected.len() == 0u64 {
+        return ("", 0u64, false, move mode)
+    }
+
+    selected.sort()
+    let max_chars = if force_full {
+        std.u64.MAX
+    } else {
+        DEFAULT_RETRIEVE_MAX_CHARS - 180u64
+    }
+
+    let rendered: Vec<str> = []
+    let total_chars: u64 = 0u64
+    let returned_lines: u64 = 0u64
+    let truncated = false
+    let prev_idx: Option<u64> = .None
+
+    for idx in selected {
+        if context_lines > 0u64 {
+            if prev_idx is .Some(prev) {
+                if idx > prev + 1u64 {
+                    rendered.push("--")
+                    total_chars += 3u64
+                }
+            }
+        }
+        let line_no = idx + 1u64
+        let row = "${line_no}: ${all_lines[idx]}"
+        let row_chars = count_chars(row) + 1u64
+        if rendered.len() == 0u64 && row_chars > max_chars {
+            let clipped = take_chars(row, max_chars)
+            rendered.push("${clipped}... [line clipped]")
+            returned_lines += 1u64
+            truncated = true
+            break
+        }
+        if rendered.len() > 0u64 && total_chars + row_chars > max_chars {
+            truncated = true
+            break
+        }
+        total_chars += row_chars
+        rendered.push(move row)
+        returned_lines += 1u64
+        prev_idx = .Some(idx)
+    }
+
+    if truncated {
+        let remaining = if selected.len() > returned_lines {
+            selected.len() - returned_lines
+        } else {
+            0u64
+        }
+        rendered.push("... (+${remaining} matching lines truncated at ${DEFAULT_RETRIEVE_MAX_CHARS} chars — refine --search or pass --force)")
+    }
+
+    (std.text.join(rendered, "\n"), returned_lines, truncated, move mode)
+}
+
+priv fn slice_lines_bounded(text: str, start: u64, end: u64, force_full: bool) -> (u64, str, u64, bool) {
+    let s = if start < 1u64 { 1u64 } else { start }
+    let e = if end < s { s } else { end }
+    let max_chars = if force_full {
+        std.u64.MAX
+    } else {
+        DEFAULT_RETRIEVE_MAX_CHARS - 200u64
+    }
+
+    let lines = text.lines()
+    let total_lines = lines.len()
+    if total_lines == 0u64 || s > total_lines {
+        return (total_lines, "", 0u64, false)
+    }
+
+    let requested_lines: u64 = 0u64
+    let kept: Vec<str> = []
+    let used_chars: u64 = 0u64
+    let truncated = false
+
+    let idx: u64 = 0u64
+    while idx < total_lines {
+        let line_no = idx + 1u64
+        if line_no >= s && line_no <= e {
+            requested_lines += 1u64
+            if !truncated {
+                let line = lines[idx]
+                let line_chars = count_chars(line)
+                let add_chars = if kept.len() == 0u64 { line_chars } else { line_chars + 1u64 }
+                if kept.len() == 0u64 && add_chars > max_chars {
+                    kept.push(take_chars(line, max_chars))
+                    truncated = true
+                } else if kept.len() > 0u64 && used_chars + add_chars > max_chars {
+                    truncated = true
+                } else {
+                    used_chars += add_chars
+                    kept.push(line.clone())
+                }
+            }
+        }
+        idx += 1u64
+    }
+
+    let kept_count = kept.len()
+    let joined = std.text.join(kept, "\n")
+    if truncated {
+        let out = "${joined}\n... [truncated ${kept_count}/${requested_lines} lines at ${DEFAULT_RETRIEVE_MAX_CHARS} chars — narrow --lines or pass --force]"
+        (total_lines, move out, kept_count, true)
+    } else {
+        (total_lines, move joined, kept_count, false)
+    }
+}
+
+priv fn clip_lines_to_budget(lines: [str], max_chars: u64) -> (str, u64) {
+    let out: Vec<str> = []
+    let used: u64 = 0u64
+    for line in lines {
+        let len = count_chars(line) + 1u64
+        if out.len() > 0u64 && used + len > max_chars {
+            break
+        }
+        if out.len() == 0u64 && len > max_chars {
+            let clipped = take_chars(line, max_chars)
+            return (move clipped, 1u64)
+        }
+        used += len
+        out.push(line.clone())
+    }
+    let count = out.len()
+    (std.text.join(out, "\n"), count)
+}
+
+priv fn cap_unfiltered_output(all_lines: [str], hash: str, original_tokens: u64) -> str {
+    let head_budget: u64 = 8000u64
+    let tail_budget: u64 = 4000u64
+    let (head, head_count) = clip_lines_to_budget(all_lines, head_budget)
+
+    let tail_rev: Vec<str> = []
+    let tail_chars: u64 = 0u64
+    let idx = all_lines.len()
+    while idx > head_count {
+        let line = all_lines[idx - 1u64]
+        let next_len = count_chars(line) + 1u64
+        if tail_rev.len() > 0u64 && tail_chars + next_len > tail_budget {
+            break
+        }
+        tail_chars += next_len
+        tail_rev.push(line.clone())
+        idx -= 1u64
+    }
+
+    let tail_lines: Vec<str> = []
+    let t = tail_rev.len()
+    while t > 0u64 {
+        tail_lines.push(tail_rev[t - 1u64].clone())
+        t -= 1u64
+    }
+
+    let kept_total = head_count + tail_lines.len()
+    let omitted = if all_lines.len() > kept_total {
+        all_lines.len() - kept_total
+    } else {
+        0u64
+    }
+
+    let out = head
+    out.push("\n... [capped by kite-ctx retrieve: ${omitted} middle lines omitted from ~${original_tokens} raw tokens — pass `--search <term>`, `--lines N-M`, or `--force` for full dump (`kite ctx retrieve ${hash} --search <term>`)] ...\n")
+    if tail_lines.len() > 0u64 {
+        out.push(std.text.join(tail_lines, "\n"))
+    }
+    out
+}
+
+/// Remove expired entries and their FTS5 chunks, returning the number of deleted entries.
+pub fn ccr_evict_expired(mut db: bsqlite.Database) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = kite_ctx.store.now_unix_secs()
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now)]
+    sql_exec(mut db, "DELETE FROM ccr_chunks WHERE hash IN (SELECT hash FROM ccr_entries WHERE expires_at <= ?1)", p.view_of())?
+    let removed = sql_exec_changes(mut db, "DELETE FROM ccr_entries WHERE expires_at <= ?1", p.view_of())?
+    if removed < 0i64 { 0u64 } else { removed.to_u64() }
+}
+
+/// Count currently stored CCR entries.
+pub fn ccr_len(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let empty: Vec<bsqlite.OwnedVal> = []
+    let rs = sql_query(mut db, "SELECT COUNT(*) FROM ccr_entries", empty.view_of())?
+    if rs.rows.len() > 0u64 {
+        let c = rs.rows[0u64].vals[0u64].as_i64() ?? 0i64
+        if c < 0i64 { 0u64 } else { c.to_u64() }
+    } else {
+        0u64
+    }
+}

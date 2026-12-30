@@ -1,0 +1,765 @@
+namespace kite_ctx.runtime.capsule
+
+/// Default maximum number of active workspace semantic graphs kept in RAM.
+pub const DEFAULT_GRAPH_POOL_CAP: u64 = 4u64
+
+/// Optional environment override for `.kgraph` cache directory.
+pub const ENV_GRAPH_CACHE_DIR: str = "KITE_GRAPH_CACHE_DIR"
+
+/// High-bit tag applied to synthetic `sym_id` values emitted from per-slot overlays.
+pub const OVERLAY_SYM_BIT: u32 = 2_147_483_648u32
+
+/// Maximum overlay file size in bytes before skipping symbol parsing (1 MiB).
+pub const MAX_OVERLAY_FILE_BYTES: u64 = 1_048_576u64
+
+/// Cache TTL for git status / diff entries in milliseconds.
+pub const GIT_STATUS_CACHE_TTL_MS: u64 = 5_000u64
+
+/// Ranked symbol hit returned by semantic graph queries.
+@derive(Eq, Show, std.Json)
+pub struct SymbolHit {
+    pub sym_id: u32
+    pub rel_path: str
+    pub name: str
+    pub fqn: str
+    pub kind: str
+    pub start_line: u32
+    pub end_line: u32
+    pub sig_end_line: u32
+    pub body_blake3: str
+    pub sig_blake3: str
+    pub is_exported: bool
+    pub is_test: bool
+    pub score: f64
+}
+
+/// 1-hop typed neighbor reference attached to a focal symbol.
+@derive(Eq, Show, std.Json)
+pub struct NeighborRef {
+    pub sym_id: u32
+    pub rel_path: str
+    pub fqn: str
+    pub start_line: u32
+    pub sig_end_line: u32
+    pub direction: str
+    pub edge_kind: str
+}
+
+/// Directed edge/path summary returned by `graph_explore`.
+@derive(Eq, Show, std.Json)
+pub struct CallPath {
+    pub from_fqn: str
+    pub edge_kind: str
+    pub to_fqn: str
+}
+
+/// Reverse-dependency impact node returned by `graph_impact`.
+@derive(Eq, Show, std.Json)
+pub struct ImpactNode {
+    pub depth: u32
+    pub via_edge: str
+    pub fqn: str
+    pub rel_path: str
+}
+
+/// Affected test file resolved from changed or focal workspace files.
+@derive(Eq, Show, std.Json)
+pub struct AffectedTest {
+    pub rel_path: str
+    pub reason: str
+}
+
+/// Aggregate result returned by `GraphNodeView.explore`.
+@derive(Eq, Show, std.Json)
+pub struct ExploreResult {
+    pub query: str
+    pub symbols: Vec<SymbolHit>
+    pub neighbors: Vec<NeighborRef>
+    pub paths: Vec<CallPath>
+}
+
+/// Footprint and incremental update stats for a single graph snapshot.
+@derive(Eq, Show, std.Json)
+pub struct GraphStats {
+    pub files: u64
+    pub symbols: u64
+    pub edges: u64
+    pub approx_ram_bytes: u64
+    pub last_disk_bytes: u64
+    pub incremental_updates: u64
+}
+
+/// Per-workspace footprint and runtime telemetry reported by `GraphPool.pool_stats`.
+@derive(Eq, Show, std.Json)
+pub struct GraphPoolEntryStats {
+    pub root: str
+    pub files: u64
+    pub symbols: u64
+    pub edges: u64
+    pub approx_ram_bytes: u64
+    pub last_disk_bytes: u64
+    pub incremental_updates: u64
+    pub active_overlays: u64
+    pub overlay_files: u64
+}
+
+/// Per-file overlay entry for a parallel slot/worktree.
+@derive(Eq, Show)
+pub struct SlotFileOverlay {
+    pub mtime_ns: u64
+    pub size_bytes: u64
+    pub deleted: bool
+    pub symbols: Vec<SymbolHit>
+}
+
+/// Per-slot overlay state keyed by physical slot root.
+@derive(Eq, Show)
+pub struct SlotOverlay {
+    pub slot_root: str
+    pub last_mutation_seq: u64
+    pub dirty_files: Map<str, SlotFileOverlay>
+    pub dirty_git_files: Option<Vec<str>>
+    pub git_diff_cache: Map<str, str>
+}
+
+pub fn SlotOverlay.new(move slot_root: str) -> SlotOverlay {
+    SlotOverlay {
+        slot_root: move slot_root
+        last_mutation_seq: 0u64
+        dirty_files: Map.new<str, SlotFileOverlay>()
+        dirty_git_files: .None
+        git_diff_cache: Map.new<str, str>()
+    }
+}
+
+/// Immutable snapshot of a Base `CodeGraph` owned inside `GraphPool`.
+/// Ready to be populated directly from `kite_ctx.graph.CodeGraph` at integration.
+@derive(Eq, Show)
+pub struct GraphSnapshot {
+    pub base_root: str
+    pub symbols: Vec<SymbolHit>
+    pub neighbors: Map<u32, Vec<NeighborRef>>
+    pub paths: Vec<CallPath>
+    pub impact_nodes: Vec<ImpactNode>
+    pub affected_tests: Vec<AffectedTest>
+    pub stats: GraphStats
+}
+
+pub fn GraphSnapshot.empty(move base_root: str) -> GraphSnapshot {
+    GraphSnapshot {
+        base_root: move base_root
+        symbols: []
+        neighbors: Map.new<u32, Vec<NeighborRef>>()
+        paths: []
+        impact_nodes: []
+        affected_tests: []
+        stats: GraphStats {
+            files: 0u64
+            symbols: 0u64
+            edges: 0u64
+            approx_ram_bytes: 0u64
+            last_disk_bytes: 0u64
+            incremental_updates: 0u64
+        }
+    }
+}
+
+/// Capability service decoupling `GraphPool` and `capsule` from `kite_ctx.graph.CodeGraph`,
+/// filesystem reads, and git subprocesses. Wire to real `CodeGraph` + `Fs` + `git` at integration.
+pub service GraphQueryProvider {
+    fn open_or_build(base_root: str) -> GraphSnapshot fails { kite_ctx.core.CtxError }
+    fn update_file(base_root: str, rel_path: str) -> Option<GraphSnapshot> fails { kite_ctx.core.CtxError }
+    fn save_snapshot(base_root: str, snapshot_path: str) fails { kite_ctx.core.CtxError }
+    fn read_lines(root: str, rel_path: str, start_line: u32, end_line: u32) -> str
+    fn parse_overlay(slot_root: str, rel_path: str) -> SlotFileOverlay
+    fn git_dirty_files(root: str) -> Option<Vec<str>>
+    fn git_diff_for_files(root: str, files: [str]) -> Option<str>
+}
+
+/// Normalize Windows backslashes to forward slashes for graph keys and relative paths.
+pub fn normalize_rel_path(path: str) -> str {
+    path.replace("\\", "/")
+}
+
+/// Derive a deterministic synthetic `sym_id` with `OVERLAY_SYM_BIT` set.
+pub fn overlay_sym_id(rel_path: str, idx: u32) -> u32 {
+    let digest = std.hash.blake3(rel_path)
+    let h: u32 = (digest[0u64].to_u32() << 24u32)
+        | (digest[1u64].to_u32() << 16u32)
+        | (digest[2u64].to_u32() << 8u32)
+        | digest[3u64].to_u32()
+    OVERLAY_SYM_BIT | ((h + idx) & 0x7fff_ffffu32)
+}
+
+/// Tokenize a lowercased query into alphanumeric/underscore segments.
+pub fn tokenize_query(q_lower: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let n = q_lower.len()
+    while i < n {
+        let b = q_lower.byte(i)
+        let is_word = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if is_word {
+            cur.push_byte(b)
+        } else if !cur.is_empty() {
+            let tok = try {
+                cur.to_str()?
+            } catch {
+                Malformed => ""
+            }
+            if !tok.is_empty() {
+                tokens.push(move tok)
+            }
+            cur.clear()
+        }
+        i += 1u64
+    }
+    if !cur.is_empty() {
+        let tok = try {
+            cur.to_str()?
+        } catch {
+            Malformed => ""
+        }
+        if !tok.is_empty() {
+            tokens.push(move tok)
+        }
+    }
+    tokens
+}
+
+/// Score a symbol against a lowercased query and its tokens.
+/// Mirrors Rust `kite_ctx::graph_pool::score_overlay_symbol`.
+pub fn score_overlay_symbol(sym: SymbolHit, rel_path: str, q_lower: str, tokens: [str]) -> f64 {
+    if q_lower.is_empty() {
+        return 0.0
+    }
+    let name_l = std.text.ascii_lower_str(sym.name)
+    let fqn_l = std.text.ascii_lower_str(sym.fqn)
+    let path_l = std.text.ascii_lower_str(rel_path)
+    if name_l == q_lower || fqn_l == q_lower {
+        return 100.0
+    }
+    let score = 0.0
+    if name_l.contains(q_lower) {
+        score += 40.0
+    } else if fqn_l.contains(q_lower) {
+        score += 25.0
+    }
+    if tokens.len() > 0u64 {
+        let matched: u64 = 0u64
+        let i: u64 = 0u64
+        while i < tokens.len() {
+            let tok = tokens[i]
+            if name_l.contains(tok) || fqn_l.contains(tok) || path_l.contains(tok) {
+                matched += 1u64
+            }
+            i += 1u64
+        }
+        if matched == tokens.len() {
+            score += 15.0 + matched.to_f64() * 2.0
+        } else if matched > 0u64 {
+            score += matched.to_f64() * 2.0
+        }
+    }
+    score
+}
+
+/// Overlay-aware read view over one shared Base `GraphSnapshot` plus a slot's local dirty files.
+@derive(Eq, Show)
+pub struct GraphNodeView {
+    pub base: GraphSnapshot
+    pub dirty_overrides: Map<str, SlotFileOverlay>
+}
+
+pub fn GraphNodeView.from_base(move base: GraphSnapshot) -> GraphNodeView {
+    GraphNodeView {
+        base: move base
+        dirty_overrides: Map.new<str, SlotFileOverlay>()
+    }
+}
+
+pub fn GraphNodeView.overlay_file_count(v: GraphNodeView) -> u64 {
+    v.dirty_overrides.len()
+}
+
+priv fn is_file_deleted_in_overlay(v: GraphNodeView, rel_path: str) -> bool {
+    match v.dirty_overrides.get_view_str(rel_path) {
+        .Some(ov) => ov.deleted
+        .None => false
+    }
+}
+
+priv fn compare_symbol_hits(a: SymbolHit, b: SymbolHit) -> Ordering {
+    if a.score > b.score {
+        .Less
+    } else if a.score < b.score {
+        .Greater
+    } else if a.rel_path < b.rel_path {
+        .Less
+    } else if a.rel_path > b.rel_path {
+        .Greater
+    } else if a.start_line < b.start_line {
+        .Less
+    } else if a.start_line > b.start_line {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Search symbols across the Base graph and this slot's local overlay files.
+pub fn GraphNodeView.search_symbols(v: GraphNodeView, query: str, limit: u64) -> Vec<SymbolHit> {
+    if limit == 0u64 {
+        return []
+    }
+    let q = std.text.ascii_lower_str(query.trim())
+    let tokens = tokenize_query(q)
+    let hits: Vec<SymbolHit> = []
+
+    let i: u64 = 0u64
+    while i < v.base.symbols.len() {
+        let sym = v.base.symbols[i]
+        let norm = normalize_rel_path(sym.rel_path)
+        if !v.dirty_overrides.contains(norm) {
+            let score = score_overlay_symbol(sym, norm, q, tokens.view_of())
+            if score > 0.0 || q.is_empty() {
+                let hit = sym.clone()
+                if score > 0.0 {
+                    hit.score = score
+                }
+                hits.push(move hit)
+            }
+        }
+        i += 1u64
+    }
+
+    let ov_keys = v.dirty_overrides.keys_view()
+    let k: u64 = 0u64
+    while k < ov_keys.len() {
+        let rel = ov_keys[k]
+        if v.dirty_overrides.get_view_str(rel) is .Some(ov) {
+            if !ov.deleted {
+                let j: u64 = 0u64
+                while j < ov.symbols.len() {
+                    let sym = ov.symbols[j]
+                    let score = score_overlay_symbol(sym, rel, q, tokens.view_of())
+                    if score > 0.0 {
+                        let hit = sym.clone()
+                        hit.score = score
+                        hits.push(move hit)
+                    }
+                    j += 1u64
+                }
+            }
+        }
+        k += 1u64
+    }
+
+    hits.sort_by { a, b => compare_symbol_hits(a, b) }
+    if hits.len() > limit {
+        hits.truncate(limit)
+    }
+    hits
+}
+
+/// Return symbols defined in `rel_path`, preferring this slot's overlay when modified.
+pub fn GraphNodeView.file_symbols(v: GraphNodeView, rel_path: str) -> Vec<SymbolHit> {
+    let norm = normalize_rel_path(rel_path)
+    if v.dirty_overrides.get_view_str(norm) is .Some(ov) {
+        if ov.deleted {
+            return []
+        }
+        return ov.symbols.clone()
+    }
+    let out: Vec<SymbolHit> = []
+    let i: u64 = 0u64
+    while i < v.base.symbols.len() {
+        let sym = v.base.symbols[i]
+        if normalize_rel_path(sym.rel_path) == norm {
+            out.push(sym.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Return 1-hop typed neighbors for `sym_id` (empty for synthetic overlay IDs).
+pub fn GraphNodeView.neighbors_1hop(v: GraphNodeView, sym_id: u32, limit: u64) -> Vec<NeighborRef> {
+    if limit == 0u64 || (sym_id & OVERLAY_SYM_BIT) != 0u32 {
+        return []
+    }
+    let out: Vec<NeighborRef> = []
+    if v.base.neighbors.get_view(sym_id) is .Some(list) {
+        let i: u64 = 0u64
+        while i < list.len() && out.len() < limit {
+            let nr = list[i]
+            if !is_file_deleted_in_overlay(v, normalize_rel_path(nr.rel_path)) {
+                out.push(nr.clone())
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Compute reverse-dependency blast radius for `target`, filtering deleted slot files.
+pub fn GraphNodeView.impact(v: GraphNodeView, target: str, max_depth: u64, limit: u64) -> Vec<ImpactNode> {
+    if limit == 0u64 || max_depth == 0u64 {
+        return []
+    }
+    let t_lower = std.text.ascii_lower_str(target.trim())
+    let out: Vec<ImpactNode> = []
+    let i: u64 = 0u64
+    while i < v.base.impact_nodes.len() && out.len() < limit {
+        let node = v.base.impact_nodes[i]
+        if node.depth.to_u64() <= max_depth && !is_file_deleted_in_overlay(v, normalize_rel_path(node.rel_path)) {
+            let matches_target = t_lower.is_empty()
+                || std.text.ascii_lower_str(node.fqn).contains(t_lower)
+                || std.text.ascii_lower_str(node.rel_path).contains(t_lower)
+                || node.depth >= 1u32
+            if matches_target {
+                out.push(node.clone())
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Resolve tests affected by `changed_rel_paths`, filtering deleted slot files.
+pub fn GraphNodeView.affected_tests(v: GraphNodeView, changed_rel_paths: [str], limit: u64) -> Vec<AffectedTest> {
+    if limit == 0u64 || changed_rel_paths.len() == 0u64 {
+        return []
+    }
+    let out: Vec<AffectedTest> = []
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0u64
+    while i < v.base.affected_tests.len() && out.len() < limit {
+        let t = v.base.affected_tests[i]
+        let norm = normalize_rel_path(t.rel_path)
+        if !is_file_deleted_in_overlay(v, norm) && !seen.contains(norm) {
+            seen.insert(norm)
+            out.push(t.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Run a ranked symbol exploration query combining Base graph and slot overlay symbols.
+pub fn GraphNodeView.explore(v: GraphNodeView, query: str, limit: u64) -> ExploreResult {
+    let symbols = v.search_symbols(query, limit)
+    let seen_syms: Set<u32> = Set.new<u32>()
+    let i: u64 = 0u64
+    while i < symbols.len() {
+        seen_syms.insert(symbols[i].sym_id)
+        i += 1u64
+    }
+    let neighbors: Vec<NeighborRef> = []
+    let n_cap = limit * 2u64
+    let j: u64 = 0u64
+    while j < symbols.len() && neighbors.len() < n_cap {
+        let hit = symbols[j]
+        if (hit.sym_id & OVERLAY_SYM_BIT) == 0u32 {
+            let nrs = v.neighbors_1hop(hit.sym_id, 4u64)
+            let k: u64 = 0u64
+            while k < nrs.len() && neighbors.len() < n_cap {
+                let nr = nrs[k].clone()
+                if seen_syms.insert(nr.sym_id) {
+                    neighbors.push(move nr)
+                }
+                k += 1u64
+            }
+        }
+        j += 1u64
+    }
+    ExploreResult {
+        query: query.clone()
+        symbols: move symbols
+        neighbors: move neighbors
+        paths: v.base.paths.clone()
+    }
+}
+
+priv struct PoolEntry {
+    pub base_root: str
+    pub snapshot_path: str
+    pub graph: GraphSnapshot
+    pub last_used: u64
+    pub last_mutation_seq: u64
+    pub overlays: Vec<SlotOverlay>
+}
+
+/// LRU multi-repository `GraphSnapshot` pool with Base + per-slot overlay support.
+pub struct GraphPool {
+    pub max_entries: u64
+    pub lru_clock: u64
+    pub evictions: u64
+    entries: Vec<PoolEntry>
+}
+
+pub fn GraphPool.new(max_entries: u64) -> GraphPool {
+    let cap = if max_entries < 1u64 { 1u64 } else { max_entries }
+    GraphPool {
+        max_entries: cap
+        lru_clock: 1u64
+        evictions: 0u64
+        entries: []
+    }
+}
+
+pub fn GraphPool.eviction_count(p: GraphPool) -> u64 {
+    p.evictions
+}
+
+pub fn GraphPool.len(p: GraphPool) -> u64 {
+    p.entries.len()
+}
+
+pub fn GraphPool.is_empty(p: GraphPool) -> bool {
+    p.entries.is_empty()
+}
+
+priv fn find_entry_index(p: GraphPool, base_root: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < p.entries.len() {
+        if p.entries[i].base_root == base_root {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_overlay_index(overlays: [SlotOverlay], slot_root: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < overlays.len() {
+        if overlays[i].slot_root == slot_root {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn default_snapshot_path(base_root: str) -> str {
+    let key = kite_ctx.core.short_hash(base_root)
+    "${base_root}/.kite/cache/${key}.kgraph"
+}
+
+priv fn tick_lru(mut p: GraphPool) -> u64 {
+    let t = p.lru_clock
+    p.lru_clock += 1u64
+    t
+}
+
+/// Evict the least-recently-used entry if the pool is at capacity.
+/// Returns the evicted `base_root` when an eviction occurs.
+pub fn GraphPool.evict_lru_if_full(mut p: GraphPool) -> Option<str> needs { GraphQueryProvider } {
+    if p.entries.len() < p.max_entries || p.entries.is_empty() {
+        return .None
+    }
+    let victim_idx: u64 = 0u64
+    let oldest = p.entries[0u64].last_used
+    let i: u64 = 1u64
+    while i < p.entries.len() {
+        if p.entries[i].last_used < oldest {
+            oldest = p.entries[i].last_used
+            victim_idx = i
+        }
+        i += 1u64
+    }
+    let victim_root = p.entries[victim_idx].base_root.clone()
+    let victim_snap = p.entries[victim_idx].snapshot_path.clone()
+    try {
+        GraphQueryProvider.save_snapshot(victim_root, victim_snap)?
+    } catch {
+        _ => ()
+    }
+    let kept: Vec<PoolEntry> = []
+    let j: u64 = 0u64
+    while j < p.entries.len() {
+        if j != victim_idx {
+            kept.push(p.entries[j].clone())
+        }
+        j += 1u64
+    }
+    p.entries = move kept
+    p.evictions += 1u64
+    .Some(move victim_root)
+}
+
+priv fn open_or_insert_entry(mut p: GraphPool, base_root: str) -> u64 needs { GraphQueryProvider } fails { kite_ctx.core.CtxError } {
+    let norm_root = normalize_rel_path(base_root)
+    if find_entry_index(p, norm_root) is .Some(idx) {
+        p.entries[idx].last_used = tick_lru(mut p)
+        return idx
+    }
+    let graph = GraphQueryProvider.open_or_build(norm_root)?
+    let _evicted = p.evict_lru_if_full()
+    let stamp = tick_lru(mut p)
+    let snap = default_snapshot_path(norm_root)
+    let entry = PoolEntry {
+        base_root: norm_root
+        snapshot_path: snap
+        graph: move graph
+        last_used: stamp
+        last_mutation_seq: 0u64
+        overlays: []
+    }
+    let new_idx = p.entries.len()
+    p.entries.push(move entry)
+    new_idx
+}
+
+/// Return the shared Base `GraphSnapshot` for `root`.
+pub fn GraphPool.get_or_open(
+    mut p: GraphPool,
+    root: str,
+) -> GraphSnapshot needs { GraphQueryProvider } fails { kite_ctx.core.CtxError } {
+    let idx = open_or_insert_entry(mut p, root)?
+    p.entries[idx].graph.clone()
+}
+
+/// Return an overlay-aware `GraphNodeView` for the main repository `root`.
+pub fn GraphPool.get_or_open_view(
+    mut p: GraphPool,
+    root: str,
+) -> GraphNodeView needs { GraphQueryProvider } fails { kite_ctx.core.CtxError } {
+    let idx = open_or_insert_entry(mut p, root)?
+    GraphNodeView.from_base(p.entries[idx].graph.clone())
+}
+
+/// Return an overlay-aware `GraphNodeView` backed by `base_root` plus `slot_root`'s overlay.
+pub fn GraphPool.get_or_open_slot_view(
+    mut p: GraphPool,
+    base_root: str,
+    slot_root: str,
+) -> GraphNodeView needs { GraphQueryProvider } fails { kite_ctx.core.CtxError } {
+    let idx = open_or_insert_entry(mut p, base_root)?
+    let norm_base = normalize_rel_path(base_root)
+    let norm_slot = normalize_rel_path(slot_root)
+    if norm_slot == norm_base {
+        return GraphNodeView.from_base(p.entries[idx].graph.clone())
+    }
+    let dirty_overrides = match find_overlay_index(p.entries[idx].overlays.view_of(), norm_slot) {
+        .Some(ov_idx) => p.entries[idx].overlays[ov_idx].dirty_files.clone()
+        .None => Map.new<str, SlotFileOverlay>()
+    }
+    GraphNodeView {
+        base: p.entries[idx].graph.clone()
+        dirty_overrides: move dirty_overrides
+    }
+}
+
+/// Incrementally patch a single workspace-relative file inside an already-open Base graph.
+pub fn GraphPool.notify_file_changed(
+    mut p: GraphPool,
+    root: str,
+    rel_path: str,
+) -> bool needs { GraphQueryProvider } fails { kite_ctx.core.CtxError } {
+    let norm_root = normalize_rel_path(root)
+    let .Some(idx) = find_entry_index(p, norm_root) else {
+        return false
+    }
+    let norm_rel = normalize_rel_path(rel_path)
+    let updated_opt = GraphQueryProvider.update_file(norm_root, norm_rel)?
+    p.entries[idx].last_used = tick_lru(mut p)
+    p.entries[idx].last_mutation_seq += 1u64
+    match updated_opt {
+        .Some(new_graph) => {
+            p.entries[idx].graph = move new_graph
+            true
+        }
+        .None => false
+    }
+}
+
+/// Patch a file inside a slot/worktree overlay without mutating the shared Base graph.
+pub fn GraphPool.notify_slot_file_changed(
+    mut p: GraphPool,
+    base_root: str,
+    slot_root: str,
+    rel_path: str,
+) -> bool needs { GraphQueryProvider } {
+    let norm_base = normalize_rel_path(base_root)
+    let .Some(idx) = find_entry_index(p, norm_base) else {
+        return false
+    }
+    let norm_slot = normalize_rel_path(slot_root)
+    let norm_rel = normalize_rel_path(rel_path)
+    let file_ov = GraphQueryProvider.parse_overlay(norm_slot, norm_rel)
+    match find_overlay_index(p.entries[idx].overlays.view_of(), norm_slot) {
+        .Some(ov_idx) => {
+            p.entries[idx].overlays[ov_idx].dirty_files.insert(norm_rel, move file_ov)
+            p.entries[idx].overlays[ov_idx].dirty_git_files = .None
+            p.entries[idx].overlays[ov_idx].git_diff_cache.clear()
+            p.entries[idx].overlays[ov_idx].last_mutation_seq += 1u64
+        }
+        .None => {
+            let ov = SlotOverlay.new(norm_slot)
+            ov.dirty_files.insert(norm_rel, move file_ov)
+            ov.last_mutation_seq = 1u64
+            p.entries[idx].overlays.push(move ov)
+        }
+    }
+    p.entries[idx].last_used = tick_lru(mut p)
+    true
+}
+
+/// Query git-dirty files for `root` via `GraphQueryProvider`.
+pub fn GraphPool.git_dirty_files(
+    p: GraphPool,
+    root: str,
+) -> Option<Vec<str>> needs { GraphQueryProvider } {
+    GraphQueryProvider.git_dirty_files(normalize_rel_path(root))
+}
+
+/// Query compact git diff for `files` in `root` via `GraphQueryProvider`.
+pub fn GraphPool.git_diff_for_files(
+    p: GraphPool,
+    root: str,
+    files: [str],
+) -> Option<str> needs { GraphQueryProvider } {
+    if files.len() == 0u64 {
+        return .None
+    }
+    let capped: Vec<str> = []
+    let i: u64 = 0u64
+    while i < files.len() && i < 12u64 {
+        capped.push(normalize_rel_path(files[i]))
+        i += 1u64
+    }
+    GraphQueryProvider.git_diff_for_files(normalize_rel_path(root), capped.view_of())
+}
+
+/// Return footprint and incremental-update statistics for all currently resident Base graphs.
+pub fn GraphPool.pool_stats(p: GraphPool) -> Vec<GraphPoolEntryStats> {
+    let out: Vec<GraphPoolEntryStats> = []
+    let i: u64 = 0u64
+    while i < p.entries.len() {
+        let entry = p.entries[i]
+        let s = entry.graph.stats
+        let active_overlays = entry.overlays.len()
+        let overlay_files: u64 = 0u64
+        let j: u64 = 0u64
+        while j < entry.overlays.len() {
+            overlay_files += entry.overlays[j].dirty_files.len()
+            j += 1u64
+        }
+        out.push(GraphPoolEntryStats {
+            root: entry.base_root.clone()
+            files: s.files
+            symbols: s.symbols
+            edges: s.edges
+            approx_ram_bytes: s.approx_ram_bytes
+            last_disk_bytes: s.last_disk_bytes
+            incremental_updates: s.incremental_updates
+            active_overlays: active_overlays
+            overlay_files: overlay_files
+        })
+        i += 1u64
+    }
+    out
+}

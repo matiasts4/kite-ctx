@@ -1,0 +1,336 @@
+namespace kite_ctx.protocol.trace
+
+// GitHub Copilot CLI and VS Code Copilot Chat JSONL trace reader (pure).
+
+/// Resolve the configured MCP server name for tool_name given servers, if any.
+pub fn mcp_server_of(tool_name: str, servers: Vec<str>) -> Option<str> {
+    let trimmed = tool_name.trim()
+    if canonicalize_tool_name(trimmed) is .Mcp(server) {
+        if servers.is_empty() {
+            return .Some(server)
+        }
+        let i: u64 = 0u64
+        while i < servers.len() {
+            if std.text.eq_ignore_ascii_case(servers[i], server) {
+                return .Some(server)
+            }
+            i += 1u64
+        }
+    }
+
+    let lower = std.text.ascii_lower_str(trimmed)
+    let si: u64 = 0u64
+    while si < servers.len() {
+        let s_lower = std.text.ascii_lower_str(servers[si].trim())
+        if !s_lower.is_empty() {
+            if lower.starts_with("${s_lower}__")
+                || lower.starts_with("${s_lower}_")
+                || lower.starts_with("${s_lower}/")
+                || lower.starts_with("${s_lower}:")
+                || lower.starts_with("${s_lower}-")
+            {
+                return .Some(servers[si].clone())
+            }
+        }
+        si += 1u64
+    }
+    .None
+}
+
+/// Parse a Copilot CLI or VS Code Copilot Chat `.jsonl` trace text into a SessionTrace.
+pub fn parse_copilot_session_text(session_id: str, text: str) -> SessionTrace {
+    let trace = SessionTrace.empty(.Copilot, session_id)
+    let pending_by_call_id: Map<str, u64> = Map.new()
+    let usage = TokenUsageBreakdown.empty()
+    let has_usage = false
+    let current_cwd: Option<str> = .None
+
+    let at: u64 = 0u64
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line: view str = text[start..end]
+        let .Some(val) = parse_json_object_line(line) else {
+            continue
+        }
+
+        let event_type = match get_str_view(val, "type") {
+            .Some(s) => std.text.ascii_lower_str(s.to_owned())
+            .None => match get_str_view(val, "event") {
+                .Some(s) => std.text.ascii_lower_str(s.to_owned())
+                .None => ""
+            }
+        }
+        let data = get_value_or(val, "data", val)
+
+        let sid: Option<str> = match get_non_empty_str(data, "sessionId") {
+            .Some(s) => .Some(s)
+            .None => match get_non_empty_str(data, "session_id") {
+                .Some(s) => .Some(s)
+                .None => get_non_empty_str(val, "sessionId")
+            }
+        }
+        if sid is .Some(s) {
+            trace.session_id = s
+        }
+
+        let cwd_opt: Option<str> = match get_str_view(data, "cwd") {
+            .Some(c) => .Some(c.to_owned())
+            .None => match get_str_view(val, "cwd") {
+                .Some(c) => .Some(c.to_owned())
+                .None => .None
+            }
+        }
+        if cwd_opt is .Some(c) {
+            record_cwd(mut trace, mut current_cwd, c)
+        }
+
+        let model: Option<str> = match get_non_empty_str(data, "model") {
+            .Some(s) => .Some(s)
+            .None => get_non_empty_str(val, "model")
+        }
+        if model is .Some(m) {
+            if trace.model is .None {
+                trace.model = .Some(m.clone())
+            }
+            if usage.model is .None {
+                usage.model = .Some(m)
+            }
+        }
+
+        let servers_opt: Option<std.json.Value> = if data.get_view("mcpServers") is .Some(s) {
+            .Some(s.to_owned())
+        } else if data.get_view("tools") is .Some(s) {
+            .Some(s.to_owned())
+        } else {
+            .None
+        }
+        if servers_opt is .Some(servers) {
+            if servers.is_array() {
+                let si: u64 = 0u64
+                while si < servers.len() {
+                    if servers.at_view(si) is .Some(entry) {
+                        if entry.as_str_view() is .Some(name) {
+                            catalog_insert_if_missing(mut trace.tool_catalog, name, "")
+                        } else if get_non_empty_str(entry, "name") is .Some(name) {
+                            let desc = match get_str_view(entry, "description") {
+                                .Some(d) => d.to_owned()
+                                .None => ""
+                            }
+                            trace.tool_catalog.insert(name, desc)
+                        }
+                    }
+                    si += 1u64
+                }
+            }
+        }
+
+        if event_type == "user.message" || event_type == "user_message" {
+            trace.prompts = sat_add_u64(trace.prompts, 1u64)
+            continue
+        }
+
+        if event_type == "tool.execution_start" {
+            let tool_name = match get_non_empty_str(data, "toolName") {
+                .Some(s) => s
+                .None => get_non_empty_str(data, "name") ?? ""
+            }
+            if tool_name.is_empty() {
+                continue
+            }
+            let args = if data.get_view("arguments") is .Some(a) {
+                a.to_owned()
+            } else {
+                get_value_or_null(data, "input")
+            }
+            let call = NormalizedToolCall {
+                name: tool_name.clone()
+                canonical_kind: canonicalize_tool_name(tool_name)
+                args_summary: summarize_args(args, 240u64)
+                command: extract_command_from_args(args)
+                file_paths: extract_file_paths_from_args(args)
+                output_text: .None
+                exit_code: .None
+                is_error: false
+                cwd: current_cwd.clone()
+            }
+            let idx = trace.tool_calls.len()
+            trace.tool_calls.push(move call)
+            let cid: Option<str> = match get_str_view(data, "toolCallId") {
+                .Some(s) => .Some(s.to_owned())
+                .None => match get_str_view(data, "callId") {
+                    .Some(s) => .Some(s.to_owned())
+                    .None => match get_str_view(data, "id") {
+                        .Some(s) => .Some(s.to_owned())
+                        .None => .None
+                    }
+                }
+            }
+            if cid is .Some(c) {
+                pending_by_call_id.insert(c, idx)
+            }
+            continue
+        }
+
+        if event_type == "tool.execution_complete" {
+            let cid: Option<str> = match get_str_view(data, "toolCallId") {
+                .Some(s) => .Some(s.to_owned())
+                .None => match get_str_view(data, "callId") {
+                    .Some(s) => .Some(s.to_owned())
+                    .None => match get_str_view(data, "id") {
+                        .Some(s) => .Some(s.to_owned())
+                        .None => .None
+                    }
+                }
+            }
+            let .Some(c) = cid else {
+                continue
+            }
+            let .Some(idx_view) = pending_by_call_id.get_view_str(c) else {
+                continue
+            }
+            let idx = idx_view
+            if idx >= trace.tool_calls.len() {
+                continue
+            }
+            let output = extract_copilot_output(data)
+            let success_false = match data.get_view("success") {
+                .Some(v) => match v.as_bool() {
+                    .Some(b) => !b
+                    .None => false
+                }
+                .None => false
+            }
+            let explicit_exit: Option<i64> = match data.get_view("exitCode") {
+                .Some(v) => v.as_i64()
+                .None => match data.get_view("exit_code") {
+                    .Some(v) => v.as_i64()
+                    .None => .None
+                }
+            }
+            let parsed_exit: Option<i64> = match explicit_exit {
+                .Some(ec) => .Some(ec)
+                .None => match output {
+                    .Some(t) => extract_exit_code_from_text(t)
+                    .None => .None
+                }
+            }
+            let has_err = match data.get_view("error") {
+                .Some(e) => !e.is_null()
+                .None => false
+            }
+            let nonzero = match parsed_exit {
+                .Some(ec) => ec != 0i64
+                .None => false
+            }
+
+            trace.tool_calls[idx].output_text = output
+            trace.tool_calls[idx].exit_code = parsed_exit
+            trace.tool_calls[idx].is_error = success_false || has_err || nonzero
+            continue
+        }
+
+        if event_type == "assistant.usage" || event_type == "session.usage" || event_type == "usage" {
+            if extract_copilot_usage(data) is .Some(u) {
+                usage.merge(u)
+                has_usage = true
+            }
+            continue
+        }
+
+        if data.get_view("usage") is .Some(uv) {
+            if extract_copilot_usage(uv) is .Some(u) {
+                usage.merge(u)
+                has_usage = true
+            }
+        }
+    }
+
+    if has_usage {
+        trace.usage = .Some(usage)
+    }
+    trace
+}
+
+fn extract_copilot_output(data: std.json.Value) -> Option<str> {
+    if data.get_view("result") is .Some(r) {
+        let content: Option<std.json.Value> = match r.get_view("content") {
+            .Some(c) => .Some(c.to_owned())
+            .None => match r.get_view("detailedContent") {
+                .Some(c) => .Some(c.to_owned())
+                .None => .None
+            }
+        }
+        if content is .Some(c) {
+            if value_to_output_str(c) is .Some(s) {
+                return .Some(s)
+            }
+        }
+    }
+    let keys: Vec<str> = ["output", "error", "message"]
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if data.get_view(keys[i]) is .Some(v) {
+            if value_to_output_str(v) is .Some(s) {
+                return .Some(s)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn extract_copilot_usage(obj: std.json.Value) -> Option<TokenUsageBreakdown> {
+    if !obj.is_object() {
+        return .None
+    }
+    let input_tokens = match obj.get_view("inputTokens") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => match obj.get_view("input_tokens") {
+            .Some(v) => v.as_u64() ?? 0u64
+            .None => 0u64
+        }
+    }
+    let cache_read_input_tokens = match obj.get_view("cacheReadTokens") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => match obj.get_view("cache_read_tokens") {
+            .Some(v) => v.as_u64() ?? 0u64
+            .None => match obj.get_view("cache_read_input_tokens") {
+                .Some(v) => v.as_u64() ?? 0u64
+                .None => 0u64
+            }
+        }
+    }
+    let cache_creation_5m_input_tokens = match obj.get_view("cacheWriteTokens") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => match obj.get_view("cache_creation_input_tokens") {
+            .Some(v) => v.as_u64() ?? 0u64
+            .None => 0u64
+        }
+    }
+    let output_tokens = match obj.get_view("outputTokens") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => match obj.get_view("output_tokens") {
+            .Some(v) => v.as_u64() ?? 0u64
+            .None => 0u64
+        }
+    }
+
+    if input_tokens == 0u64
+        && cache_read_input_tokens == 0u64
+        && cache_creation_5m_input_tokens == 0u64
+        && output_tokens == 0u64
+    {
+        return .None
+    }
+
+    .Some(TokenUsageBreakdown {
+        input_tokens
+        cache_read_input_tokens
+        cache_creation_5m_input_tokens
+        cache_creation_1h_input_tokens: 0u64
+        output_tokens
+        requests: 1u64
+        model: get_non_empty_str(obj, "model")
+    })
+}

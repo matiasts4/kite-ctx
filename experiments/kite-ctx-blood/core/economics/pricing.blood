@@ -1,0 +1,334 @@
+namespace kite_ctx.core.economics
+
+// Unified provider/model pricing and cache-weighted USD economics for `kite-ctx`.
+// Pure mirror of `pricing.rs` and the pure parts of `browser_cost.rs`
+// (rusqlite lookup helpers live in Wave 2 `kite_ctx.store`).
+
+/// Default fraction of multi-turn context tokens served from provider prompt cache (`80%`),
+/// used when computing realistic cache-weighted USD savings alongside uncached gross USD.
+pub const DEFAULT_CACHED_CONTEXT_SHARE: f64 = 0.80
+
+/// Parameterized per-model pricing profile.
+@derive(Eq, Show, std.Json)
+pub struct ModelPricingRow {
+    pub model_pattern: str
+    pub input_usd_per_1m: f64
+    pub cached_input_usd_per_1m: f64
+    pub output_usd_per_1m: f64
+    pub image_tokens_per_shot: u64
+    pub cache_write_5m_usd_per_1m: f64 = 0.0
+    pub cache_write_1h_usd_per_1m: f64 = 0.0
+    pub updated_at: i64 = 0i64
+}
+
+priv fn make_profile(
+    model_pattern: str,
+    input_usd_per_1m: f64,
+    cached_input_usd_per_1m: f64,
+    output_usd_per_1m: f64,
+    cache_write_5m_usd_per_1m: f64,
+    cache_write_1h_usd_per_1m: f64,
+    image_tokens_per_shot: u64,
+) -> ModelPricingRow {
+    ModelPricingRow {
+        model_pattern: model_pattern.clone()
+        input_usd_per_1m: input_usd_per_1m
+        cached_input_usd_per_1m: cached_input_usd_per_1m
+        output_usd_per_1m: output_usd_per_1m
+        image_tokens_per_shot: image_tokens_per_shot
+        cache_write_5m_usd_per_1m: cache_write_5m_usd_per_1m
+        cache_write_1h_usd_per_1m: cache_write_1h_usd_per_1m
+        updated_at: 0i64
+    }
+}
+
+/// Built-in baseline pricing profiles used when no user override exists in `model_pricing`.
+pub fn default_pricing_profiles() -> Vec<ModelPricingRow> {
+    let rows: Vec<ModelPricingRow> = []
+    rows.push(make_profile("claude-fable-5", 5.0, 0.125, 25.0, 6.25, 10.0, 1300u64))
+    rows.push(make_profile("claude-mythos-5", 15.0, 0.375, 75.0, 18.75, 30.0, 1600u64))
+    rows.push(make_profile("claude-opus-5-5", 15.0, 0.75, 75.0, 18.75, 30.0, 1600u64))
+    rows.push(make_profile("claude-sonnet-5-5", 3.0, 0.15, 15.0, 3.75, 6.0, 1300u64))
+    rows.push(make_profile("claude-haiku-4.5", 1.0, 0.10, 5.0, 1.25, 2.0, 1000u64))
+    rows.push(make_profile("opus", 15.0, 1.50, 75.0, 18.75, 30.0, 1600u64))
+    rows.push(make_profile("sonnet", 3.0, 0.30, 15.0, 3.75, 6.0, 1300u64))
+    rows.push(make_profile("haiku", 0.80, 0.08, 4.0, 1.0, 1.60, 1000u64))
+    rows.push(make_profile("gemini-4-neon", 2.50, 0.25, 15.0, 0.0, 0.0, 1024u64))
+    rows.push(make_profile("neon", 2.50, 0.25, 15.0, 0.0, 0.0, 1024u64))
+    rows.push(make_profile("gemini-4-hydrogen", 1.25, 0.125, 7.50, 0.0, 0.0, 768u64))
+    rows.push(make_profile("hydrogen", 1.25, 0.125, 7.50, 0.0, 0.0, 768u64))
+    rows.push(make_profile("gemini-4-pro", 2.50, 0.125, 15.0, 0.0, 0.0, 1024u64))
+    rows.push(make_profile("gemini-4-flash", 0.30, 0.015, 2.50, 0.0, 0.0, 768u64))
+    rows.push(make_profile("gemini-4", 1.25, 0.0625, 7.50, 0.0, 0.0, 1024u64))
+    rows.push(make_profile("gemini-pro", 1.25, 0.31, 10.0, 0.0, 0.0, 1024u64))
+    rows.push(make_profile("pro", 1.25, 0.31, 10.0, 0.0, 0.0, 1024u64))
+    rows.push(make_profile("flash", 0.30, 0.075, 2.50, 0.0, 0.0, 768u64))
+    rows.push(make_profile("gpt-6.2", 3.0, 0.15, 18.0, 3.75, 0.0, 1100u64))
+    rows.push(make_profile("gpt-6.1", 2.50, 0.125, 15.0, 3.125, 0.0, 1100u64))
+    rows.push(make_profile("gpt-5.6", 2.50, 0.25, 15.0, 3.125, 0.0, 1100u64))
+    rows.push(make_profile("gpt-5", 2.50, 0.625, 10.0, 0.0, 0.0, 1100u64))
+    rows.push(make_profile("gpt-4o", 2.50, 0.625, 10.0, 0.0, 0.0, 1100u64))
+    rows.push(make_profile("mini", 0.40, 0.10, 1.60, 0.0, 0.0, 768u64))
+    rows.push(make_profile("grok", 3.0, 0.75, 15.0, 0.0, 0.0, 1100u64))
+    rows.push(make_profile("default", 3.0, 0.30, 15.0, 0.0, 0.0, 1300u64))
+    rows
+}
+
+/// Strip router `provider/` prefixes and `:variant` route suffixes from a raw model ID.
+pub fn normalize_model_id(raw: str) -> str {
+    let trimmed: view str = raw.trim_view()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0u64
+    let n = trimmed.len()
+    while i < n {
+        if trimmed.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+        i += 1u64
+    }
+    let start: u64 = match last_slash {
+        .Some(pos) => pos + 1u64
+        .None => 0u64
+    }
+    let without_provider: view str = trimmed[start..n].trim_view()
+    let colon_pos: u64 = without_provider.len()
+    let j: u64 = 0u64
+    let m = without_provider.len()
+    while j < m {
+        if without_provider.byte(j) == 58u8 {
+            colon_pos = j
+            break
+        }
+        j += 1u64
+    }
+    let without_variant: str = without_provider[0u64..colon_pos].trim()
+    std.text.ascii_lower_str(without_variant)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_size_tier_pattern(pat: str) -> bool {
+    pat == "mini" || pat == "nano" || pat == "lite" || pat == "flash" || pat == "haiku"
+}
+
+priv fn pattern_matches_model(normalized: str, pat: str) -> bool {
+    if pat.is_empty() {
+        return false
+    }
+    let n = normalized.len()
+    let plen = pat.len()
+    if plen > n {
+        return false
+    }
+    let offset: u64 = 0u64
+    while offset + plen <= n {
+        let hit: Option<u64> = try {
+            .Some(normalized.find_from(pat, offset)?)
+        } catch {
+            NotFound => .None
+        }
+        let .Some(start) = hit else {
+            return false
+        }
+        let end = start + plen
+        let left_ok = start == 0u64 || !is_ascii_alnum(normalized.byte(start - 1u64))
+        let right_ok = end == n || !is_ascii_alnum(normalized.byte(end))
+        if left_ok && right_ok {
+            return true
+        }
+        offset = start + 1u64
+    }
+    false
+}
+
+/// Resolve the best matching pricing row from `rows` for `model`.
+pub fn resolve_pricing_from_rows(rows: [ModelPricingRow], model: str) -> ModelPricingRow {
+    let normalized = normalize_model_id(model)
+    if !normalized.is_empty() {
+        let i: u64 = 0u64
+        while i < rows.len() {
+            let row = rows[i]
+            if std.text.eq_ignore_ascii_case(row.model_pattern, normalized) {
+                return row.clone()
+            }
+            i += 1u64
+        }
+
+        let best_idx: Option<u64> = .None
+        let best_pat: str = ""
+        let j: u64 = 0u64
+        while j < rows.len() {
+            let row = rows[j]
+            let pat = std.text.ascii_lower_str(row.model_pattern)
+            if pat != "default" && !pat.is_empty() && pattern_matches_model(normalized, pat) {
+                let replace = match best_idx {
+                    .None => true
+                    .Some(_) => {
+                        let p_tier = is_size_tier_pattern(pat)
+                        let c_tier = is_size_tier_pattern(best_pat)
+                        if p_tier && !c_tier {
+                            !best_pat.contains(pat)
+                        } else if !p_tier && c_tier {
+                            pat.contains(best_pat)
+                        } else {
+                            pat.len() > best_pat.len()
+                        }
+                    }
+                }
+                if replace {
+                    best_idx = .Some(j)
+                    best_pat = pat
+                }
+            }
+            j += 1u64
+        }
+        if best_idx is .Some(idx) {
+            return rows[idx].clone()
+        }
+    }
+
+    let k: u64 = 0u64
+    while k < rows.len() {
+        if std.text.eq_ignore_ascii_case(rows[k].model_pattern, "default") {
+            return rows[k].clone()
+        }
+        k += 1u64
+    }
+    make_profile("default", 3.0, 0.30, 15.0, 0.0, 0.0, 1300u64)
+}
+
+/// Compute the effective blended input USD per token for a model profile given `cached_share`
+/// (`0.0` = 100% uncached input, `0.80` = 80% cached + 20% fresh uncached).
+pub fn weighted_input_usd_per_token(row: ModelPricingRow, cached_share: f64) -> f64 {
+    let share = std.f64.clamp(cached_share, 0.0, 1.0)
+    let uncached = std.f64.max(row.input_usd_per_1m, 0.0)
+    let cached = std.f64.min(std.f64.max(row.cached_input_usd_per_1m, 0.0), uncached)
+    ((1.0 - share) * uncached + share * cached) / 1_000_000.0
+}
+
+/// Effective cache-read discount factor (`cached_input / input`, clamped `0.05..=1.0`) derived
+/// directly from the unified pricing profile for a provider/model name.
+pub fn cache_read_factor_for_model(model_or_provider: str) -> f64 {
+    let profiles = default_pricing_profiles()
+    let row = resolve_pricing_from_rows(profiles, model_or_provider)
+    if row.input_usd_per_1m > 0.0 {
+        std.f64.clamp(row.cached_input_usd_per_1m / row.input_usd_per_1m, 0.05, 1.0)
+    } else {
+        0.50
+    }
+}
+
+/// How a model's pricing profile was matched.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PricedBy {
+    Exact
+    Family
+    Fallback
+}
+
+pub fn PricedBy.as_str(p: PricedBy) -> str {
+    match p {
+        .Exact => "exact"
+        .Family => "family"
+        .Fallback => "fallback"
+    }
+}
+
+/// Relative token weights converting each token category into fresh-input-equivalent tokens.
+@derive(Copy, Eq, Show, std.Json)
+pub struct EffectiveTokenWeights {
+    pub input: f64 = 1.0
+    pub cache_read: f64 = 0.10
+    pub cache_write_5m: f64 = 1.0
+    pub cache_write_1h: f64 = 1.0
+    pub output: f64 = 5.0
+}
+
+pub fn EffectiveTokenWeights.default() -> EffectiveTokenWeights {
+    EffectiveTokenWeights {}
+}
+
+priv fn weights_from_row(row: ModelPricingRow) -> EffectiveTokenWeights {
+    let inp = row.input_usd_per_1m
+    if inp <= 0.0 {
+        return EffectiveTokenWeights.default()
+    }
+    let cache_read = std.f64.clamp(row.cached_input_usd_per_1m / inp, 0.0, 1.0)
+    let cache_write_5m = if row.cache_write_5m_usd_per_1m > 0.0 {
+        row.cache_write_5m_usd_per_1m / inp
+    } else {
+        1.0
+    }
+    let cache_write_1h = if row.cache_write_1h_usd_per_1m > 0.0 {
+        row.cache_write_1h_usd_per_1m / inp
+    } else if row.cache_write_5m_usd_per_1m > 0.0 {
+        row.cache_write_5m_usd_per_1m / inp
+    } else {
+        1.0
+    }
+    let output = if row.output_usd_per_1m > 0.0 {
+        row.output_usd_per_1m / inp
+    } else {
+        1.0
+    }
+    EffectiveTokenWeights {
+        input: 1.0
+        cache_read: cache_read
+        cache_write_5m: cache_write_5m
+        cache_write_1h: cache_write_1h
+        output: output
+    }
+}
+
+/// Resolve fresh-input-equivalent token weights and match confidence (`Exact`, `Family`, or `Fallback`).
+pub fn resolve_effective_weights(model: Option<str>) -> (EffectiveTokenWeights, PricedBy) {
+    let profiles = default_pricing_profiles()
+    let norm = match model {
+        .Some(raw) => normalize_model_id(raw)
+        .None => ""
+    }
+    if norm.is_empty() {
+        let row = resolve_pricing_from_rows(profiles, "default")
+        return (weights_from_row(row), .Fallback)
+    }
+
+    if norm != "default" {
+        let i: u64 = 0u64
+        while i < profiles.len() {
+            let p = profiles[i]
+            if std.text.eq_ignore_ascii_case(p.model_pattern, norm) {
+                return (weights_from_row(p), .Exact)
+            }
+            i += 1u64
+        }
+    }
+
+    let matched = resolve_pricing_from_rows(profiles, norm)
+    let priced_by: PricedBy = if std.text.eq_ignore_ascii_case(matched.model_pattern, "default") {
+        .Fallback
+    } else {
+        .Family
+    }
+    (weights_from_row(matched), priced_by)
+}
+
+/// Convert cache-aware token counts into fresh-input-equivalent tokens.
+pub fn effective_tokens_for_weights(
+    input_tokens: u64,
+    cache_read_input_tokens: u64,
+    cache_creation_5m_input_tokens: u64,
+    cache_creation_1h_input_tokens: u64,
+    output_tokens: u64,
+    weights: EffectiveTokenWeights,
+) -> f64 {
+    input_tokens.to_f64() * weights.input
+        + cache_read_input_tokens.to_f64() * weights.cache_read
+        + cache_creation_5m_input_tokens.to_f64() * weights.cache_write_5m
+        + cache_creation_1h_input_tokens.to_f64() * weights.cache_write_1h
+        + output_tokens.to_f64() * weights.output
+}

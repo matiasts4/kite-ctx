@@ -1,0 +1,340 @@
+namespace kite_ctx.core.skills
+
+// Deterministic idle skill curator for lifecycle aging and friction review triage.
+// Pure `caps: []` port of `kite_ctx::skill_curator`: state persistence is abstracted
+// through `service CuratorStateStore` with an in-memory layer for tests.
+
+pub const MS_PER_HOUR: i64 = 3_600_000i64
+pub const MS_PER_DAY: i64 = 86_400_000i64
+pub const CURATOR_STATE_FILE: str = ".curator_state.json"
+
+@derive(Eq, Show, std.Json)
+pub struct CuratorPolicy {
+    pub interval_hours: u64 = 24u64
+    pub stale_after_days: u64 = 30u64
+    pub archive_after_stale_days: u64 = 30u64
+    pub friction_review_threshold: u64 = 3u64
+    pub contradiction_weight: f64 = 5.0
+    pub decay_gamma: f64 = 0.8
+    pub min_firing_rate: f64 = 0.40
+    pub min_exercised_for_gate: u64 = 4u64
+    pub enable_evidence_decay: bool = true
+}
+
+pub fn CuratorPolicy.default() -> CuratorPolicy {
+    CuratorPolicy {}
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CuratorSkillCandidate {
+    pub skill_id: str
+    pub state: str
+    pub pinned: bool = false
+    pub locked: bool = false
+    pub routine_referenced: bool = false
+    pub uses: u64 = 0u64
+    pub last_used_ms: Option<i64> = .None
+    pub created_at_ms: Option<i64> = .None
+    pub last_patched_at_ms: Option<i64> = .None
+    pub friction_count: u64 = 0u64
+    pub fire_num: u64 = 0u64
+    pub fire_den: u64 = 0u64
+    pub confirm_count: u64 = 0u64
+    pub contradict_count: u64 = 0u64
+    pub evidence_score: Option<f64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CuratorTransition {
+    pub skill_id: str
+    pub from_state: str
+    pub to_state: str
+    pub reason: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CuratorReport {
+    pub dry_run: bool
+    pub grace_skipped: bool
+    pub transitions: Vec<CuratorTransition>
+    pub review_candidates: Vec<str>
+    pub kept_count: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CuratorState {
+    pub first_seen_ms: i64
+    pub last_run_ms: Option<i64> = .None
+    pub runs_count: u64 = 0u64
+}
+
+/// Pure persistence contract for `.curator_state.json`.
+pub service CuratorStateStore {
+    fn read_state() -> Option<CuratorState> fails { kite_ctx.core.CtxError }
+    fn write_state(state: CuratorState) fails { kite_ctx.core.CtxError }
+}
+
+pub struct MemCuratorData {
+    pub state: Option<CuratorState> = .None
+}
+
+/// In-memory `CuratorStateStore` layer with isolated per-`provide` state.
+pub layer CuratorStateStore.Memory: CuratorStateStore {
+    let slot: std.sync.Mutex<MemCuratorData> = std.sync.Mutex.new(MemCuratorData {})
+
+    fn read_state() -> Option<CuratorState> fails { kite_ctx.core.CtxError } {
+        slot.with { mut data =>
+            data.state.clone()
+        }
+    }
+
+    fn write_state(state: CuratorState) fails { kite_ctx.core.CtxError } {
+        slot.with { mut data =>
+            data.state = .Some(state.clone())
+        }
+    }
+}
+
+priv fn fmt_2dec(val: f64) -> str {
+    let s = ""
+    std.text.push_f64(mut s, val, 2u8)
+    s
+}
+
+priv fn created_or_patched_ms(candidate: CuratorSkillCandidate) -> Option<i64> {
+    match (candidate.created_at_ms, candidate.last_patched_at_ms) {
+        (.Some(created), .Some(patched)) => {
+            let max_ts = if created >= patched { created } else { patched }
+            .Some(max_ts)
+        }
+        (.Some(created), .None) => .Some(created)
+        (.None, .Some(patched)) => .Some(patched)
+        (.None, .None) => .None
+    }
+}
+
+priv fn evaluate_candidate_transition(
+    candidate: CuratorSkillCandidate,
+    policy: CuratorPolicy,
+    now_ms: i64,
+) -> Option<CuratorTransition> {
+    if candidate.pinned || candidate.locked || candidate.routine_referenced {
+        return .None
+    }
+
+    let state = std.text.ascii_lower_str(candidate.state.trim())
+    if state != "active" && state != "stale" {
+        return .None
+    }
+
+    if policy.enable_evidence_decay {
+        if state == "active" && candidate.fire_den >= policy.min_exercised_for_gate {
+            let firing_rate = candidate.fire_num.to_f64() / candidate.fire_den.to_f64()
+            let neg_score = match candidate.evidence_score {
+                .Some(s) => s < 0.0
+                .None => false
+            }
+            if neg_score || firing_rate < policy.min_firing_rate {
+                let reason = if neg_score {
+                    let s_val = candidate.evidence_score ?? 0.0
+                    let s_fmt = fmt_2dec(s_val)
+                    "Negative evidence score ($s_fmt < 0.0 after ${candidate.fire_den} exercises)"
+                } else {
+                    let r_fmt = fmt_2dec(firing_rate)
+                    let min_fmt = fmt_2dec(policy.min_firing_rate)
+                    "Low firing rate ($r_fmt < $min_fmt after ${candidate.fire_den} exercises)"
+                }
+                return .Some(CuratorTransition {
+                    skill_id: candidate.skill_id.clone()
+                    from_state: "active"
+                    to_state: "stale"
+                    reason: move reason
+                })
+            }
+        } else if state == "stale" && candidate.contradict_count > 0u64 {
+            let neg_score = match candidate.evidence_score {
+                .Some(s) => s < 0.0
+                .None => false
+            }
+            if neg_score {
+                let s_val = candidate.evidence_score ?? 0.0
+                let s_fmt = fmt_2dec(s_val)
+                return .Some(CuratorTransition {
+                    skill_id: candidate.skill_id.clone()
+                    from_state: "stale"
+                    to_state: "archived"
+                    reason: "Contradicted stale skill (${candidate.contradict_count} contradictions, score $s_fmt)"
+                })
+            }
+        }
+    }
+
+    let birth_or_patch = created_or_patched_ms(candidate)
+    let anchor_opt: Option<i64> = if candidate.uses == 0u64 {
+        birth_or_patch
+    } else {
+        match candidate.last_used_ms {
+            .Some(t) => .Some(t)
+            .None => birth_or_patch
+        }
+    }
+    let .Some(anchor_ms) = anchor_opt else { return .None }
+
+    if now_ms < anchor_ms {
+        return .None
+    }
+    let elapsed_ms = now_ms - anchor_ms
+    let elapsed_days = elapsed_ms / MS_PER_DAY
+    let stale_threshold_ms = policy.stale_after_days.to_i64() * MS_PER_DAY
+    let archive_days_total = policy.stale_after_days + policy.archive_after_stale_days
+    let archive_threshold_ms = archive_days_total.to_i64() * MS_PER_DAY
+
+    if state == "active" {
+        if elapsed_ms >= stale_threshold_ms {
+            let reason = if candidate.uses == 0u64 {
+                "Unused skill aged ${elapsed_days}d (>= ${policy.stale_after_days}d threshold)"
+            } else {
+                "Idle for ${elapsed_days}d (>= ${policy.stale_after_days}d threshold)"
+            }
+            return .Some(CuratorTransition {
+                skill_id: candidate.skill_id.clone()
+                from_state: "active"
+                to_state: "stale"
+                reason: move reason
+            })
+        }
+        return .None
+    }
+    if state == "stale" {
+        if elapsed_ms >= archive_threshold_ms {
+            return .Some(CuratorTransition {
+                skill_id: candidate.skill_id.clone()
+                from_state: "stale"
+                to_state: "archived"
+                reason: "Still idle for ${elapsed_days}d (>= ${archive_days_total}d archive threshold)"
+            })
+        }
+        return .None
+    }
+    .None
+}
+
+/// Pure stateless evaluator returning `(report, next_state_to_persist)`.
+pub fn evaluate_skill_curator_stateless(
+    candidates: [CuratorSkillCandidate],
+    policy: CuratorPolicy,
+    now_ms: i64,
+    dry_run: bool,
+    force: bool,
+    existing_state: Option<CuratorState>,
+) -> (CuratorReport, Option<CuratorState>) {
+    let interval_ms = policy.interval_hours.to_i64() * MS_PER_HOUR
+
+    match existing_state {
+        .None => {
+            if !force {
+                let next_state: Option<CuratorState> = if !dry_run {
+                    .Some(CuratorState {
+                        first_seen_ms: now_ms
+                        last_run_ms: .None
+                        runs_count: 0u64
+                    })
+                } else {
+                    .None
+                }
+                let report = CuratorReport {
+                    dry_run: dry_run
+                    grace_skipped: true
+                    transitions: []
+                    review_candidates: []
+                    kept_count: candidates.len()
+                }
+                return (move report, move next_state)
+            }
+        }
+        .Some(st) => {
+            if !force {
+                let anchor = st.last_run_ms ?? st.first_seen_ms
+                if now_ms - anchor < interval_ms {
+                    let report = CuratorReport {
+                        dry_run: dry_run
+                        grace_skipped: true
+                        transitions: []
+                        review_candidates: []
+                        kept_count: candidates.len()
+                    }
+                    return (move report, .None)
+                }
+            }
+        }
+    }
+
+    let transitions: Vec<CuratorTransition> = []
+    let review_candidates: Vec<str> = []
+    let kept_count: u64 = 0u64
+
+    let i: u64 = 0u64
+    let n = candidates.len()
+    while i < n {
+        let candidate = candidates[i]
+        let norm_state = std.text.ascii_lower_str(candidate.state.trim())
+        if norm_state != "archived" && candidate.friction_count >= policy.friction_review_threshold {
+            review_candidates.push(candidate.skill_id.clone())
+        }
+        match evaluate_candidate_transition(candidate, policy, now_ms) {
+            .Some(tr) => transitions.push(move tr)
+            .None => kept_count += 1u64
+        }
+        i += 1u64
+    }
+
+    let next_state: Option<CuratorState> = if !dry_run {
+        match existing_state {
+            .Some(prev) => .Some(CuratorState {
+                first_seen_ms: prev.first_seen_ms
+                last_run_ms: .Some(now_ms)
+                runs_count: prev.runs_count + 1u64
+            })
+            .None => .Some(CuratorState {
+                first_seen_ms: now_ms
+                last_run_ms: .Some(now_ms)
+                runs_count: 1u64
+            })
+        }
+    } else {
+        .None
+    }
+
+    let report = CuratorReport {
+        dry_run: dry_run
+        grace_skipped: false
+        transitions: move transitions
+        review_candidates: move review_candidates
+        kept_count: kept_count
+    }
+    (move report, move next_state)
+}
+
+/// Evaluates skill lifecycle transitions (`active -> stale -> archived`) and high-friction
+/// review candidates against `policy`, enforcing first-run grace and cadence persistence.
+pub fn evaluate_skill_curator(
+    candidates: [CuratorSkillCandidate],
+    policy: CuratorPolicy,
+    now_ms: i64,
+    dry_run: bool,
+    force: bool,
+) -> CuratorReport needs { CuratorStateStore } fails { kite_ctx.core.CtxError } {
+    let existing = CuratorStateStore.read_state()?
+    let result = evaluate_skill_curator_stateless(
+        candidates,
+        policy,
+        now_ms,
+        dry_run,
+        force,
+        existing,
+    )
+    if result.1 is .Some(next_state) {
+        CuratorStateStore.write_state(next_state)?
+    }
+    result.0
+}

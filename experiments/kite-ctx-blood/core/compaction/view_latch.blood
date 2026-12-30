@@ -1,0 +1,204 @@
+namespace kite_ctx.core.compaction
+
+/// Message role taxonomy matching Rust `kite_ctx::fold_engine::FoldRole`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FoldRole {
+    System
+    User
+    Assistant
+    Tool
+}
+
+/// Message content classification matching Rust `kite_ctx::fold_engine::FoldContentType`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FoldContentType {
+    Text
+    ToolCall
+    ToolResult
+    Reasoning
+}
+
+/// Minimal fold message projection matching Rust `kite_ctx::fold_engine::FoldMessage`.
+@derive(Eq, Show, std.Json)
+pub struct FoldMessage {
+    pub id: str
+    pub role: FoldRole
+    pub content_type: FoldContentType
+    pub text: str
+    pub tool_name: Option<str> = .None
+    pub tool_call_id: Option<str> = .None
+}
+
+/// Latched per-reference output state used to keep quiet-turn KV prefixes byte-identical.
+/// Mirrors Rust `kite_ctx::view_latch::ViewLatchEntry`.
+@derive(Eq, Show, std.Json)
+pub struct ViewLatchEntry {
+    pub text: Option<str> = .None
+    pub hidden: bool = false
+}
+
+/// Fold-gated view latch table keyed by stable message reference (`mNNNNN` or raw ID fallback).
+/// Mirrors Rust `kite_ctx::view_latch::ViewLatchState`.
+pub struct ViewLatchState {
+    pub config_digest: str
+    pub entries: Map<str, ViewLatchEntry>
+}
+
+pub fn ViewLatchState.default() -> ViewLatchState {
+    ViewLatchState {
+        config_digest: ""
+        entries: Map.new<str, ViewLatchEntry>()
+    }
+}
+
+/// Compute a deterministic SHA-256 hex digest of the active view-transform configuration.
+/// Mirrors Rust `kite_ctx::view_latch::view_latch_config_digest`.
+pub fn view_latch_config_digest(
+    fold_enabled: bool,
+    ccr_enabled: bool,
+    max_inline_bytes: u64,
+) -> str {
+    let raw = "fold=${fold_enabled};ccr=${ccr_enabled};max_inline_bytes=${max_inline_bytes}"
+    kite_ctx.core.sha256_hex(raw)
+}
+
+/// Replay latched message bytes for already-seen references on quiet turns, latch newly
+/// arriving references from `post_messages`, and release/refresh only when `config_digest`
+/// changes or `reset_view_latches` is called at an explicit fold boundary.
+/// Mirrors Rust `kite_ctx::view_latch::apply_view_latch`.
+pub fn apply_view_latch(
+    pre_messages: [FoldMessage],
+    post_messages: [FoldMessage],
+    ref_by_raw: Map<str, str>,
+    mut state: ViewLatchState,
+    config_digest: str,
+) -> Vec<FoldMessage> {
+    if state.config_digest != config_digest {
+        state.entries = Map.new<str, ViewLatchEntry>()
+        state.config_digest = config_digest.clone()
+    }
+
+    let pre_ids: Set<str> = Set.new<str>()
+    let pi: u64 = 0u64
+    while pi < pre_messages.len() {
+        let _ = pre_ids.insert(pre_messages[pi].id.clone())
+        pi += 1u64
+    }
+
+    let post_by_id: Map<str, u64> = Map.new<str, u64>()
+    let qi: u64 = 0u64
+    while qi < post_messages.len() {
+        post_by_id.insert(post_messages[qi].id.clone(), qi)
+        qi += 1u64
+    }
+
+    // Preserve synthetic prefix messages (e.g. fold summary blocks) introduced before the first pre ID.
+    let synthetic_prefix: Vec<FoldMessage> = []
+    let p_idx: u64 = 0u64
+    while p_idx < post_messages.len() {
+        if pre_ids.contains(post_messages[p_idx].id) {
+            break
+        }
+        synthetic_prefix.push(post_messages[p_idx].clone())
+        p_idx += 1u64
+    }
+
+    // Preserve synthetic messages inserted after each anchor pre ID.
+    let synthetic_after: Map<str, Vec<FoldMessage>> = Map.new<str, Vec<FoldMessage>>()
+    let last_anchor: Option<str> = .None
+    let s_idx = p_idx
+    while s_idx < post_messages.len() {
+        let m = post_messages[s_idx]
+        if pre_ids.contains(m.id) {
+            last_anchor = .Some(m.id.clone())
+        } else if last_anchor is .Some(anchor) {
+            if synthetic_after.get_view_str(anchor) is .Some(existing) {
+                let updated: Vec<FoldMessage> = existing.to_owned()
+                updated.push(m.clone())
+                synthetic_after.insert(anchor.clone(), move updated)
+            } else {
+                let list: Vec<FoldMessage> = []
+                list.push(m.clone())
+                synthetic_after.insert(anchor.clone(), move list)
+            }
+        }
+        s_idx += 1u64
+    }
+
+    let out: Vec<FoldMessage> = Vec.with_capacity<FoldMessage>(pre_messages.len() + synthetic_prefix.len())
+    let sp: u64 = 0u64
+    while sp < synthetic_prefix.len() {
+        out.push(synthetic_prefix[sp].clone())
+        sp += 1u64
+    }
+
+    let i: u64 = 0u64
+    while i < pre_messages.len() {
+        let pre = pre_messages[i]
+        let key: str = if ref_by_raw.get_view_str(pre.id) is .Some(mapped) {
+            mapped.to_owned()
+        } else {
+            pre.id.clone()
+        }
+
+        if state.entries.get_view_str(key) is .Some(entry) {
+            if !entry.hidden {
+                let replayed_text: str = if entry.text is .Some(latched_text) {
+                    latched_text.clone()
+                } else {
+                    pre.text.clone()
+                }
+                out.push(FoldMessage {
+                    id: pre.id.clone()
+                    role: pre.role
+                    content_type: pre.content_type
+                    text: move replayed_text
+                    tool_name: pre.tool_name.clone()
+                    tool_call_id: pre.tool_call_id.clone()
+                })
+            }
+        } else if post_by_id.get_view_str(pre.id) is .Some(post_pos) {
+            let post = post_messages[post_pos]
+            let rewritten: Option<str> = if post.text != pre.text {
+                .Some(post.text.clone())
+            } else {
+                .None
+            }
+            state.entries.insert(
+                key,
+                ViewLatchEntry {
+                    text: move rewritten
+                    hidden: false
+                },
+            )
+            out.push(post.clone())
+        } else {
+            state.entries.insert(
+                key,
+                ViewLatchEntry {
+                    text: .None
+                    hidden: true
+                },
+            )
+        }
+
+        if synthetic_after.get_view_str(pre.id) is .Some(extras) {
+            let ei: u64 = 0u64
+            while ei < extras.len() {
+                out.push(extras[ei].clone())
+                ei += 1u64
+            }
+        }
+
+        i += 1u64
+    }
+
+    out
+}
+
+/// Clear all latched entries at an explicit fold boundary so the next turn re-latches
+/// against the newly folded view.
+/// Mirrors Rust `kite_ctx::view_latch::reset_view_latches`.
+pub fn reset_view_latches(mut state: ViewLatchState) {
+    state.entries = Map.new<str, ViewLatchEntry>()
+}

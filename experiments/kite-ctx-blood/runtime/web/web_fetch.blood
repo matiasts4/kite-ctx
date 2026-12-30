@@ -1,0 +1,1479 @@
+namespace kite_ctx.runtime.web_fetch
+
+// Lightweight SSRF-hardened HTTP(S) fetcher with WinINET/env proxy parsing,
+// 1-hour disk cache, ETag/304 revalidation, HTML-to-Markdown distillation,
+// and smart structural retrieval modes.
+
+pub const MAX_TEXT_BODY_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+pub const CACHE_TTL_SECS: i64 = 3600i64
+pub const DEFAULT_FETCH_MAX_BYTES: u64 = 8_800u64
+pub const MIN_FETCH_MAX_BYTES: u64 = 500u64
+pub const MAX_FETCH_MAX_BYTES: u64 = 16_384u64
+
+priv const CONNECT_TIMEOUT_MS: u64 = 3_000u64
+priv const TOTAL_TIMEOUT_MS: u64 = 8_000u64
+priv const MAX_REDIRECTS: u64 = 5u64
+priv const DISK_CACHE_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const ENV_ALLOW_CIDRS: str = "KITE_SSRF_ALLOW_CIDRS"
+priv const FETCH_USER_AGENT: str = "kite-ctx/0.3 (smart-web-fetch)"
+
+/// Retrieval mode applied to a fetched and structurally indexed web document.
+@derive(Copy, Eq, Show, std.Json)
+pub enum WebFetchMode {
+    Map
+    Query
+    Section
+    Find
+    Lines
+    Raw
+}
+
+pub fn WebFetchMode.default() -> WebFetchMode {
+    .Map
+}
+
+/// Parse a mode string (`map | query | section | find | lines | raw`).
+pub fn WebFetchMode.parse(s: str) -> Result<WebFetchMode, str> {
+    let lower = std.text.ascii_lower_str(s.trim())
+    match lower {
+        "map" => .Ok(.Map)
+        "query" => .Ok(.Query)
+        "section" => .Ok(.Section)
+        "find" => .Ok(.Find)
+        "lines" => .Ok(.Lines)
+        "raw" => .Ok(.Raw)
+        _ => .Err("unsupported web_fetch mode '$lower' (expected map, query, section, find, lines, or raw)")
+    }
+}
+
+/// SSRF validation policy governing loopback and explicit CIDR allowlists.
+@derive(Copy, Eq, Show)
+pub enum SsrfPolicy {
+    LoopbackOnly
+    Strict
+}
+
+/// Parsed IPv4 or IPv6 address (two `u64` words for allocation-free IPv6 math).
+@derive(Copy, Eq, Show)
+pub enum IpAddr {
+    V4 { a: u8, b: u8, c: u8, d: u8 }
+    V6 { hi: u64, lo: u64 }
+}
+
+pub fn IpAddr.v4_to_u32(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() << 24u32) | (b.to_u32() << 16u32) | (c.to_u32() << 8u32) | d.to_u32()
+}
+
+pub fn IpAddr.is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        .V4 { a, .. } => a == 127u8
+        .V6 { hi, lo } => hi == 0u64 && lo == 1u64
+    }
+}
+
+pub fn IpAddr.is_unspecified(ip: IpAddr) -> bool {
+    match ip {
+        .V4 { a, b, c, d } => a == 0u8 && b == 0u8 && c == 0u8 && d == 0u8
+        .V6 { hi, lo } => hi == 0u64 && lo == 0u64
+    }
+}
+
+priv fn u16_seg(hi: u64, lo: u64, idx: u64) -> u16 {
+    if idx < 4u64 {
+        let shift = (3u64 - idx) * 16u64
+        ((hi >> shift) & 0xFFFFu64).to_u16()
+    } else {
+        let shift = (7u64 - idx) * 16u64
+        ((lo >> shift) & 0xFFFFu64).to_u16()
+    }
+}
+
+priv fn ipv4_u16_pair_to_octets(hi: u16, lo: u16) -> (u8, u8, u8, u8) {
+    (
+        (hi >> 8u16).to_u8(),
+        (hi & 0xFFu16).to_u8(),
+        (lo >> 8u16).to_u8(),
+        (lo & 0xFFu16).to_u8(),
+    )
+}
+
+priv fn parse_dec_u32(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 10u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 4294967295u64 {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn parse_ipv4_octet(s: str) -> Option<u8> {
+    if s.is_empty() || s.len() > 3u64 {
+        return .None
+    }
+    if s.len() > 1u64 && s.byte(0u64) == 48u8 {
+        return .None
+    }
+    let v = match parse_dec_u32(s) {
+        .Some(n) => n
+        .None => return .None
+    }
+    if v > 255u32 {
+        return .None
+    }
+    .Some(v.to_u8())
+}
+
+/// Parse a strict dotted-quad IPv4 address (`a.b.c.d`).
+pub fn parse_ipv4(s: str) -> Option<(u8, u8, u8, u8)> {
+    let parts = s.split(".")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let .Some(a) = parse_ipv4_octet(parts[0u64]) else { return .None }
+    let .Some(b) = parse_ipv4_octet(parts[1u64]) else { return .None }
+    let .Some(c) = parse_ipv4_octet(parts[2u64]) else { return .None }
+    let .Some(d) = parse_ipv4_octet(parts[3u64]) else { return .None }
+    .Some((a, b, c, d))
+}
+
+priv fn parse_hex_u16(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4u64 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let digit: u32 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u32()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u32()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u32()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u32) | digit
+        i += 1u64
+    }
+    .Some(acc.to_u16())
+}
+
+priv fn parse_v6_group_list(raw: str) -> Option<Vec<u16>> {
+    let out: Vec<u16> = []
+    if raw.is_empty() {
+        return .Some(out)
+    }
+    let parts = raw.split(":")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p = parts[i]
+        if p.contains(".") {
+            if i + 1u64 != parts.len() {
+                return .None
+            }
+            let .Some((a, b, c, d)) = parse_ipv4(p) else { return .None }
+            let hi_seg: u16 = (a.to_u16() << 8u16) | b.to_u16()
+            let lo_seg: u16 = (c.to_u16() << 8u16) | d.to_u16()
+            out.push(hi_seg)
+            out.push(lo_seg)
+        } else {
+            let .Some(seg) = parse_hex_u16(p) else { return .None }
+            out.push(seg)
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+/// Parse an IPv6 literal (with optional `::` compression and embedded dotted-quad IPv4).
+pub fn parse_ipv6(s: str) -> Option<(u64, u64)> {
+    if s.is_empty() || s.contains("[") || s.contains("]") {
+        return .None
+    }
+    let segs: Vec<u16> = []
+    let has_dc: Option<u64> = try {
+        .Some(s.find("::")?)
+    } catch {
+        NotFound => .None
+    }
+    match has_dc {
+        .Some(dc_at) => {
+            let left_str: view str = s[0u64..dc_at]
+            let right_start = dc_at + 2u64
+            let right_str: view str = s[right_start..s.len()]
+            if right_str.contains("::") {
+                return .None
+            }
+            let .Some(left) = parse_v6_group_list(left_str.to_owned()) else { return .None }
+            let .Some(right) = parse_v6_group_list(right_str.to_owned()) else { return .None }
+            if left.len() + right.len() >= 8u64 {
+                return .None
+            }
+            let zeros = 8u64 - left.len() - right.len()
+            let i: u64 = 0u64
+            while i < left.len() {
+                segs.push(left[i])
+                i += 1u64
+            }
+            let z: u64 = 0u64
+            while z < zeros {
+                segs.push(0u16)
+                z += 1u64
+            }
+            let j: u64 = 0u64
+            while j < right.len() {
+                segs.push(right[j])
+                j += 1u64
+            }
+        }
+        .None => {
+            let .Some(groups) = parse_v6_group_list(s) else { return .None }
+            if groups.len() != 8u64 {
+                return .None
+            }
+            segs = move groups
+        }
+    }
+    if segs.len() != 8u64 {
+        return .None
+    }
+    let hi: u64 = (segs[0u64].to_u64() << 48u64)
+        | (segs[1u64].to_u64() << 32u64)
+        | (segs[2u64].to_u64() << 16u64)
+        | segs[3u64].to_u64()
+    let lo: u64 = (segs[4u64].to_u64() << 48u64)
+        | (segs[5u64].to_u64() << 32u64)
+        | (segs[6u64].to_u64() << 16u64)
+        | segs[7u64].to_u64()
+    .Some((hi, lo))
+}
+
+/// Parse an IPv4 or IPv6 literal string.
+pub fn parse_ip(s: str) -> Option<IpAddr> {
+    let trimmed = s.trim()
+    if trimmed.contains(":") {
+        let .Some((hi, lo)) = parse_ipv6(trimmed) else { return .None }
+        .Some(.V6 { hi: hi, lo: lo })
+    } else {
+        let .Some((a, b, c, d)) = parse_ipv4(trimmed) else { return .None }
+        .Some(.V4 { a: a, b: b, c: c, d: d })
+    }
+}
+
+/// Parsed IPv4 or IPv6 CIDR block used for explicit SSRF allowlisting under `SsrfPolicy.LoopbackOnly`.
+@derive(Copy, Eq, Show)
+pub enum IpCidr {
+    V4 { network: u32, mask: u32 }
+    V6 { net_hi: u64, net_lo: u64, mask_hi: u64, mask_lo: u64 }
+}
+
+priv fn u64_prefix_mask(bits: u32) -> u64 {
+    if bits == 0u32 {
+        0u64
+    } else if bits >= 64u32 {
+        std.u64.MAX
+    } else {
+        std.u64.MAX << (64u32 - bits)
+    }
+}
+
+/// Parse a CIDR string (`10.0.0.0/8` or `fd00::/8`) or bare IP address.
+pub fn IpCidr.parse(spec: str) -> Result<IpCidr, str> {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        return .Err("empty CIDR entry")
+    }
+    let slash_pos: Option<u64> = try {
+        .Some(trimmed.find("/")?)
+    } catch {
+        NotFound => .None
+    }
+    let addr_part: str = ""
+    let prefix_opt: Option<str> = .None
+    match slash_pos {
+        .Some(at) => {
+            let a_v: view str = trimmed[0u64..at]
+            let p_v: view str = trimmed[(at + 1u64)..trimmed.len()]
+            addr_part = a_v.trim()
+            prefix_opt = .Some(p_v.trim())
+        }
+        .None => {
+            addr_part = trimmed
+        }
+    }
+    let .Some(ip) = parse_ip(addr_part) else {
+        return .Err("invalid CIDR IP '$addr_part'")
+    }
+    match ip {
+        .V4 { a, b, c, d } => {
+            let prefix: u32 = match prefix_opt {
+                .Some(p) => match parse_dec_u32(p) {
+                    .Some(n) => n
+                    .None => return .Err("invalid IPv4 prefix '/$p'")
+                }
+                .None => 32u32
+            }
+            if prefix > 32u32 {
+                return .Err("IPv4 prefix '/$prefix' out of range")
+            }
+            let mask: u32 = if prefix == 0u32 {
+                0u32
+            } else {
+                0xFFFFFFFFu32 << (32u32 - prefix)
+            }
+            let network = IpAddr.v4_to_u32(a, b, c, d) & mask
+            .Ok(.V4 { network: network, mask: mask })
+        }
+        .V6 { hi, lo } => {
+            let prefix: u32 = match prefix_opt {
+                .Some(p) => match parse_dec_u32(p) {
+                    .Some(n) => n
+                    .None => return .Err("invalid IPv6 prefix '/$p'")
+                }
+                .None => 128u32
+            }
+            if prefix > 128u32 {
+                return .Err("IPv6 prefix '/$prefix' out of range")
+            }
+            let mask_hi = u64_prefix_mask(prefix)
+            let mask_lo = if prefix <= 64u32 { 0u64 } else { u64_prefix_mask(prefix - 64u32) }
+            .Ok(.V6 {
+                net_hi: hi & mask_hi
+                net_lo: lo & mask_lo
+                mask_hi: mask_hi
+                mask_lo: mask_lo
+            })
+        }
+    }
+}
+
+/// Return true if `ip` falls inside this CIDR range.
+pub fn IpCidr.contains(cidr: IpCidr, ip: IpAddr) -> bool {
+    match (cidr, ip) {
+        (.V4 { network, mask }, .V4 { a, b, c, d }) => {
+            (IpAddr.v4_to_u32(a, b, c, d) & mask) == network
+        }
+        (.V6 { net_hi, net_lo, mask_hi, mask_lo }, .V6 { hi, lo }) => {
+            (hi & mask_hi) == net_hi && (lo & mask_lo) == net_lo
+        }
+        _ => false
+    }
+}
+
+/// Reject overly broad wildcards and CIDRs overlapping link-local/metadata ranges.
+pub fn validate_allow_cidr(cidr: IpCidr) -> Result<(), str> {
+    match cidr {
+        .V4 { network, mask } => {
+            if mask == 0u32 {
+                return .Err("overly broad CIDR '0.0.0.0/0' is not allowed")
+            }
+            let link_local_net = IpAddr.v4_to_u32(169u8, 254u8, 0u8, 0u8)
+            let link_local_mask = 0xFFFF0000u32
+            let overlap_mask = mask & link_local_mask
+            if (network & overlap_mask) == (link_local_net & overlap_mask) {
+                return .Err("CIDR overlapping link-local/metadata range 169.254.0.0/16 is not allowed")
+            }
+        }
+        .V6 { net_hi, mask_hi, mask_lo, .. } => {
+            if mask_hi == 0u64 && mask_lo == 0u64 {
+                return .Err("overly broad CIDR '::/0' is not allowed")
+            }
+            let link_local_hi: u64 = 0xFE80000000000000u64
+            let link_local_mask_hi: u64 = 0xFFC0000000000000u64
+            let overlap_mask = mask_hi & link_local_mask_hi
+            if (net_hi & overlap_mask) == (link_local_hi & overlap_mask) {
+                return .Err("CIDR overlapping link-local range fe80::/10 is not allowed")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn push_allow_cidrs_from_str(raw: str, mut cidrs: Vec<IpCidr>) -> Result<(), str> {
+    let normalized = raw.replace(";", ",").replace(" ", ",")
+    let parts = normalized.split(",")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let t = parts[i].trim()
+        if !t.is_empty() {
+            let cidr = match IpCidr.parse(t) {
+                .Ok(c) => c
+                .Err(e) => return .Err(e)
+            }
+            match validate_allow_cidr(cidr) {
+                .Ok(_) => cidrs.push(cidr)
+                .Err(e) => return .Err(e)
+            }
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// Pure offline parser for comma/semicolon/space-separated allowlist CIDRs.
+pub fn parse_allow_cidrs_str(raw: str) -> Result<Vec<IpCidr>, str> {
+    let cidrs: Vec<IpCidr> = []
+    match push_allow_cidrs_from_str(raw, mut cidrs) {
+        .Ok(_) => .Ok(cidrs)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Parse allowlist CIDRs from `KITE_SSRF_ALLOW_CIDRS` env var and optional request string.
+pub fn parse_allow_cidrs(req_cidrs: Option<str>) -> Result<Vec<IpCidr>, str> needs { std.sys.Env } {
+    let cidrs: Vec<IpCidr> = []
+    if std.sys.Env.var_non_empty(ENV_ALLOW_CIDRS) is .Some(env_val) {
+        match push_allow_cidrs_from_str(env_val, mut cidrs) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    if req_cidrs is .Some(req_val) {
+        match push_allow_cidrs_from_str(req_val, mut cidrs) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(cidrs)
+}
+
+/// Request payload for `execute_web_fetch_with_cache_dir`.
+@derive(Eq, Show, std.Json)
+pub struct WebFetchRequest {
+    pub url: str
+    pub mode: Option<str> = .None
+    pub query: Option<str> = .None
+    pub section: Option<str> = .None
+    pub find: Option<str> = .None
+    pub lines: Option<str> = .None
+    pub fresh: bool = false
+    pub max_bytes: Option<u64> = .None
+    pub allow_cidrs: Option<str> = .None
+}
+
+pub fn WebFetchRequest.new(move url: str) -> WebFetchRequest {
+    WebFetchRequest { url: move url }
+}
+
+/// Structured result returned by `execute_web_fetch_with_cache_dir`.
+@derive(Eq, Show, std.Json)
+pub struct WebFetchResponse {
+    pub url: str
+    pub final_url: str
+    pub status: u16
+    pub content_type: str
+    pub doc_kind: str
+    pub raw_bytes: u64
+    pub output_bytes: u64
+    pub cache_hit: bool
+    pub not_modified_304: bool
+    pub ccr_hash: Option<str> = .None
+    pub text: str
+}
+
+/// Persisted web document record paired with its precomputed `CachedStructure`.
+@derive(Eq, Show, std.Json)
+pub struct CachedWebRecord {
+    pub url: str
+    pub final_url: str
+    pub status: u16
+    pub content_type: str
+    pub etag: Option<str> = .None
+    pub fetched_at_unix: i64
+    pub raw_bytes: u64
+    pub distilled_text: str
+    pub structure: kite_ctx.core.smart_digest.CachedStructure
+}
+
+/// Proxy settings parsed from env vars or Windows WinINET registry values.
+@derive(Eq, Show)
+pub struct ProxySettings {
+    pub http: Option<str> = .None
+    pub https: Option<str> = .None
+    pub all: Option<str> = .None
+    pub no_proxy: Option<str> = .None
+}
+
+priv fn ensure_http_scheme(addr: str) -> str {
+    if addr.contains("://") {
+        addr.clone()
+    } else {
+        "http://$addr"
+    }
+}
+
+priv fn ensure_socks_or_http_scheme(proto: str, addr: str) -> str {
+    if addr.contains("://") {
+        addr.clone()
+    } else if std.text.eq_ignore_ascii_case(proto, "socks") {
+        "socks5://$addr"
+    } else {
+        "http://$addr"
+    }
+}
+
+/// Parse a Windows WinINET `ProxyServer` value (either `host:port` or `http=h:p;https=h:p;...`).
+pub fn parse_wininet_proxy_server(raw: str) -> (Option<str>, Option<str>, Option<str>) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return (.None, .None, .None)
+    }
+    if !trimmed.contains("=") {
+        return (.None, .None, .Some(ensure_http_scheme(trimmed)))
+    }
+    let http: Option<str> = .None
+    let https: Option<str> = .None
+    let all: Option<str> = .None
+    let parts = trimmed.split(";")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let item = parts[i].trim()
+        if !item.is_empty() {
+            let eq_pos: Option<u64> = try {
+                .Some(item.find("=")?)
+            } catch {
+                NotFound => .None
+            }
+            if eq_pos is .Some(at) {
+                let proto_v: view str = item[0u64..at]
+                let addr_v: view str = item[(at + 1u64)..item.len()]
+                let proto = proto_v.trim()
+                let addr_clean = addr_v.trim()
+                if !addr_clean.is_empty() {
+                    let proto_lower = std.text.ascii_lower_str(proto)
+                    if proto_lower == "http" {
+                        http = .Some(ensure_http_scheme(addr_clean))
+                    } else if proto_lower == "https" {
+                        https = .Some(ensure_http_scheme(addr_clean))
+                    } else if proto_lower == "socks" || proto_lower == "all" {
+                        all = .Some(ensure_socks_or_http_scheme(proto, addr_clean))
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    (http, https, all)
+}
+
+/// Convert Windows WinINET `ProxyOverride` (`*.local;10.*;<local>`) into comma-separated `NO_PROXY`.
+pub fn normalize_wininet_proxy_override(raw: str) -> Option<str> {
+    let items: Vec<str> = []
+    let normalized = raw.replace(";", ",")
+    let parts = normalized.split(",")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let trimmed = parts[i].trim()
+        if !trimmed.is_empty() {
+            if std.text.eq_ignore_ascii_case(trimmed, "<local>") {
+                items.push("localhost")
+                items.push("127.0.0.1")
+                items.push("[::1]")
+            } else {
+                items.push(trimmed)
+            }
+        }
+        i += 1u64
+    }
+    if items.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(items, ","))
+    }
+}
+
+/// Strip brackets, trailing dot, and ASCII-lowercase a URL hostname.
+pub fn clean_url_host(raw_host: str) -> str {
+    let s: view str = raw_host[0u64..raw_host.len()]
+    if s.starts_with("[") {
+        s = s[1u64..s.len()]
+    }
+    if s.ends_with("]") {
+        s = s[0u64..(s.len() - 1u64)]
+    }
+    while s.ends_with(".") {
+        s = s[0u64..(s.len() - 1u64)]
+    }
+    std.text.ascii_lower_str(s.to_owned())
+}
+
+pub fn url_default_port(scheme: str) -> Option<u16> {
+    let lower = std.text.ascii_lower_str(scheme)
+    if lower == "http" {
+        .Some(80u16)
+    } else if lower == "https" {
+        .Some(443u16)
+    } else {
+        .None
+    }
+}
+
+pub fn url_effective_port(url: std.url.Url) -> Option<u16> {
+    match url.port {
+        .Some(p) => .Some(p)
+        .None => url_default_port(url.scheme)
+    }
+}
+
+/// Return true if `url` explicitly targets localhost or a loopback IP literal.
+pub fn is_explicit_loopback_host(url: std.url.Url) -> bool {
+    let clean = clean_url_host(url.host)
+    if clean.is_empty() {
+        return false
+    }
+    if clean == "localhost" || clean.ends_with(".localhost") {
+        return true
+    }
+    match parse_ip(clean) {
+        .Some(ip) => IpAddr.is_loopback(ip)
+        .None => false
+    }
+}
+
+/// Determine initial SSRF policy from URL host before DNS resolution.
+pub fn initial_ssrf_policy(url: std.url.Url) -> SsrfPolicy {
+    if is_explicit_loopback_host(url) {
+        .LoopbackOnly
+    } else {
+        .Strict
+    }
+}
+
+priv fn is_blocked_hostname(host: str, policy: SsrfPolicy) -> bool {
+    if host == "metadata"
+        || host == "metadata.google.internal"
+        || host == "local"
+        || host.ends_with(".local")
+        || host == "internal"
+        || host.ends_with(".internal") {
+        return true
+    }
+    if policy == .Strict && (host == "localhost" || host.ends_with(".localhost")) {
+        return true
+    }
+    false
+}
+
+priv fn cidr_list_allows(ip: IpAddr, allow_cidrs: [IpCidr]) -> bool {
+    let i: u64 = 0u64
+    while i < allow_cidrs.len() {
+        if IpCidr.contains(allow_cidrs[i], ip) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Validate an IPv4 address against SSRF policy and allowlist CIDRs.
+pub fn validate_v4_ssrf(a: u8, b: u8, c: u8, d: u8, policy: SsrfPolicy, allow_cidrs: [IpCidr]) -> Result<(), str> {
+    if a == 127u8 {
+        return match policy {
+            .LoopbackOnly => .Ok(())
+            .Strict => .Err("blocked loopback IPv4 $a.$b.$c.$d under strict policy")
+        }
+    }
+    if a == 0u8 {
+        return .Err("blocked unspecified IPv4 $a.$b.$c.$d")
+    }
+    if a == 169u8 && b == 254u8 {
+        return .Err("blocked link-local / IMDS IPv4 $a.$b.$c.$d")
+    }
+    if a >= 224u8 {
+        return .Err("blocked multicast/reserved IPv4 $a.$b.$c.$d")
+    }
+    if policy == .LoopbackOnly && cidr_list_allows(.V4 { a: a, b: b, c: c, d: d }, allow_cidrs) {
+        return .Ok(())
+    }
+    let is_cgnat = a == 100u8 && (b & 0xC0u8) == 64u8
+    let is_172 = a == 172u8 && b >= 16u8 && b <= 31u8
+    let is_192 = a == 192u8 && b == 168u8
+    let is_198 = a == 198u8 && (b == 18u8 || b == 19u8)
+    if a == 10u8 || is_cgnat || is_172 || is_192 || is_198 {
+        return .Err("blocked private/CGNAT IPv4 $a.$b.$c.$d")
+    }
+    .Ok(())
+}
+
+/// Validate an IPv6 address against SSRF policy, embedded IPv4 transitions, and allowlist CIDRs.
+pub fn validate_v6_ssrf(hi: u64, lo: u64, policy: SsrfPolicy, allow_cidrs: [IpCidr]) -> Result<(), str> {
+    if hi == 0u64 && lo == 1u64 {
+        return match policy {
+            .LoopbackOnly => .Ok(())
+            .Strict => .Err("blocked loopback IPv6 ::1 under strict policy")
+        }
+    }
+    if hi == 0u64 && lo == 0u64 {
+        return .Err("blocked unspecified IPv6 ::")
+    }
+    let s0 = u16_seg(hi, lo, 0u64)
+    let s1 = u16_seg(hi, lo, 1u64)
+    let s2 = u16_seg(hi, lo, 2u64)
+    let s3 = u16_seg(hi, lo, 3u64)
+    let s4 = u16_seg(hi, lo, 4u64)
+    let s5 = u16_seg(hi, lo, 5u64)
+    let s6 = u16_seg(hi, lo, 6u64)
+    let s7 = u16_seg(hi, lo, 7u64)
+
+    // IPv4-mapped IPv6 (`::ffff:a.b.c.d`)
+    if s0 == 0u16 && s1 == 0u16 && s2 == 0u16 && s3 == 0u16 && s4 == 0u16 && s5 == 0xFFFFu16 {
+        let (a, b, c, d) = ipv4_u16_pair_to_octets(s6, s7)
+        return validate_v4_ssrf(a, b, c, d, policy, allow_cidrs)
+    }
+
+    if (s0 >> 8u16) == 0xFFu16 {
+        return .Err("blocked multicast IPv6")
+    }
+    if (s0 & 0xFFC0u16) == 0xFE80u16 {
+        return .Err("blocked link-local IPv6")
+    }
+    if (s0 & 0xFFC0u16) == 0xFEC0u16 {
+        return .Err("blocked site-local IPv6")
+    }
+    if s0 == 0x2001u16 && s1 == 0x0002u16 && s2 == 0u16 {
+        return .Err("blocked benchmarking IPv6")
+    }
+
+    // Embedded IPv4 transition mechanisms (NAT64, 6to4, Teredo, deprecated IPv4-compatible)
+    let is_nat64_wk = s0 == 0x0064u16 && s1 == 0xFF9Bu16 && s2 == 0u16 && s3 == 0u16 && s4 == 0u16 && s5 == 0u16
+    let is_nat64_local = s0 == 0x0064u16 && s1 == 0xFF9Bu16 && s2 == 0x0001u16
+    if is_nat64_wk || is_nat64_local {
+        let (a, b, c, d) = ipv4_u16_pair_to_octets(s6, s7)
+        match validate_v4_ssrf(a, b, c, d, policy, allow_cidrs) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    } else if s0 == 0x2002u16 {
+        let (a, b, c, d) = ipv4_u16_pair_to_octets(s1, s2)
+        match validate_v4_ssrf(a, b, c, d, policy, allow_cidrs) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    } else if s0 == 0x2001u16 && s1 == 0x0000u16 {
+        let (sa, sb, sc, sd) = ipv4_u16_pair_to_octets(s2, s3)
+        match validate_v4_ssrf(sa, sb, sc, sd, policy, allow_cidrs) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+        let inv6: u16 = s6 ^ 0xFFFFu16
+        let inv7: u16 = s7 ^ 0xFFFFu16
+        let (ca, cb, cc, cd) = ipv4_u16_pair_to_octets(inv6, inv7)
+        match validate_v4_ssrf(ca, cb, cc, cd, policy, allow_cidrs) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    } else if s0 == 0u16 && s1 == 0u16 && s2 == 0u16 && s3 == 0u16 && s4 == 0u16 && s5 == 0u16 {
+        let (a, b, c, d) = ipv4_u16_pair_to_octets(s6, s7)
+        match validate_v4_ssrf(a, b, c, d, policy, allow_cidrs) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+
+    if policy == .LoopbackOnly && cidr_list_allows(.V6 { hi: hi, lo: lo }, allow_cidrs) {
+        return .Ok(())
+    }
+    if (s0 & 0xFE00u16) == 0xFC00u16 {
+        return .Err("blocked ULA IPv6")
+    }
+    .Ok(())
+}
+
+/// Validate a parsed `IpAddr` against SSRF guardrails.
+pub fn validate_ip_ssrf(ip: IpAddr, policy: SsrfPolicy, allow_cidrs: [IpCidr]) -> Result<(), str> {
+    match ip {
+        .V4 { a, b, c, d } => validate_v4_ssrf(a, b, c, d, policy, allow_cidrs)
+        .V6 { hi, lo } => validate_v6_ssrf(hi, lo, policy, allow_cidrs)
+    }
+}
+
+/// Pure offline SSRF validation for scheme, hostname, port, and literal IP targets.
+pub fn validate_url_literal_ssrf(url: std.url.Url, policy: SsrfPolicy, allow_cidrs: [IpCidr]) -> Result<(), str> {
+    let scheme = std.text.ascii_lower_str(url.scheme)
+    if scheme != "http" && scheme != "https" {
+        return .Err("blocked non-HTTP(S) scheme '$scheme'")
+    }
+    let clean_host = clean_url_host(url.host)
+    if clean_host.is_empty() {
+        return .Err("URL host is empty")
+    }
+    if is_blocked_hostname(clean_host, policy) {
+        return .Err("blocked SSRF hostname '$clean_host'")
+    }
+    if url_effective_port(url) is .None {
+        return .Err("URL has unknown port")
+    }
+    if parse_ip(clean_host) is .Some(ip) {
+        return validate_ip_ssrf(ip, policy, allow_cidrs)
+    }
+    .Ok(())
+}
+
+/// Full SSRF validation with DNS lookup, failing closed on resolution errors or blocked IPs.
+pub fn validate_url_ssrf(url: std.url.Url, policy: SsrfPolicy, allow_cidrs: [IpCidr]) -> Result<Vec<str>, str> needs { http.HostLookup } {
+    match validate_url_literal_ssrf(url, policy, allow_cidrs) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let clean_host = clean_url_host(url.host)
+    if parse_ip(clean_host) is .Some(_) {
+        let out: Vec<str> = [clean_host]
+        return .Ok(out)
+    }
+    let resolved: Vec<str> = try {
+        http.HostLookup.resolve(clean_host)?
+    } catch {
+        err => return .Err("DNS resolution failed for '$clean_host'")
+    }
+    if resolved.is_empty() {
+        return .Err("DNS resolution returned no addresses for '$clean_host'")
+    }
+    let i: u64 = 0u64
+    while i < resolved.len() {
+        let addr_str = resolved[i]
+        let .Some(ip) = parse_ip(addr_str) else {
+            return .Err("DNS returned invalid IP '$addr_str' for '$clean_host'")
+        }
+        match validate_ip_ssrf(ip, policy, allow_cidrs) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+        i += 1u64
+    }
+    .Ok(resolved)
+}
+
+/// Return true if `url` host matches any entry in a comma/semicolon-separated `NO_PROXY` list.
+pub fn host_matches_no_proxy(url: std.url.Url, no_proxy: Option<str>) -> bool {
+    let .Some(list) = no_proxy else { return false }
+    let host = clean_url_host(url.host)
+    let normalized = list.replace(";", ",")
+    let parts = normalized.split(",")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let entry = std.text.ascii_lower_str(parts[i].trim())
+        if !entry.is_empty() {
+            if entry == "*" {
+                return true
+            }
+            let pattern = match entry.split(":") {
+                ps => if ps.len() > 0u64 { ps[0u64].clone() } else { entry.clone() }
+            }
+            let p_trim: view str = pattern[0u64..pattern.len()]
+            while p_trim.starts_with(".") {
+                p_trim = p_trim[1u64..p_trim.len()]
+            }
+            let pat = p_trim.to_owned()
+            if host == pat || host.ends_with(".$pat") {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Return true if two URLs share scheme, ASCII-lowercased host, and effective port.
+pub fn same_origin(a: std.url.Url, b: std.url.Url) -> bool {
+    std.text.ascii_lower_str(a.scheme) == std.text.ascii_lower_str(b.scheme)
+        && clean_url_host(a.host) == clean_url_host(b.host)
+        && url_effective_port(a) == url_effective_port(b)
+}
+
+/// Extract the `charset=` parameter from an HTTP `Content-Type` header.
+pub fn extract_charset(content_type: str) -> Option<str> {
+    let parts = content_type.split(";")
+    let i: u64 = 1u64
+    while i < parts.len() {
+        let trimmed = parts[i].trim()
+        let eq_pos: Option<u64> = try {
+            .Some(trimmed.find("=")?)
+        } catch {
+            NotFound => .None
+        }
+        if eq_pos is .Some(at) {
+            let k_v: view str = trimmed[0u64..at]
+            let v_v: view str = trimmed[(at + 1u64)..trimmed.len()]
+            if std.text.eq_ignore_ascii_case(k_v.trim(), "charset") {
+                let val: view str = v_v.trim()
+                if (val.starts_with("\"") && val.ends_with("\"")) || (val.starts_with("'") && val.ends_with("'")) {
+                    if val.len() >= 2u64 {
+                        val = val[1u64..(val.len() - 1u64)]
+                    }
+                }
+                return .Some(val.to_owned())
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn decode_utf16_bytes(buf: [u8], little_endian: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(buf.len())
+    let i: u64 = 0u64
+    while i + 1u64 < buf.len() {
+        let unit: u16 = if little_endian {
+            buf[i].to_u16() | (buf[i + 1u64].to_u16() << 8u16)
+        } else {
+            (buf[i].to_u16() << 8u16) | buf[i + 1u64].to_u16()
+        }
+        i += 2u64
+        if unit < 0x80u16 {
+            out.push_byte(unit.to_u8())
+        } else if unit < 0x800u16 {
+            out.push_byte((0xC0u16 | (unit >> 6u16)).to_u8())
+            out.push_byte((0x80u16 | (unit & 0x3Fu16)).to_u8())
+        } else {
+            out.push_byte((0xE0u16 | (unit >> 12u16)).to_u8())
+            out.push_byte((0x80u16 | ((unit >> 6u16) & 0x3Fu16)).to_u8())
+            out.push_byte((0x80u16 | (unit & 0x3Fu16)).to_u8())
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Decode an HTTP response body into UTF-8 text while rejecting binary NUL payloads.
+pub fn decode_text_payload(buf: [u8], _content_type: str) -> Result<str, str> {
+    let has_utf16_le = buf.len() >= 2u64 && buf[0u64] == 0xFFu8 && buf[1u64] == 0xFEu8
+    let has_utf16_be = buf.len() >= 2u64 && buf[0u64] == 0xFEu8 && buf[1u64] == 0xFFu8
+    let has_utf8_bom = buf.len() >= 3u64 && buf[0u64] == 0xEFu8 && buf[1u64] == 0xBBu8 && buf[2u64] == 0xBFu8
+
+    if !has_utf16_le && !has_utf16_be {
+        let sample_len = if buf.len() < 8192u64 { buf.len() } else { 8192u64 }
+        let found = std.bytes.find_byte(buf, 0u64, sample_len, 0u8)
+        if found < sample_len {
+            return .Err("refusing binary payload containing NUL bytes")
+        }
+    }
+
+    if has_utf16_le {
+        return .Ok(decode_utf16_bytes(buf[2u64..buf.len()], true))
+    }
+    if has_utf16_be {
+        return .Ok(decode_utf16_bytes(buf[2u64..buf.len()], false))
+    }
+    if has_utf8_bom {
+        return .Ok(std.text.from_utf8_lossy(buf[3u64..buf.len()]))
+    }
+    .Ok(std.text.from_utf8_lossy(buf))
+}
+
+/// Detect whether a response payload should be converted from HTML to Markdown.
+pub fn is_html_payload(content_type: str, decoded: str) -> bool {
+    let ct = std.text.ascii_lower_str(content_type)
+    if ct.contains("text/html") || ct.contains("application/xhtml+xml") {
+        return true
+    }
+    if ct.contains("json") || ct.contains("markdown") || ct.contains("javascript") {
+        return false
+    }
+    let trimmed = decoded.trim_view()
+    let head = std.text.ascii_lower_str(kite_ctx.core.smart_digest.slice_utf8_prefix(trimmed.to_owned(), 256u64).to_owned())
+    head.starts_with("<!doctype html") || head.starts_with("<html")
+}
+
+/// Compute the deterministic SHA-256 cache key for a canonical URL string.
+pub fn cache_key_for_url(url: str) -> str {
+    kite_ctx.core.sha256_hex(url)
+}
+
+/// Resolve effective retrieval mode from explicit request mode or populated selector fields.
+pub fn resolve_request_mode(req: WebFetchRequest) -> Result<WebFetchMode, str> {
+    if req.mode is .Some(m) {
+        return WebFetchMode.parse(m)
+    }
+    if req.query is .Some(q) {
+        if !q.trim().is_empty() {
+            return .Ok(.Query)
+        }
+    }
+    if req.section is .Some(s) {
+        if !s.trim().is_empty() {
+            return .Ok(.Section)
+        }
+    }
+    if req.find is .Some(f) {
+        if !f.trim().is_empty() {
+            return .Ok(.Find)
+        }
+    }
+    if req.lines is .Some(l) {
+        if !l.trim().is_empty() {
+            return .Ok(.Lines)
+        }
+    }
+    .Ok(.Map)
+}
+
+/// Decode, strip HTML boilerplate to Markdown if needed, and build a `CachedWebRecord`.
+pub fn distill_web_payload(
+    url: str
+    final_url: str
+    status: u16
+    content_type: str
+    etag: Option<str>
+    fetched_at_unix: i64
+    body: [u8]
+) -> Result<CachedWebRecord, str> {
+    let decoded = match decode_text_payload(body, content_type) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let is_html = is_html_payload(content_type, decoded)
+    let distilled_text = if is_html {
+        kite_ctx.core.smart_digest.html_to_markdown(decoded)
+    } else {
+        decoded
+    }
+    let kind_hint: Option<str> = if is_html {
+        .Some("markdown")
+    } else {
+        .Some(content_type.clone())
+    }
+    let structure = kite_ctx.core.smart_digest.CachedStructure.build(distilled_text, kind_hint)
+    .Ok(CachedWebRecord {
+        url: url.clone()
+        final_url: final_url.clone()
+        status: status
+        content_type: content_type.clone()
+        etag: etag.clone()
+        fetched_at_unix: fetched_at_unix
+        raw_bytes: body.len()
+        distilled_text: distilled_text
+        structure: structure
+    })
+}
+
+/// Render a cached web record according to the selected `WebFetchMode` and byte budget.
+pub fn render_by_mode(
+    mode: WebFetchMode
+    req: WebFetchRequest
+    record: CachedWebRecord
+    budget: u64
+) -> Result<str, str> {
+    let text = record.distilled_text
+    let structure = record.structure
+    match mode {
+        .Map => .Ok(kite_ctx.core.smart_digest.render_structural_map(text, structure, budget))
+        .Query => {
+            let .Some(q_raw) = req.query else {
+                return .Err("mode 'query' requires a non-empty 'query' parameter")
+            }
+            let q = q_raw.trim()
+            if q.is_empty() {
+                return .Err("mode 'query' requires a non-empty 'query' parameter")
+            }
+            .Ok(kite_ctx.core.smart_digest.query_bm25(text, structure, q, budget))
+        }
+        .Section => {
+            let .Some(s_raw) = req.section else {
+                return .Err("mode 'section' requires a non-empty 'section' parameter")
+            }
+            let sec = s_raw.trim()
+            if sec.is_empty() {
+                return .Err("mode 'section' requires a non-empty 'section' parameter")
+            }
+            .Ok(kite_ctx.core.smart_digest.extract_section(text, structure, sec, budget))
+        }
+        .Find => {
+            let .Some(f_raw) = req.find else {
+                return .Err("mode 'find' requires a non-empty 'find' parameter")
+            }
+            let pat = f_raw.trim()
+            if pat.is_empty() {
+                return .Err("mode 'find' requires a non-empty 'find' parameter")
+            }
+            .Ok(kite_ctx.core.smart_digest.find_matches(text, structure, pat, budget))
+        }
+        .Lines => {
+            let .Some(l_raw) = req.lines else {
+                return .Err("mode 'lines' requires a non-empty 'lines' parameter")
+            }
+            let range = l_raw.trim()
+            if range.is_empty() {
+                return .Err("mode 'lines' requires a non-empty 'lines' parameter")
+            }
+            kite_ctx.core.smart_digest.slice_lines(text, range, budget)
+        }
+        .Raw => .Ok(kite_ctx.core.smart_digest.truncate_fence_safe(text, budget))
+    }
+}
+
+/// Build a bounded `WebFetchResponse` from a `CachedWebRecord` (offline-safe).
+pub fn build_response(
+    req: WebFetchRequest
+    mode: WebFetchMode
+    max_bytes: u64
+    record: CachedWebRecord
+    cache_hit: bool
+    not_modified_304: bool
+) -> Result<WebFetchResponse, str> {
+    let budget = if max_bytes < 64u64 { 64u64 } else { max_bytes }
+    let rendered = match render_by_mode(mode, req, record, budget) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let final_text = if rendered.len() > max_bytes {
+        kite_ctx.core.smart_digest.truncate_fence_safe(rendered, max_bytes)
+    } else {
+        rendered
+    }
+    .Ok(WebFetchResponse {
+        url: record.url.clone()
+        final_url: record.final_url.clone()
+        status: record.status
+        content_type: record.content_type.clone()
+        doc_kind: kite_ctx.core.smart_digest.DocKind.as_str(record.structure.kind)
+        raw_bytes: record.raw_bytes
+        output_bytes: final_text.len()
+        cache_hit: cache_hit
+        not_modified_304: not_modified_304
+        ccr_hash: .None
+        text: final_text
+    })
+}
+
+/// Resolve a redirect `Location` header relative to `base`.
+pub fn build_redirect_url(base: std.url.Url, location: str) -> Result<std.url.Url, str> {
+    try {
+        .Ok(std.url.Url.resolve(base, location)?)
+    } catch {
+        _ => .Err("invalid redirect Location '$location'")
+    }
+}
+
+priv fn clamp_max_bytes(v: u64) -> u64 {
+    if v < MIN_FETCH_MAX_BYTES {
+        MIN_FETCH_MAX_BYTES
+    } else if v > MAX_FETCH_MAX_BYTES {
+        MAX_FETCH_MAX_BYTES
+    } else {
+        v
+    }
+}
+
+priv fn web_cache_dir(cache_dir: str) -> str {
+    let trimmed = cache_dir.trim_view()
+    if trimmed.ends_with("/") || trimmed.ends_with("\\") {
+        "${trimmed}web"
+    } else {
+        "${trimmed}/web"
+    }
+}
+
+priv fn cache_file_path(cache_dir: str, key: str) -> str {
+    let dir = web_cache_dir(cache_dir)
+    "$dir/$key.json"
+}
+
+/// Load a cached web document from disk (`<cache_dir>/web/<sha256>.json`).
+pub fn load_cached_record(cache_dir: str, key: str) -> Option<CachedWebRecord> needs { std.sys.Fs } {
+    let path = cache_file_path(cache_dir, key)
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => return .None
+    }
+    try {
+        .Some(std.json.decode<CachedWebRecord>(raw)?)
+    } catch {
+        _ => .None
+    }
+}
+
+/// Persist a cached web document atomically to disk and evict oldest entries over `DISK_CACHE_MAX_BYTES`.
+pub fn store_cached_record(cache_dir: str, key: str, record: CachedWebRecord) needs { std.sys.Fs } {
+    let dir = web_cache_dir(cache_dir)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        _ => return
+    }
+    let payload = std.json.encode(record)
+    let final_path = "$dir/$key.json"
+    let tmp_path = "$dir/$key.json.tmp"
+    let bytes = std.bytes.Bytes.with_capacity(payload.len())
+    bytes.push_str(payload)
+    let raw_vec: Vec<u8> = []
+    let bv = bytes.view_of()
+    let bi: u64 = 0u64
+    while bi < bv.len() {
+        raw_vec.push(bv[bi])
+        bi += 1u64
+    }
+    let wrote = try {
+        std.sys.Fs.write(tmp_path, raw_vec)?
+        true
+    } catch {
+        _ => false
+    }
+    if !wrote {
+        return
+    }
+    let renamed = try {
+        std.sys.Fs.rename(tmp_path, final_path)?
+        true
+    } catch {
+        _ => false
+    }
+    if !renamed {
+        try { std.sys.Fs.remove(final_path)? } catch { _ => {} }
+        try { std.sys.Fs.rename(tmp_path, final_path)? } catch { _ => {} }
+    }
+    gc_disk_cache(dir)
+}
+
+priv struct CacheFileMeta {
+    path: str
+    len: u64
+    mtime_ns: i64
+}
+
+/// Evict oldest `.json` entries in `web_dir` when total size exceeds `DISK_CACHE_MAX_BYTES`.
+pub fn gc_disk_cache(web_dir: str) needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(web_dir)?
+    } catch {
+        _ => return
+    }
+    let files: Vec<CacheFileMeta> = []
+    let total_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name
+        if name.ends_with(".json") {
+            let full = "$web_dir/$name"
+            let st_opt: Option<std.sys.Stat> = try {
+                .Some(std.sys.Fs.stat(full)?)
+            } catch {
+                _ => .None
+            }
+            if st_opt is .Some(st) {
+                total_bytes += st.len
+                files.push(CacheFileMeta { path: full, len: st.len, mtime_ns: st.modified.ns })
+            }
+        }
+        i += 1u64
+    }
+    if total_bytes <= DISK_CACHE_MAX_BYTES {
+        return
+    }
+    files.sort_by { a, b =>
+        if a.mtime_ns < b.mtime_ns { .Less } else if a.mtime_ns > b.mtime_ns { .Greater } else { .Equal }
+    }
+    let j: u64 = 0u64
+    while j < files.len() && total_bytes > DISK_CACHE_MAX_BYTES {
+        let f = files[j]
+        let removed = try {
+            std.sys.Fs.remove(f.path)?
+            true
+        } catch {
+            _ => false
+        }
+        if removed {
+            total_bytes = if total_bytes > f.len { total_bytes - f.len } else { 0u64 }
+        }
+        j += 1u64
+    }
+}
+
+pub enum FetchOutcome {
+    NotModified
+    Fetched { record: CachedWebRecord }
+}
+
+priv fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    ts.ns / 1_000_000_000i64
+}
+
+priv fn is_redirect_status(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+priv fn fetch_with_redirects(
+    initial_url: std.url.Url
+    allow_cidrs: [IpCidr]
+    if_none_match: Option<str>
+) -> Result<FetchOutcome, str> needs { http.Client, http.HostLookup, std.sys.Clock } {
+    let current_url = initial_url.clone()
+    let policy = initial_ssrf_policy(current_url)
+    let hop: u64 = 0u64
+
+    while hop <= MAX_REDIRECTS {
+        match validate_url_ssrf(current_url, policy, allow_cidrs) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+
+        let target_href = current_url.href()
+        let req = http.ClientRequest.get(target_href)
+        req = req.with_timeout(http.ClientTimeout {
+            connect_ms: CONNECT_TIMEOUT_MS
+            headers_ms: TOTAL_TIMEOUT_MS
+            total_ms: TOTAL_TIMEOUT_MS
+            idle_ms: TOTAL_TIMEOUT_MS
+        })
+        req = req.with_max_response_bytes(MAX_TEXT_BODY_BYTES)
+        req = try {
+            req.with_header("User-Agent", FETCH_USER_AGENT)?
+        } catch {
+            _ => return .Err("failed setting User-Agent header")
+        }
+        if hop == 0u64 {
+            if if_none_match is .Some(etag) {
+                req = try {
+                    req.with_header("If-None-Match", etag)?
+                } catch {
+                    _ => return .Err("failed setting If-None-Match header")
+                }
+            }
+        }
+
+        let resp = try {
+            http.Client.execute(req)?
+        } catch {
+            err => return .Err("HTTP request failed for '$target_href': ${err.describe()}")
+        }
+        let status = resp.status
+
+        if status == 304u16 && hop == 0u64 && if_none_match is .Some(_) {
+            return .Ok(.NotModified)
+        }
+
+        if is_redirect_status(status) {
+            if hop == MAX_REDIRECTS {
+                return .Err("exceeded maximum of $MAX_REDIRECTS HTTP redirects")
+            }
+            let .Some(loc) = resp.header("Location") else {
+                return .Err("redirect status $status missing Location header")
+            }
+            let next_url = match build_redirect_url(current_url, loc) {
+                .Ok(u) => u
+                .Err(e) => return .Err(e)
+            }
+            if !same_origin(current_url, next_url) {
+                policy = .Strict
+            }
+            current_url = next_url
+            hop += 1u64
+            continue
+        }
+
+        if status < 200u16 || status >= 300u16 {
+            return .Err("HTTP error $status fetching '$target_href'")
+        }
+
+        let content_type = match resp.header("Content-Type") {
+            .Some(ct) => ct
+            .None => "text/plain"
+        }
+        let etag = resp.header("ETag")
+        let body = resp.bytes()
+        if body.len() > MAX_TEXT_BODY_BYTES {
+            return .Err("response body exceeds 2 MiB limit")
+        }
+
+        let record = match distill_web_payload(
+            initial_url.href(),
+            target_href,
+            status,
+            content_type,
+            etag,
+            now_unix_secs(),
+            body,
+        ) {
+            .Ok(r) => r
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(.Fetched { record: record })
+    }
+
+    .Err("redirect loop terminated unexpectedly")
+}
+
+/// Fetch, validate, distill, cache, and render a web URL using an explicit `cache_dir`.
+pub fn execute_web_fetch_with_cache_dir(
+    req: WebFetchRequest
+    cache_dir: str
+) -> Result<WebFetchResponse, str> needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let parsed_url = try {
+        std.url.parse(req.url.trim())?
+    } catch {
+        _ => return .Err("invalid URL '${req.url}'")
+    }
+    let allow_cidrs = match parse_allow_cidrs(req.allow_cidrs) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let mode = match resolve_request_mode(req) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let raw_max = match req.max_bytes {
+        .Some(v) => v
+        .None => DEFAULT_FETCH_MAX_BYTES
+    }
+    let max_bytes = clamp_max_bytes(raw_max)
+
+    let cache_key = cache_key_for_url(parsed_url.href())
+    let now = now_unix_secs()
+
+    let cached_entry: Option<CachedWebRecord> = if !req.fresh {
+        load_cached_record(cache_dir, cache_key)
+    } else {
+        .None
+    }
+
+    if cached_entry is .Some(entry_ref) {
+        let entry = entry_ref.clone()
+        if !kite_ctx.core.smart_digest.CachedStructure.applies_to(entry.structure, entry.distilled_text) {
+            entry.structure = kite_ctx.core.smart_digest.CachedStructure.build(entry.distilled_text, .None)
+        }
+        if (now - entry.fetched_at_unix) < CACHE_TTL_SECS {
+            return build_response(req, mode, max_bytes, entry, true, false)
+        }
+        cached_entry = .Some(entry)
+    }
+
+    let if_none_match: Option<str> = match cached_entry {
+        .Some(e) => e.etag
+        .None => .None
+    }
+
+    let outcome = match fetch_with_redirects(parsed_url, allow_cidrs, if_none_match) {
+        .Ok(o) => o
+        .Err(e) => return .Err(e)
+    }
+
+    match outcome {
+        .NotModified => {
+            let .Some(entry) = cached_entry else {
+                return .Err("unexpected 304 Not Modified without cached entry")
+            }
+            entry.fetched_at_unix = now
+            if !kite_ctx.core.smart_digest.CachedStructure.applies_to(entry.structure, entry.distilled_text) {
+                entry.structure = kite_ctx.core.smart_digest.CachedStructure.build(entry.distilled_text, .None)
+            }
+            store_cached_record(cache_dir, cache_key, entry)
+            build_response(req, mode, max_bytes, entry, true, true)
+        }
+        .Fetched { record } => {
+            store_cached_record(cache_dir, cache_key, record)
+            build_response(req, mode, max_bytes, record, false, false)
+        }
+    }
+}

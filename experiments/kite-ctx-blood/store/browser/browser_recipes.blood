@@ -1,0 +1,672 @@
+namespace kite_ctx.store.browser
+
+pub const DEFAULT_RECIPE_TTL_SECS: i64 = 604800i64
+pub const DEFAULT_STRUCTURE_SIMILARITY_THRESHOLD: f64 = 0.80
+
+/// Locator specification used by deterministic browser action replay steps.
+@derive(Eq, Show, std.Json)
+pub struct LocatorSpec {
+    pub role: str
+    pub name: str
+    pub landmark: Option<str> = .None
+    pub stable_key: Option<str> = .None
+    pub css_fallback: Option<str> = .None
+}
+
+/// Single deterministic action step inside a `BrowserRecipe`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserActionStep {
+    pub step_index: u64
+    pub action: str
+    pub primary_locator: LocatorSpec
+    pub fallback_locators: Vec<LocatorSpec> = []
+    pub value_or_param: Option<str> = .None
+    pub param_slot: Option<str> = .None
+    pub default_value: Option<str> = .None
+    pub expected_landmark_hash: Option<str> = .None
+}
+
+/// Compact recipe descriptor surfaced on `open` / `discover`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserRecipeSummary {
+    pub recipe_key: str
+    pub origin: str
+    pub route_pattern: str
+    pub intent: str
+    pub step_count: u64
+    pub success_count: u64
+    pub last_verified_at: i64
+    pub param_slots: Vec<str> = []
+}
+
+/// Verified multi-step browser interaction recipe keyed by `(origin, route_pattern, intent)`.
+@derive(Eq, Show, std.Json)
+pub struct BrowserRecipe {
+    pub recipe_key: str = ""
+    pub origin: str
+    pub route_pattern: str
+    pub structure_hash: str
+    pub landmark_keys: Vec<str> = []
+    pub intent: str
+    pub steps: Vec<BrowserActionStep> = []
+    pub success_count: u64 = 0u64
+    pub failure_count: u64 = 0u64
+    pub consecutive_failures: u64 = 0u64
+    pub quarantined: bool = false
+    pub last_verified_at: i64 = 0i64
+    pub expires_at: i64 = 0i64
+    pub created_at: i64 = 0i64
+}
+
+/// Outcome returned by `resolve_recipe`.
+@derive(Show, std.Json)
+pub enum RecipeLookupResult {
+    Hit { recipe: BrowserRecipe, similarity: f64 }
+    Quarantined { recipe_key: str, reason: str }
+    StructureMismatch { recipe_key: str, similarity: f64, threshold: f64 }
+    Miss
+}
+
+/// Deterministic key for `(origin, route_pattern, intent)`.
+pub fn make_recipe_key(origin: str, route_pattern: str, intent: str) -> str {
+    let o = std.text.ascii_lower_str(origin.trim())
+    let r = route_pattern.trim()
+    let i = std.text.ascii_lower_str(intent.trim())
+    kite_ctx.core.short_hash("${o}|${r}|${i}")
+}
+
+priv fn is_template_placeholder(val: str) -> bool {
+    let t: view str = val.trim_view()
+    t.starts_with("{{") && t.ends_with("}}") && t.len() > 4u64
+}
+
+/// Returns `true` when the locator targets a credential, password, token, or payment field.
+pub fn is_secret_locator(role: str, name: str) -> bool {
+    let label = std.text.ascii_lower_str(name)
+    let r = std.text.ascii_lower_str(role)
+    r.contains("password")
+        || label.contains("password")
+        || label.contains("passwd")
+        || label.contains("passcode")
+        || label.contains("contraseña")
+        || label.contains("clave")
+        || label.contains("pin")
+        || label.contains("secret")
+        || label.contains("token")
+        || label.contains("api key")
+        || label.contains("api_key")
+        || label.contains("cvv")
+        || label.contains("cvc")
+        || label.contains("cc-number")
+        || label.contains("cc-csc")
+        || label.contains("credit card")
+}
+
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn to_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Derives a normalized snake_case parameter slot name from a control's accessible label/role.
+pub fn derive_param_slot_name(role: str, name: str, idx: u64) -> str {
+    let trimmed: view str = name.trim_view()
+    let buf = std.bytes.Bytes.with_capacity(32u64)
+    let prev_underscore = false
+    let i: u64 = 0u64
+    let n = trimmed.len()
+    while i < n && buf.len() < 28u64 {
+        let b = to_ascii_lower_byte(trimmed.byte(i))
+        if is_ascii_alnum_byte(b) {
+            buf.push_byte(b)
+            prev_underscore = false
+        } else if !prev_underscore && !buf.is_empty() {
+            buf.push_byte(95u8)
+            prev_underscore = true
+        }
+        i += 1u64
+    }
+    let slug = std.bytes.Bytes.into_str(move buf) catch { Malformed => "" }
+    let s: u64 = 0u64
+    let e: u64 = slug.len()
+    while s < e && slug.byte(s) == 95u8 { s += 1u64 }
+    while e > s && slug.byte(e - 1u64) == 95u8 { e -= 1u64 }
+    let clean = slug[s..e].clone()
+    if !clean.is_empty() {
+        return clean
+    }
+    let rbuf = std.bytes.Bytes.with_capacity(role.len())
+    let ri: u64 = 0u64
+    let rn = role.len()
+    while ri < rn {
+        let b = to_ascii_lower_byte(role.byte(ri))
+        if is_ascii_alnum_byte(b) {
+            rbuf.push_byte(b)
+        }
+        ri += 1u64
+    }
+    let role_clean = std.bytes.Bytes.into_str(move rbuf) catch { Malformed => "" }
+    let prefix = if role_clean.is_empty() { "field" } else { role_clean }
+    "${prefix}_${idx}"
+}
+
+priv fn validate_value_not_secret(val: str, is_secret_field: bool, step_index: u64) fails { kite_ctx.core.CtxError } {
+    let trimmed = val.trim()
+    if trimmed.is_empty() || is_template_placeholder(trimmed) {
+        return
+    }
+    if is_secret_field {
+        fail kite_ctx.core.CtxError.InvalidInput {
+            message: "refusing to persist raw secret/password literal in recipe step ${step_index}; use a {{param}} slot"
+        }
+    }
+    if redact_sensitive_browser_text(trimmed) != trimmed {
+        fail kite_ctx.core.CtxError.InvalidInput {
+            message: "refusing to persist sensitive credential/token pattern in recipe step ${step_index}"
+        }
+    }
+}
+
+priv fn validate_steps_no_secrets(steps: [BrowserActionStep]) fails { kite_ctx.core.CtxError } {
+    for step in steps {
+        let secret_field = is_secret_locator(step.primary_locator.role, step.primary_locator.name)
+        if step.value_or_param is .Some(val) {
+            validate_value_not_secret(val, secret_field, step.step_index)?
+        }
+        if step.default_value is .Some(def_val) {
+            validate_value_not_secret(def_val, secret_field, step.step_index)?
+        }
+    }
+}
+
+priv fn strip_query(s: str) -> str {
+    let q = s.find("?") catch {
+        NotFound => s.len()
+    }
+    s[0u64..q]
+}
+
+/// Match a route pattern supporting `:param` segments, `*` wildcards, and trailing `/*` prefix.
+pub fn route_matches(pattern: str, actual: str) -> bool {
+    if pattern == actual {
+        return true
+    }
+    let pat_path = strip_query(pattern)
+    let act_path = strip_query(actual)
+    if pat_path == act_path {
+        return true
+    }
+    if pat_path.ends_with("/*") {
+        let prefix: view str = pat_path[0u64..(pat_path.len() - 2u64)]
+        return act_path == prefix || act_path.starts_with("${prefix}/")
+    }
+    let pat_segs = pat_path.clone().split("/")
+    let act_segs = act_path.clone().split("/")
+    if pat_segs.len() != act_segs.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pat_segs.len() {
+        let p = pat_segs[i]
+        let a = act_segs[i]
+        if p != "*" && !p.starts_with(":") && p != a {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Compute Jaccard similarity between two landmark key lists (`0.0..=1.0`).
+pub fn jaccard_similarity(a: [str], b: [str]) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 0.0
+    }
+    let set_a: Set<str> = Set.new<str>()
+    for item in a {
+        let _ = set_a.insert(item.clone())
+    }
+    let set_b: Set<str> = Set.new<str>()
+    for item in b {
+        let _ = set_b.insert(item.clone())
+    }
+    let inter: u64 = 0u64
+    let items_a = set_a.items_view()
+    for item in items_a {
+        if set_b.contains(item) {
+            inter += 1u64
+        }
+    }
+    let union_size = set_a.len() + set_b.len() - inter
+    if union_size == 0u64 {
+        0.0
+    } else {
+        inter.to_f64() / union_size.to_f64()
+    }
+}
+
+priv fn cell_str_r(row: view bsqlite.OutRow, col: u64) -> str {
+    match row.vals.get_view(col) {
+        .Some(v) => match v.as_str() { .Some(s) => s.clone(), .None => "" }
+        .None => ""
+    }
+}
+
+priv fn cell_i64_r(row: view bsqlite.OutRow, col: u64) -> i64 {
+    match row.vals.get_view(col) {
+        .Some(v) => match v.as_i64() { .Some(n) => n, .None => 0i64 }
+        .None => 0i64
+    }
+}
+
+priv fn i64_to_u64_nn(v: i64) -> u64 {
+    if v < 0i64 { 0u64 } else { v.to_u64() }
+}
+
+priv fn row_to_recipe(row: view bsqlite.OutRow) -> BrowserRecipe {
+    let lm_raw = cell_str_r(row, 4u64)
+    let st_raw = cell_str_r(row, 6u64)
+    let landmark_keys: Vec<str> = std.json.decode<Vec<str>>(lm_raw) catch {
+        _ => []
+    }
+    let steps: Vec<BrowserActionStep> = std.json.decode<Vec<BrowserActionStep>>(st_raw) catch {
+        _ => []
+    }
+    BrowserRecipe {
+        recipe_key: cell_str_r(row, 0u64)
+        origin: cell_str_r(row, 1u64)
+        route_pattern: cell_str_r(row, 2u64)
+        structure_hash: cell_str_r(row, 3u64)
+        landmark_keys: move landmark_keys
+        intent: cell_str_r(row, 5u64)
+        steps: move steps
+        success_count: i64_to_u64_nn(cell_i64_r(row, 7u64))
+        failure_count: i64_to_u64_nn(cell_i64_r(row, 8u64))
+        consecutive_failures: i64_to_u64_nn(cell_i64_r(row, 9u64))
+        quarantined: cell_i64_r(row, 10u64) != 0i64
+        last_verified_at: cell_i64_r(row, 11u64)
+        expires_at: cell_i64_r(row, 12u64)
+        created_at: cell_i64_r(row, 13u64)
+    }
+}
+
+/// Insert or update a verified recipe, rejecting any raw secret/password literals.
+pub fn upsert_recipe(
+    mut db: bsqlite.Database,
+    move recipe: BrowserRecipe,
+) -> BrowserRecipe needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    validate_steps_no_secrets(recipe.steps.view_of())?
+
+    let now = browser_now_unix_secs()
+    let key = if recipe.recipe_key.trim_view().is_empty() {
+        make_recipe_key(recipe.origin, recipe.route_pattern, recipe.intent)
+    } else {
+        recipe.recipe_key.clone()
+    }
+    let created_at = if recipe.created_at == 0i64 { now } else { recipe.created_at }
+    let last_verified_at = if recipe.last_verified_at == 0i64 { now } else { recipe.last_verified_at }
+    let expires_at = if recipe.expires_at == 0i64 { now + DEFAULT_RECIPE_TTL_SECS } else { recipe.expires_at }
+
+    let landmark_keys_json = std.json.encode(recipe.landmark_keys)
+    let steps_json = std.json.encode(recipe.steps)
+    let quarantined_i64: i64 = if recipe.quarantined { 1i64 } else { 0i64 }
+
+    let sql = "INSERT INTO browser_recipes (recipe_key, origin, route_pattern, structure_hash, landmark_keys_json, intent, steps_json, success_count, failure_count, consecutive_failures, quarantined, last_verified_at, expires_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) ON CONFLICT(recipe_key) DO UPDATE SET origin = excluded.origin, route_pattern = excluded.route_pattern, structure_hash = excluded.structure_hash, landmark_keys_json = excluded.landmark_keys_json, intent = excluded.intent, steps_json = excluded.steps_json, success_count = excluded.success_count, failure_count = excluded.failure_count, consecutive_failures = excluded.consecutive_failures, quarantined = excluded.quarantined, last_verified_at = excluded.last_verified_at, expires_at = excluded.expires_at"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(key),
+        bsqlite.OwnedVal.text(recipe.origin),
+        bsqlite.OwnedVal.text(recipe.route_pattern),
+        bsqlite.OwnedVal.text(recipe.structure_hash),
+        bsqlite.OwnedVal.text(landmark_keys_json),
+        bsqlite.OwnedVal.text(recipe.intent),
+        bsqlite.OwnedVal.text(steps_json),
+        bsqlite.OwnedVal.Int(recipe.success_count.to_i64()),
+        bsqlite.OwnedVal.Int(recipe.failure_count.to_i64()),
+        bsqlite.OwnedVal.Int(recipe.consecutive_failures.to_i64()),
+        bsqlite.OwnedVal.Int(quarantined_i64),
+        bsqlite.OwnedVal.Int(last_verified_at),
+        bsqlite.OwnedVal.Int(expires_at),
+        bsqlite.OwnedVal.Int(created_at),
+    ]
+    let _ = db.exec_params(sql, params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+
+    BrowserRecipe {
+        recipe_key: move key
+        origin: move recipe.origin
+        route_pattern: move recipe.route_pattern
+        structure_hash: move recipe.structure_hash
+        landmark_keys: move recipe.landmark_keys
+        intent: move recipe.intent
+        steps: move recipe.steps
+        success_count: recipe.success_count
+        failure_count: recipe.failure_count
+        consecutive_failures: recipe.consecutive_failures
+        quarantined: recipe.quarantined
+        last_verified_at: last_verified_at
+        expires_at: expires_at
+        created_at: created_at
+    }
+}
+
+priv fn get_recipe_row(
+    mut db: bsqlite.Database,
+    recipe_key: str,
+) -> Option<BrowserRecipe> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let sql = "SELECT recipe_key, origin, route_pattern, structure_hash, landmark_keys_json, intent, steps_json, success_count, failure_count, consecutive_failures, quarantined, last_verified_at, expires_at, created_at FROM browser_recipes WHERE recipe_key = ?1"
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(recipe_key)]
+    let rs = db.query_params(sql, params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rs.is_empty() {
+        return .None
+    }
+    .Some(row_to_recipe(rs.rows[0u64]))
+}
+
+/// Resolve a stored recipe for `(origin, route, intent)` gated by structural similarity (`>= 0.80`).
+pub fn resolve_recipe(
+    mut db: bsqlite.Database,
+    origin: str,
+    route: str,
+    intent: str,
+    current_structure_hash: str,
+    current_landmark_keys: [str],
+) -> RecipeLookupResult needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = browser_now_unix_secs()
+    let sql = "SELECT recipe_key, origin, route_pattern, structure_hash, landmark_keys_json, intent, steps_json, success_count, failure_count, consecutive_failures, quarantined, last_verified_at, expires_at, created_at FROM browser_recipes WHERE origin = ?1 AND lower(intent) = lower(?2) AND expires_at > ?3 ORDER BY last_verified_at DESC"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(origin),
+        bsqlite.OwnedVal.text(intent.trim()),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let rs = db.query_params(sql, params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    let found: Option<BrowserRecipe> = .None
+    let r: u64 = 0u64
+    while r < rs.len() {
+        let cand = row_to_recipe(rs.rows[r])
+        if route_matches(cand.route_pattern, route) {
+            found = .Some(move cand)
+            break
+        }
+        r += 1u64
+    }
+    let .Some(recipe) = found else {
+        return .Miss
+    }
+    if recipe.quarantined {
+        return .Quarantined {
+            recipe_key: move recipe.recipe_key
+            reason: "Recipe quarantined after ${recipe.consecutive_failures} consecutive failures"
+        }
+    }
+    let similarity = if current_structure_hash == recipe.structure_hash {
+        1.0
+    } else {
+        jaccard_similarity(recipe.landmark_keys.view_of(), current_landmark_keys)
+    }
+    if similarity >= DEFAULT_STRUCTURE_SIMILARITY_THRESHOLD {
+        .Hit { recipe: move recipe, similarity: similarity }
+    } else {
+        .StructureMismatch {
+            recipe_key: move recipe.recipe_key
+            similarity: similarity
+            threshold: DEFAULT_STRUCTURE_SIMILARITY_THRESHOLD
+        }
+    }
+}
+
+/// Record a successful replay, resetting consecutive failure streak and clearing quarantine.
+pub fn record_recipe_success(
+    mut db: bsqlite.Database,
+    recipe_key: str,
+) needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = browser_now_unix_secs()
+    let sql = "UPDATE browser_recipes SET success_count = success_count + 1, consecutive_failures = 0, quarantined = 0, last_verified_at = ?1 WHERE recipe_key = ?2"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(now),
+        bsqlite.OwnedVal.text(recipe_key),
+    ]
+    let updated = db.exec_params(sql, params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if updated == 0i64 {
+        fail kite_ctx.core.CtxError.NotFound { message: "browser recipe '${recipe_key}' not found" }
+    }
+}
+
+/// Record a replay failure, auto-quarantining on the 2nd consecutive failure.
+/// Returns `true` when the recipe is quarantined.
+pub fn record_recipe_failure(
+    mut db: bsqlite.Database,
+    recipe_key: str,
+) -> bool needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let sel = "SELECT consecutive_failures FROM browser_recipes WHERE recipe_key = ?1"
+    let sel_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(recipe_key)]
+    let rs = db.query_params(sel, sel_params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rs.is_empty() {
+        fail kite_ctx.core.CtxError.NotFound { message: "browser recipe '${recipe_key}' not found" }
+    }
+    let prev_streak = cell_i64_r(rs.rows[0u64], 0u64)
+    let new_streak = prev_streak + 1i64
+    let quarantined = new_streak >= 2i64
+    let q_i64: i64 = if quarantined { 1i64 } else { 0i64 }
+    let upd = "UPDATE browser_recipes SET failure_count = failure_count + 1, consecutive_failures = ?1, quarantined = ?2 WHERE recipe_key = ?3"
+    let upd_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(new_streak),
+        bsqlite.OwnedVal.Int(q_i64),
+        bsqlite.OwnedVal.text(recipe_key),
+    ]
+    let _ = db.exec_params(upd, upd_params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    quarantined
+}
+
+/// Patch a broken step's primary locator (demoting the old primary to fallbacks),
+/// optionally refresh structural hashes, and un-quarantine the recipe.
+pub fn patch_step_and_heal(
+    mut db: bsqlite.Database,
+    recipe_key: str,
+    step_index: u64,
+    move healed_locator: LocatorSpec,
+    new_structure_hash: Option<str>,
+    new_landmark_keys: Option<Vec<str>>,
+) -> BrowserRecipe needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let .Some(recipe) = get_recipe_row(mut db, recipe_key)? else {
+        fail kite_ctx.core.CtxError.NotFound { message: "browser recipe '${recipe_key}' not found" }
+    }
+    let found_step = false
+    let new_steps: Vec<BrowserActionStep> = []
+    for st in recipe.steps {
+        if st.step_index == step_index {
+            found_step = true
+            let fallbacks: Vec<LocatorSpec> = []
+            if st.primary_locator != healed_locator {
+                let already = false
+                for fb in st.fallback_locators {
+                    if fb == st.primary_locator {
+                        already = true
+                        break
+                    }
+                }
+                if !already {
+                    fallbacks.push(st.primary_locator.clone())
+                }
+            }
+            for fb in st.fallback_locators {
+                fallbacks.push(fb.clone())
+            }
+            new_steps.push(BrowserActionStep {
+                step_index: st.step_index
+                action: st.action.clone()
+                primary_locator: healed_locator.clone()
+                fallback_locators: move fallbacks
+                value_or_param: st.value_or_param.clone()
+                param_slot: st.param_slot.clone()
+                default_value: st.default_value.clone()
+                expected_landmark_hash: st.expected_landmark_hash.clone()
+            })
+        } else {
+            new_steps.push(st.clone())
+        }
+    }
+    if !found_step {
+        fail kite_ctx.core.CtxError.InvalidInput {
+            message: "step_index ${step_index} not found in recipe '${recipe_key}'"
+        }
+    }
+    let sh = match new_structure_hash {
+        .Some(s) => s.clone()
+        .None => recipe.structure_hash.clone()
+    }
+    let lm_keys = match new_landmark_keys {
+        .Some(ks) => {
+            let copy: Vec<str> = []
+            for k in ks { copy.push(k.clone()) }
+            move copy
+        }
+        .None => move recipe.landmark_keys
+    }
+    let healed = BrowserRecipe {
+        recipe_key: move recipe.recipe_key
+        origin: move recipe.origin
+        route_pattern: move recipe.route_pattern
+        structure_hash: move sh
+        landmark_keys: move lm_keys
+        intent: move recipe.intent
+        steps: move new_steps
+        success_count: recipe.success_count
+        failure_count: recipe.failure_count
+        consecutive_failures: 0u64
+        quarantined: false
+        last_verified_at: browser_now_unix_secs()
+        expires_at: recipe.expires_at
+        created_at: recipe.created_at
+    }
+    upsert_recipe(mut db, move healed)?
+}
+
+/// Substitute `{{param}}` slots in recipe steps using runtime arguments.
+pub fn substitute_params(
+    steps: [BrowserActionStep],
+    params: Map<str, str>,
+) -> Vec<BrowserActionStep> fails { kite_ctx.core.CtxError } {
+    let out: Vec<BrowserActionStep> = []
+    for step in steps {
+        let new_val: Option<str> = step.value_or_param.clone()
+        if step.param_slot is .Some(slot) {
+            let resolved: Option<str> = match params.get_view_str(slot) {
+                .Some(v) => .Some(v.to_owned())
+                .None => step.default_value.clone()
+            }
+            let .Some(val) = resolved else {
+                fail kite_ctx.core.CtxError.InvalidInput {
+                    message: "missing required recipe parameter '${slot}'"
+                }
+            }
+            new_val = .Some(move val)
+        } else if step.value_or_param is .Some(raw_val) {
+            let replaced = raw_val.clone()
+            let pkeys = params.keys_view()
+            for k in pkeys {
+                let placeholder = "{{${k}}}"
+                if replaced.contains(placeholder) {
+                    if params.get_view_str(k) is .Some(v) {
+                        replaced = replaced.replace(placeholder, v)
+                    }
+                }
+            }
+            if replaced.contains("{{") && replaced.contains("}}") {
+                fail kite_ctx.core.CtxError.InvalidInput {
+                    message: "unresolved template placeholder in step ${step.step_index}: '${replaced}'"
+                }
+            }
+            new_val = .Some(move replaced)
+        }
+        out.push(BrowserActionStep {
+            step_index: step.step_index
+            action: step.action.clone()
+            primary_locator: step.primary_locator.clone()
+            fallback_locators: step.fallback_locators.clone()
+            value_or_param: move new_val
+            param_slot: step.param_slot.clone()
+            default_value: step.default_value.clone()
+            expected_landmark_hash: step.expected_landmark_hash.clone()
+        })
+    }
+    out
+}
+
+/// List all non-expired recipes for a given origin.
+pub fn list_recipes_for_origin(
+    mut db: bsqlite.Database,
+    origin: str,
+) -> Vec<BrowserRecipe> needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = browser_now_unix_secs()
+    let sql = "SELECT recipe_key, origin, route_pattern, structure_hash, landmark_keys_json, intent, steps_json, success_count, failure_count, consecutive_failures, quarantined, last_verified_at, expires_at, created_at FROM browser_recipes WHERE origin = ?1 AND expires_at > ?2 ORDER BY last_verified_at DESC"
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(origin),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let rs = db.query_params(sql, params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    let out: Vec<BrowserRecipe> = []
+    let r: u64 = 0u64
+    while r < rs.len() {
+        out.push(row_to_recipe(rs.rows[r]))
+        r += 1u64
+    }
+    out
+}
+
+/// List active, non-quarantined recipes whose origin and route pattern match `(origin, route)`.
+pub fn list_matching_recipes(
+    mut db: bsqlite.Database,
+    origin: str,
+    route: str,
+) -> Vec<BrowserRecipeSummary> needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let candidates = list_recipes_for_origin(mut db, origin)?
+    let out: Vec<BrowserRecipeSummary> = []
+    for r in candidates {
+        if r.quarantined || !route_matches(r.route_pattern, route) {
+            continue
+        }
+        let param_slots: Vec<str> = []
+        for st in r.steps {
+            if st.param_slot is .Some(slot) {
+                if !slot.trim_view().is_empty() {
+                    let exists = false
+                    for ps in param_slots {
+                        if ps == slot {
+                            exists = true
+                            break
+                        }
+                    }
+                    if !exists {
+                        param_slots.push(slot.clone())
+                    }
+                }
+            }
+        }
+        out.push(BrowserRecipeSummary {
+            recipe_key: r.recipe_key.clone()
+            origin: r.origin.clone()
+            route_pattern: r.route_pattern.clone()
+            intent: r.intent.clone()
+            step_count: r.steps.len()
+            success_count: r.success_count
+            last_verified_at: r.last_verified_at
+            param_slots: move param_slots
+        })
+    }
+    out
+}

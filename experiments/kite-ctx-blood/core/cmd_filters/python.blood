@@ -1,0 +1,282 @@
+namespace kite_ctx.core.cmd_filters
+
+priv fn is_pytest_banner(trimmed: view str, keyword: str) -> bool {
+    trimmed.starts_with("===") && trimmed.ends_with("===") && trimmed.contains(keyword)
+}
+
+/// Filter `pytest` output, dropping passing test rows while preserving failures, errors, and summaries.
+/// Mirrors Rust `kite_ctx::cmd_filters::python::filter_pytest`.
+pub fn filter_pytest(output: str, exit_code: i32) -> Option<(str, str)> {
+    let _ = exit_code
+    let lines = split_lines_owned(output)
+    let kept: Vec<str> = []
+    let in_failures = false
+
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        let t: view str = line.trim_view()
+        if t.contains(" PASSED") && !in_failures {
+            i += 1u64
+            continue
+        }
+        if is_pytest_banner(t, " FAILURES ") || is_pytest_banner(t, " ERRORS ") || t.starts_with("___ ") {
+            in_failures = true
+            kept.push(line.clone())
+            i += 1u64
+            continue
+        }
+        if t.starts_with("===") && t.ends_with("===") && t.contains(" ") {
+            in_failures = false
+            kept.push(line.clone())
+            i += 1u64
+            continue
+        }
+        if in_failures || t.starts_with("E   ") || t.contains(" FAILED") || t.starts_with("FAILED ") || t.contains(" ERROR") || t.starts_with("ERROR ") {
+            kept.push(line.clone())
+        }
+        i += 1u64
+    }
+
+    if kept.is_empty() {
+        return .None
+    }
+    .Some(("pytest", std.text.join(kept, "\n")))
+}
+
+/// Filter `pip` / `pip3` output by dropping `Requirement already satisfied:` noise while preserving errors and summaries.
+pub fn filter_pip(output: str, exit_code: i32) -> Option<(str, str)> {
+    let lines = split_lines_owned(output)
+    let kept: Vec<str> = []
+    let stripped: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        let t: view str = line.trim_view()
+        let lower = std.text.ascii_lower_str(t.to_owned())
+        let is_err = exit_code != 0 || lower.contains("error") || lower.contains("warning") || lower.contains("failed")
+        if is_err || t.starts_with("Successfully ") || t.starts_with("Installing ") || t.starts_with("Uninstalling ") {
+            kept.push(line.clone())
+            i += 1u64
+            continue
+        }
+        if t.starts_with("Requirement already satisfied:") || t.starts_with("Using cached ") {
+            stripped += 1u64
+            i += 1u64
+            continue
+        }
+        if !t.is_empty() {
+            kept.push(line.clone())
+        }
+        i += 1u64
+    }
+
+    if stripped == 0u64 && kept.is_empty() {
+        return .None
+    }
+    if stripped > 0u64 {
+        kept.push("... ($stripped already-satisfied/cached lines omitted)")
+    }
+    .Some(("pip", std.text.join(kept, "\n")))
+}
+
+/// Parse `file:line:rest` lint rows, supporting Windows drive prefixes like `C:\repo\app.py:12:5: E501`.
+priv fn parse_lint_line(s: view str) -> Option<(view str, view str, view str)> {
+    let n = s.len()
+    let prefix = windows_drive_prefix_len(s)
+    let colon1 = std.bytes.find_byte(s, prefix, n, ':')
+    if colon1 == n {
+        return .None
+    }
+    let file: view str = s[0u64..colon1]
+    let after_start = colon1 + 1u64
+    if after_start >= n {
+        return .None
+    }
+    let colon2 = std.bytes.find_byte(s, after_start, n, ':')
+    if colon2 == n {
+        return .None
+    }
+    let line_no: view str = s[after_start..colon2]
+    if file.is_empty() || !all_ascii_digits(line_no) {
+        return .None
+    }
+    .Some((file, line_no, s[colon2 + 1u64..n]))
+}
+
+/// Parse ruff arrow location `file:line:col` or `file:line`.
+priv fn parse_ruff_arrow_loc(loc: view str) -> Option<(view str, view str, Option<view str>)> {
+    let n = loc.len()
+    let prefix = windows_drive_prefix_len(loc)
+    let colon1 = std.bytes.find_byte(loc, prefix, n, ':')
+    if colon1 == n {
+        return .None
+    }
+    let file: view str = loc[0u64..colon1]
+    if file.is_empty() {
+        return .None
+    }
+    let after_start = colon1 + 1u64
+    if after_start >= n {
+        return .None
+    }
+    let colon2 = std.bytes.find_byte(loc, after_start, n, ':')
+    if colon2 < n {
+        let line_no: view str = loc[after_start..colon2]
+        let col: view str = loc[colon2 + 1u64..n]
+        if all_ascii_digits(line_no) && all_ascii_digits(col) {
+            return .Some((file, line_no, .Some(col)))
+        }
+        return .None
+    }
+    let line_only: view str = loc[after_start..n]
+    if all_ascii_digits(line_only) {
+        return .Some((file, line_only, .None))
+    }
+    .None
+}
+
+priv fn is_ruff_frame_line(t: view str) -> bool {
+    if t == "|" || t.starts_with("| ") || t.starts_with("= help:") || t.starts_with("help:") || t.starts_with("= note:") || t.starts_with("note:") {
+        return true
+    }
+    let pipe = std.bytes.find_byte(t, 0u64, t.len(), '|')
+    if pipe < t.len() {
+        let lhs: view str = t[0u64..pipe].trim_view()
+        if all_ascii_digits(lhs) {
+            return true
+        }
+    }
+    false
+}
+
+/// Filter `ruff` and `mypy` lint output, grouping diagnostics by file path in sorted order.
+/// Mirrors Rust `kite_ctx::cmd_filters::python::filter_python_lint`.
+pub fn filter_python_lint(output: str) -> Option<(str, str)> {
+    let lines = split_lines_owned(output)
+    let grouped = Map.new<str, Vec<str>>()
+    let tail: Vec<str> = []
+    let pending_header: Option<str> = .None
+    let in_ruff_frame = false
+
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        let t: view str = line.trim_view()
+        if t.is_empty() {
+            if pending_header is .Some(prev) {
+                tail.push(prev.clone())
+                pending_header = .None
+            }
+            in_ruff_frame = false
+            i += 1u64
+            continue
+        }
+
+        if parse_lint_line(t) is .Some((file, line_no, rest)) {
+            if pending_header is .Some(prev) {
+                tail.push(prev.clone())
+                pending_header = .None
+            }
+            in_ruff_frame = false
+            let rest_trimmed: view str = trim_start_view(rest)
+            let row = "  $line_no:$rest_trimmed"
+            let key = file.to_owned()
+            if grouped.get_view_str(key) is .Some(existing) {
+                let updated: Vec<str> = existing.to_owned()
+                updated.push(move row)
+                grouped.insert(move key, move updated)
+            } else {
+                let rows: Vec<str> = []
+                rows.push(move row)
+                grouped.insert(move key, move rows)
+            }
+            i += 1u64
+            continue
+        }
+
+        if t.starts_with("--> ") {
+            let loc: view str = t[4u64..t.len()].trim_view()
+            if parse_ruff_arrow_loc(loc) is .Some((file, line_no, col_opt)) {
+                let header_opt = pending_header
+                pending_header = .None
+                let entry = match (col_opt, header_opt) {
+                    (.Some(col), .Some(h)) => {
+                        let ht: view str = h.trim_view()
+                        "  $line_no:$col: $ht"
+                    }
+                    (.Some(col), .None) => "  $line_no:$col"
+                    (.None, .Some(h)) => {
+                        let ht: view str = h.trim_view()
+                        "  $line_no: $ht"
+                    }
+                    (.None, .None) => "  $line_no"
+                }
+                let key = file.to_owned()
+                if grouped.get_view_str(key) is .Some(existing) {
+                    let updated: Vec<str> = existing.to_owned()
+                    updated.push(move entry)
+                    grouped.insert(move key, move updated)
+                } else {
+                    let rows: Vec<str> = []
+                    rows.push(move entry)
+                    grouped.insert(move key, move rows)
+                }
+                in_ruff_frame = true
+                i += 1u64
+                continue
+            }
+        }
+
+        if in_ruff_frame && is_ruff_frame_line(t) {
+            i += 1u64
+            continue
+        }
+        in_ruff_frame = false
+        if pending_header is .Some(prev) {
+            tail.push(prev.clone())
+        }
+        pending_header = .Some(line.clone())
+        i += 1u64
+    }
+
+    if pending_header is .Some(last) {
+        tail.push(last.clone())
+    }
+
+    if grouped.len() == 0u64 {
+        return .None
+    }
+
+    let keys: Vec<str> = []
+    let raw_keys = grouped.keys_view()
+    let ki: u64 = 0u64
+    while ki < raw_keys.len() {
+        keys.push(raw_keys[ki].clone())
+        ki += 1u64
+    }
+    keys.sort()
+
+    let out: Vec<str> = []
+    let ok_i: u64 = 0u64
+    while ok_i < keys.len() {
+        let f = keys[ok_i]
+        if grouped.get_view_str(f) is .Some(rows) {
+            let cnt = rows.len()
+            out.push("$f ($cnt):")
+            let ri: u64 = 0u64
+            while ri < cnt {
+                out.push(rows[ri].clone())
+                ri += 1u64
+            }
+        }
+        ok_i += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < tail.len() {
+        out.push(tail[ti].clone())
+        ti += 1u64
+    }
+    .Some(("python_lint", std.text.join(out, "\n")))
+}

@@ -1,0 +1,196 @@
+namespace kite_ctx.protocol.loop_guard
+
+priv const HANGING_MAX_CHARS: u64 = 400u64
+
+priv fn action_intent_cues() -> Vec<str> {
+    [
+        "let me",
+        "i'll",
+        "i\u{2019}ll",
+        "i will",
+        "going to",
+        "running",
+        "checking",
+        "testing",
+        "inspecting",
+        "applying",
+        "updating",
+        "fixing",
+        "building",
+        "verifying",
+        "reading",
+        "searching",
+        "patching",
+        "executing",
+        "looking into",
+        "let's",
+        "let\u{2019}s"
+    ]
+}
+
+priv fn summary_request_cues() -> Vec<str> {
+    [
+        "summarize",
+        "summary",
+        "compaction",
+        "compact",
+        "recap",
+        "tl;dr",
+        "tldr",
+        "resumen",
+        "resumir",
+        "res\u{00fa}meme",
+        "in plain text",
+        "bullet points",
+        "key takeaways",
+        "overview"
+    ]
+}
+
+/// Classification of a degenerate terminal assistant turn.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DegenerateKind {
+    EmptyTerminalTurn
+    MaxOutputExhausted
+    HangingAnnouncement
+}
+
+/// Inputs describing a completed model turn without tool calls.
+@derive(Eq, Show)
+pub struct TerminalTurnOutcome {
+    pub finish_reason: Option<str>
+    pub visible_text: str
+    pub tool_calls: u64
+    pub saw_reasoning: bool
+    pub last_user_text: Option<str>
+}
+
+/// Diagnostic verdict returned when a terminal turn is degenerate.
+@derive(Eq, Show, std.Json)
+pub struct DegenerateVerdict {
+    pub kind: DegenerateKind
+    pub message: str
+}
+
+/// Return `true` when `reason` indicates output-token budget exhaustion.
+pub fn is_max_output_reason(reason: Option<str>) -> bool {
+    let .Some(raw) = reason else {
+        return false
+    }
+    let norm = std.text.ascii_lower_str(raw.trim())
+    norm == "length" || norm == "max_tokens" || norm == "incomplete" || norm == "max_output_tokens"
+}
+
+priv fn count_occurrences(hay: str, needle: str) -> u64 {
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0u64 {
+        return 0u64
+    }
+    while pos < n {
+        let hit = try {
+            hay.find_from(needle, pos)?
+        } catch {
+            NotFound => n
+        }
+        if hit >= n {
+            break
+        }
+        count += 1u64
+        pos = hit + m
+    }
+    count
+}
+
+priv fn count_chars(s: str) -> u64 {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n {
+        let dec = std.text.decode_char(s, at)
+        count += 1u64
+        at += dec.len
+    }
+    count
+}
+
+priv fn contains_any_cue(lower: str, cues: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < cues.len() {
+        if lower.contains(cues[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Return `true` when `text` is a short action announcement ending in `:`, `...`, or ellipsis
+/// with balanced code fences (never tripping on a truncated open code block).
+pub fn ends_with_hanging_announcement(text: str) -> bool {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || count_chars(trimmed) > HANGING_MAX_CHARS {
+        return false
+    }
+    if count_occurrences(trimmed, "```") % 2u64 != 0u64 {
+        return false
+    }
+    if !(trimmed.ends_with(":") || trimmed.ends_with("...") || trimmed.ends_with("\u{2026}")) {
+        return false
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    contains_any_cue(lower, action_intent_cues())
+}
+
+/// Return `true` when the preceding user prompt explicitly asked for a plain-text summary.
+pub fn request_expects_prose_summary(last_user_text: Option<str>) -> bool {
+    let .Some(text) = last_user_text else {
+        return false
+    }
+    let lower = std.text.ascii_lower_str(text)
+    contains_any_cue(lower, summary_request_cues())
+}
+
+/// Evaluate a completed turn for empty, budget-exhausted, or hanging-announcement degeneracy.
+pub fn evaluate_terminal_turn(outcome: TerminalTurnOutcome) -> Option<DegenerateVerdict> {
+    if outcome.tool_calls > 0u64 {
+        return .None
+    }
+
+    let visible_empty = outcome.visible_text.trim().is_empty()
+
+    if is_max_output_reason(outcome.finish_reason) && visible_empty {
+        let message = if outcome.saw_reasoning {
+            "Model exhausted output token budget inside reasoning without emitting visible text."
+        } else {
+            "Model exhausted output token budget without emitting visible text."
+        }
+        return .Some(DegenerateVerdict { kind: .MaxOutputExhausted, message: message })
+    }
+
+    let is_normal_stop = match outcome.finish_reason {
+        .None => true
+        .Some(raw) => {
+            let norm = std.text.ascii_lower_str(raw.trim())
+            norm == "" || norm == "end_turn" || norm == "stop" || norm == "completed"
+        }
+    }
+
+    if is_normal_stop && visible_empty {
+        return .Some(DegenerateVerdict {
+            kind: .EmptyTerminalTurn
+            message: "Model completed turn with zero visible text and zero tool calls."
+        })
+    }
+
+    if !visible_empty && !request_expects_prose_summary(outcome.last_user_text) && ends_with_hanging_announcement(outcome.visible_text) {
+        return .Some(DegenerateVerdict {
+            kind: .HangingAnnouncement
+            message: "Model ended with a short action announcement and zero tool calls."
+        })
+    }
+
+    .None
+}

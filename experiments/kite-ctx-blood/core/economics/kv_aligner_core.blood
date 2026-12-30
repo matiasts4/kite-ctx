@@ -1,0 +1,227 @@
+namespace kite_ctx.core.economics
+
+// Pure KV-cache alignment types, volatile token scanner, and net-cost break-even formula.
+// SQLite-backed prefix tracking (`KvAligner`) lives in Wave 2 `kite_ctx.store`.
+
+/// Category of volatile prompt tokens that can break provider KV prefix caches.
+@derive(Copy, Eq, Show, std.Json)
+pub enum VolatileCategory {
+    Uuid
+    IsoTimestamp
+    RelativeTimestamp
+    JwtToken
+    HexHash
+    DomVolatileAttr
+}
+
+/// Non-mutating warning describing a volatile span found inside a system prompt.
+@derive(Eq, Show, std.Json)
+pub struct VolatileFinding {
+    pub category: VolatileCategory
+    pub start: u64
+    pub end: u64
+    pub matched: str
+    pub suggestion: str
+}
+
+/// Provider-specific prompt caching economics.
+@derive(Eq, Show)
+pub struct CacheEconomics {
+    pub provider: str
+    /// Write multiplier (`1.25` for Anthropic 25% write surcharge, `1.0` for OpenAI/Gemini).
+    pub write_factor: f64
+    /// Read multiplier (`0.10` for 90% discount, `0.50` for 50% discount).
+    pub read_factor: f64
+    /// Provider ephemeral cache TTL in seconds.
+    pub ttl_secs: f64
+}
+
+pub fn CacheEconomics.for_provider(provider: str) -> CacheEconomics {
+    let norm = std.text.ascii_lower_str(provider.trim())
+    if norm == "anthropic" || norm == "claude" || norm == "bedrock" {
+        CacheEconomics {
+            provider: "anthropic"
+            write_factor: 1.25
+            read_factor: cache_read_factor_for_model("sonnet")
+            ttl_secs: 300.0
+        }
+    } else if norm == "openai" || norm == "codex" {
+        CacheEconomics {
+            provider: "openai"
+            write_factor: 1.0
+            read_factor: 0.50
+            ttl_secs: 600.0
+        }
+    } else if norm == "gemini" || norm == "google" || norm == "antigravity" {
+        CacheEconomics {
+            provider: "gemini"
+            write_factor: 1.0
+            read_factor: cache_read_factor_for_model("gemini-4-neon")
+            ttl_secs: 3600.0
+        }
+    } else {
+        CacheEconomics {
+            provider: "generic"
+            write_factor: 1.0
+            read_factor: 0.50
+            ttl_secs: 300.0
+        }
+    }
+}
+
+/// Result of live-zone or sliding-window KV prefix planning.
+@derive(Eq, Show, std.Json)
+pub struct LiveZonePlan {
+    pub session_id: str
+    pub frozen_message_count: u64
+    pub live_start_index: u64
+    pub prefix_hit: bool
+    pub allow_compaction: bool = false
+}
+
+/// Break-even evaluation result for mutating an already-cached historical message slot.
+@derive(Eq, Show, std.Json)
+pub struct NetCostDecision {
+    pub allow_mutation: bool
+    pub benefit: f64
+    pub penalty: f64
+    pub p_alive: f64
+}
+
+priv const UUID_PATTERN: str = "\\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\b"
+priv const ISO_TS_PATTERN: str = "\\b\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:?\\d{2})?\\b"
+priv const RELATIVE_TS_PATTERN: str = "(?i)\\b(?:hace\\s+\\d+\\s*(?:s|seg|segundos?|m|min|minutos?|h|hr|hrs|horas?|d|d[ií]as?)|\\d+\\s*(?:s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)\\s+ago)\\b"
+priv const JWT_PATTERN: str = "\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b"
+priv const HEX_HASH_PATTERN: str = "\\b(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\\b"
+priv const DOM_VOLATILE_ATTR_PATTERN: str = "(?i)(?::r[0-9a-zA-Z]{1,8}:|\\bmui-[0-9a-zA-Z_-]{3,}\\b|\\?t=\\d{10,16}\\b|\\b(?:nonce|csrf[_-]?token|xsrf[_-]?token|_token)\\s*[=:]\\s*[\"']?[A-Za-z0-9+/=_-]{8,}[\"']?)"
+
+priv fn collect_regex_findings(
+    pattern: str,
+    text: str,
+    category: VolatileCategory,
+    suggestion: str,
+    mut out: Vec<VolatileFinding>,
+) {
+    let matcher_opt: Option<regex.Matcher> = try {
+        .Some(regex.Matcher.compile(pattern, .{})?)
+    } catch {
+        regex.Refused { .. } => .None
+    }
+    let .Some(m) = matcher_opt else {
+        return
+    }
+    let pos: u64 = 0u64
+    let n = text.len()
+    while pos <= n {
+        let hit = regex.find_at(m, text, pos)
+        match hit {
+            .Some(span) => {
+                if span.hi > span.lo {
+                    let matched: view str = text[span.lo..span.hi]
+                    out.push(VolatileFinding {
+                        category: category
+                        start: span.lo
+                        end: span.hi
+                        matched: matched.to_owned()
+                        suggestion: suggestion.clone()
+                    })
+                    pos = span.hi
+                } else {
+                    if pos >= n {
+                        break
+                    }
+                    let dec = std.text.decode_char(text, pos)
+                    pos += dec.len
+                }
+            }
+            .None => {
+                break
+            }
+        }
+    }
+}
+
+/// Structural (non-mutating) scanner detecting volatile tokens in a system prompt.
+pub fn scan_volatile_tokens(system_prompt: str) -> Vec<VolatileFinding> {
+    let findings: Vec<VolatileFinding> = []
+    collect_regex_findings(
+        UUID_PATTERN,
+        system_prompt,
+        .Uuid,
+        "Move per-session UUID out of static system prompt prefix into dynamic tail message",
+        mut findings,
+    )
+    collect_regex_findings(
+        ISO_TS_PATTERN,
+        system_prompt,
+        .IsoTimestamp,
+        "Move wall-clock timestamp into trailing user/context turn to preserve prefix KV cache",
+        mut findings,
+    )
+    collect_regex_findings(
+        RELATIVE_TS_PATTERN,
+        system_prompt,
+        .RelativeTimestamp,
+        "Move relative timestamp out of static system prompt prefix into dynamic tail context",
+        mut findings,
+    )
+    collect_regex_findings(
+        JWT_PATTERN,
+        system_prompt,
+        .JwtToken,
+        "Strip ephemeral bearer token from prompt text",
+        mut findings,
+    )
+    collect_regex_findings(
+        HEX_HASH_PATTERN,
+        system_prompt,
+        .HexHash,
+        "Relocate volatile digest out of static system prefix",
+        mut findings,
+    )
+    collect_regex_findings(
+        DOM_VOLATILE_ATTR_PATTERN,
+        system_prompt,
+        .DomVolatileAttr,
+        "Strip ephemeral DOM attribute (CSRF/nonce/React-MUI ID/Vite cache-buster) from cached prefix",
+        mut findings,
+    )
+    findings.sort_by { a, b =>
+        if a.start < b.start {
+            Ordering.Less
+        } else if a.start > b.start {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    findings
+}
+
+/// Net-cost break-even formula:
+/// `delta_t * (w + r * (R - 1)) > p_alive * (w - r) * (S + delta_t)`
+/// where `p_alive = max(0, 1 - idle_secs / ttl_secs)`.
+pub fn evaluate_net_cost(
+    provider: str,
+    delta_tokens: u64,
+    suffix_tokens: u64,
+    remaining_turns: u64,
+    idle_secs: f64,
+) -> NetCostDecision {
+    let econ = CacheEconomics.for_provider(provider)
+    let dt = delta_tokens.to_f64()
+    let s = suffix_tokens.to_f64()
+    let r_turns = if remaining_turns < 1u64 { 1.0 } else { remaining_turns.to_f64() }
+    let idle = std.f64.max(idle_secs, 0.0)
+    let p_alive = std.f64.max(1.0 - (idle / econ.ttl_secs), 0.0)
+
+    let benefit = dt * (econ.write_factor + econ.read_factor * (r_turns - 1.0))
+    let penalty = p_alive * (econ.write_factor - econ.read_factor) * (s + dt)
+
+    NetCostDecision {
+        allow_mutation: benefit > penalty
+        benefit: benefit
+        penalty: penalty
+        p_alive: p_alive
+    }
+}

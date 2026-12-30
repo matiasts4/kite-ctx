@@ -1,0 +1,239 @@
+namespace kite_ctx.protocol.loop_guard
+
+/// How a command's exit code relates to the test runner(s) inside it.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TestExitStatus {
+    /// All test invocations determine the command's exit status directly.
+    Own
+    /// All test invocations have their exit status masked (e.g. `cargo test | tail -n 5` or `|| true`).
+    Hidden
+    /// Some test invocations expose their exit status and others are masked.
+    Mixed
+}
+
+priv enum ChainOp {
+    And
+    Or
+    Pipe
+    Semi
+}
+
+priv struct ChainSegment {
+    pub text: str
+    pub op_after: Option<ChainOp>
+}
+
+priv const VERIFY_PATTERN: str = "(?i)(?:^|\\s|[;&|])(?:cargo\\s+(?:test|nextest(?:\\s+run)?)|(?:npm|pnpm|yarn|bun)\\s+(?:run\\s+)?test(?:\\s|$)|(?:npx|pnpm(?:\\s+exec)?|yarn|bunx)?\\s*(?:vitest|jest|mocha)\\b|(?:npx|pnpm(?:\\s+exec)?|yarn|bunx)?\\s*playwright\\s+test\\b|deno\\s+test\\b|node\\s+.*--test\\b|(?:(?:uv|poetry|conda|pixi)\\s+run(?:\\s+[^\\s;&|]+)*\\s+)?(?:(?:python\\d*(?:\\.\\d+)?|py\\s+-\\d+(?:\\.\\d+)?)\\s+-m\\s+)?(?:pytest|unittest)\\b|(?:(?:uv|poetry|conda|pixi)\\s+run(?:\\s+[^\\s;&|]+)*\\s+)?(?:tox|nox|hatch\\s+test|coverage\\s+run)\\b|(?:(?:python\\d*(?:\\.\\d+)?|py\\s+-\\d+(?:\\.\\d+)?)\\s+)?(?:[^\\s]*[/\\\\])?(?:manage\\.py\\s+test|runtests\\.py)\\b|go\\s+test\\b|dotnet\\s+test\\b|(?:mvn|mvnw|\\./mvnw)\\s+.*\\btest\\b|(?:gradle|gradlew|\\./gradlew)\\s+.*\\btest\\b|ctest\\b|make\\s+(?:test|check)\\b|(?:bundle\\s+exec\\s+)?rspec\\b|(?:bin/|bundle\\s+exec\\s+)?rails\\s+test\\b|(?:vendor/bin/)?phpunit\\b)"
+priv const REJECT_FLAGS_PATTERN: str = "(?i)(?:^|\\s)(?:--help|-h|--version|-V|--collect-only|--list(?:-tests)?)(?:\\s|$)"
+priv const JVM_SKIP_PATTERN: str = "(?i)(?:-DskipTests\\b|-Dmaven\\.test\\.skip=true\\b|-x\\s+test\\b)"
+
+priv fn matches_pattern(pattern: str, text: str) -> bool {
+    match compile_regex_opt(pattern) {
+        .Some(m) => regex.is_match(m, text)
+        .None => false
+    }
+}
+
+priv fn is_verify_segment(seg: str) -> bool {
+    let trimmed = seg.trim()
+    if trimmed.is_empty() || matches_pattern(REJECT_FLAGS_PATTERN, trimmed) {
+        return false
+    }
+    if (trimmed.contains("mvn") || trimmed.contains("gradle")) && matches_pattern(JVM_SKIP_PATTERN, trimmed) {
+        return false
+    }
+    matches_pattern(VERIFY_PATTERN, trimmed)
+}
+
+/// Return `true` if any segment in `cmd` is a test/verification invocation.
+pub fn is_verify_command(cmd: str) -> bool {
+    let stripped = strip_heredocs(cmd)
+    let segs = split_chain_segments(stripped)
+    let i: u64 = 0u64
+    while i < segs.len() {
+        if is_verify_segment(segs[i].text) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Analyze whether test invocations in `cmd` expose their own exit status or have it masked.
+pub fn status_of_tests(cmd: str) -> Option<TestExitStatus> {
+    let stripped = strip_heredocs(cmd)
+    let segs = split_chain_segments(stripped)
+    let own_count: u64 = 0u64
+    let hidden_count: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < segs.len() {
+        let seg = segs[idx]
+        if is_verify_segment(seg.text) {
+            let masked_by_op = match seg.op_after {
+                .Some(.Pipe) | .Some(.Semi) | .Some(.Or) => true
+                _ => false
+            }
+            let masked_by_and_after = match seg.op_after {
+                .Some(.And) => {
+                    if idx + 1u64 < segs.len() {
+                        segs[idx + 1u64].text.trim().is_empty()
+                    } else {
+                        false
+                    }
+                }
+                _ => false
+            }
+            if masked_by_op || masked_by_and_after {
+                hidden_count += 1u64
+            } else {
+                own_count += 1u64
+            }
+        }
+        idx += 1u64
+    }
+
+    if own_count == 0u64 && hidden_count == 0u64 {
+        .None
+    } else if hidden_count == 0u64 {
+        .Some(.Own)
+    } else if own_count == 0u64 {
+        .Some(.Hidden)
+    } else {
+        .Some(.Mixed)
+    }
+}
+
+/// Return `true` iff `cmd` runs tests and its exit code directly reflects test success/failure.
+pub fn exit_status_covers(cmd: str) -> bool {
+    match status_of_tests(cmd) {
+        .Some(.Own) => true
+        _ => false
+    }
+}
+
+priv const DOTNET_NO_TESTS_PATTERN: str = "(?i)(?:No test is available|Total tests:\\s*0\\b|Passed:\\s*0,\\s*Skipped:\\s*\\d+,\\s*Total:\\s*0\\b|Total:\\s*0\\b)"
+priv const CARGO_FAIL_PATTERN: str = "test result:\\s*FAILED\\."
+priv const CARGO_PASS_PATTERN: str = "test result:\\s*ok\\."
+priv const PYTEST_FAIL_PATTERN: str = "(?m)=+.*\\b\\d+\\s+(?:failed|errors?)\\b.*=+$"
+priv const PYTEST_PASS_PATTERN: str = "(?m)=+\\s*\\d+\\s+passed(?:\\s+in\\s+[^=]+)?\\s*=+$"
+priv const JS_FAIL_PATTERN: str = "(?m)(?:^\\s*Tests:\\s+.*\\b\\d+\\s+failed\\b|^\\s*FAIL\\s+\\S+|^\\s*\u{00d7}\\s+)"
+priv const JS_PASS_PATTERN: str = "(?m)^\\s*Tests:\\s+(?:.*\\b\\d+\\s+passed\\b|\\d+\\s+passed\\b)"
+priv const GO_FAIL_PATTERN: str = "(?m)(?:^---\\s+FAIL:|^FAIL\\s+\\S+|^FAIL$)"
+priv const GO_PASS_PATTERN: str = "(?m)(?:^ok\\s+\\S+|^PASS$)"
+priv const DOTNET_FAIL_PATTERN: str = "(?im)(?:^\\s*Failed!|Failed:\\s*[1-9]\\d*)"
+priv const DOTNET_PASS_PATTERN: str = "(?im)(?:^\\s*Passed!.*Passed:\\s*[1-9]\\d*|Total tests:\\s*[1-9]\\d*[\\s\\S]*Passed:\\s*[1-9]\\d*)"
+priv const GENERIC_FAIL_PATTERN: str = "(?m)(?:panicked at|AssertionError|FAILURES!|\\bTests run:\\s*\\d+,\\s*Failures:\\s*[1-9]\\d*|\\bErrors:\\s*[1-9]\\d*)"
+
+/// Inspect test runner stdout/stderr to determine whether tests failed (`Some(true)`),
+/// passed (`Some(false)`), or could not be determined (`None`).
+pub fn runner_verdict(output: str) -> Option<bool> {
+    if output.trim().is_empty() {
+        return .None
+    }
+
+    if matches_pattern(DOTNET_NO_TESTS_PATTERN, output) {
+        if matches_pattern(DOTNET_FAIL_PATTERN, output) {
+            return .Some(true)
+        }
+        return .None
+    }
+
+    if matches_pattern(CARGO_FAIL_PATTERN, output) || matches_pattern(PYTEST_FAIL_PATTERN, output) || matches_pattern(JS_FAIL_PATTERN, output) || matches_pattern(GO_FAIL_PATTERN, output) || matches_pattern(DOTNET_FAIL_PATTERN, output) || matches_pattern(GENERIC_FAIL_PATTERN, output) {
+        return .Some(true)
+    }
+
+    if matches_pattern(CARGO_PASS_PATTERN, output) || matches_pattern(PYTEST_PASS_PATTERN, output) || matches_pattern(JS_PASS_PATTERN, output) || matches_pattern(GO_PASS_PATTERN, output) || matches_pattern(DOTNET_PASS_PATTERN, output) {
+        return .Some(false)
+    }
+
+    .None
+}
+
+priv fn split_chain_segments(cmd: str) -> Vec<ChainSegment> {
+    let out: Vec<ChainSegment> = []
+    let current = std.bytes.Bytes.new()
+    let quote: Option<u8> = .None
+    let escape = false
+    let i: u64 = 0u64
+    let n = cmd.len()
+
+    while i < n {
+        let b = cmd.byte(i)
+        if escape {
+            current.push_byte(b)
+            escape = false
+            i += 1u64
+            continue
+        }
+        let in_single = match quote {
+            .Some('\'') => true
+            _ => false
+        }
+        if b == '\\' && !in_single {
+            current.push_byte(b)
+            escape = true
+            i += 1u64
+            continue
+        }
+        if quote is .Some(q) {
+            current.push_byte(b)
+            if b == q {
+                quote = .None
+            }
+            i += 1u64
+            continue
+        }
+        if b == '\'' || b == '"' {
+            quote = .Some(b)
+            current.push_byte(b)
+            i += 1u64
+            continue
+        }
+
+        if b == '&' && i + 1u64 < n && cmd.byte(i + 1u64) == '&' {
+            let s = bytes_into_str_lossy(move current)
+            out.push(ChainSegment { text: move s, op_after: .Some(.And) })
+            current = std.bytes.Bytes.new()
+            i += 2u64
+            continue
+        }
+        if b == '|' && i + 1u64 < n && cmd.byte(i + 1u64) == '|' {
+            let s = bytes_into_str_lossy(move current)
+            out.push(ChainSegment { text: move s, op_after: .Some(.Or) })
+            current = std.bytes.Bytes.new()
+            i += 2u64
+            continue
+        }
+        if b == '|' {
+            let s = bytes_into_str_lossy(move current)
+            out.push(ChainSegment { text: move s, op_after: .Some(.Pipe) })
+            current = std.bytes.Bytes.new()
+            i += 1u64
+            continue
+        }
+        if b == ';' || b == '\n' {
+            let s = bytes_into_str_lossy(move current)
+            out.push(ChainSegment { text: move s, op_after: .Some(.Semi) })
+            current = std.bytes.Bytes.new()
+            i += 1u64
+            continue
+        }
+        current.push_byte(b)
+        i += 1u64
+    }
+
+    let tail = bytes_into_str_lossy(move current)
+    if !tail.trim().is_empty() || out.is_empty() {
+        out.push(ChainSegment { text: move tail, op_after: .None })
+    }
+    out
+}
+
+priv fn bytes_into_str_lossy(move b: std.bytes.Bytes) -> str {
+    try {
+        std.bytes.Bytes.into_str(move b)?
+    } catch {
+        Malformed { .. } => ""
+    }
+}

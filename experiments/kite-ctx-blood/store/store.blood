@@ -1,0 +1,183 @@
+namespace kite_ctx.store
+
+pub const CURRENT_SCHEMA_VERSION: i64 = 10i64
+
+/// Current UNIX timestamp in seconds from Blood's typed `Clock` service.
+pub fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+}
+
+/// Convert a `bsqlite.Error` into `kite_ctx.core.CtxError`.
+pub fn map_sql_err(e: bsqlite.Error) -> kite_ctx.core.CtxError {
+    kite_ctx.core.CtxError.Sqlite { message: bsqlite.error_text(e) }
+}
+
+/// Open an in-memory SQLite database initialized with the full `kite-ctx v1.0` schema.
+pub fn open_memory_ctx_db() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    errdefer bsqlite.Database.close(move db)
+    init_full_schema(mut db, true)?
+    db
+}
+
+/// Open an on-disk SQLite database (WAL mode + busy timeout) initialized with the full `kite-ctx v1.0` schema.
+pub fn open_disk_ctx_db(db_path: str, scratch_dir: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_writer(db_path, scratch_dir)?
+    errdefer bsqlite.Database.close(move db)
+    init_full_schema(mut db, false)?
+    db
+}
+
+priv fn exec_ddl_list(mut db: bsqlite.Database, stmts: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for sql in stmts {
+        let _ = db.exec(sql)?
+    }
+}
+
+/// Initialize the full `kite-ctx v1.0` schema (all hot-path + project-memory tables, FTS5 indexes,
+/// and default model pricing rows).
+pub fn init_full_schema(mut db: bsqlite.Database, is_memory: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.set_busy_timeout(std.time.seconds(5))
+    if !is_memory {
+        let _ = db.exec("PRAGMA journal_mode = WAL")?
+    }
+    let _ = db.exec("PRAGMA synchronous = NORMAL")?
+    let _ = db.exec("PRAGMA foreign_keys = ON")?
+
+    let stmts: Vec<str> = [
+        "CREATE TABLE IF NOT EXISTS ccr_entries (hash TEXT PRIMARY KEY, original_text TEXT NOT NULL, compressed_preview TEXT NOT NULL, strategy TEXT NOT NULL, tool_name TEXT NOT NULL, original_tokens INTEGER NOT NULL, compressed_tokens INTEGER NOT NULL, created_at INTEGER NOT NULL, last_accessed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_ccr_expires ON ccr_entries(expires_at)",
+        "CREATE INDEX IF NOT EXISTS idx_ccr_lru ON ccr_entries(last_accessed_at)",
+
+        "CREATE TABLE IF NOT EXISTS ccr_chunks (id INTEGER PRIMARY KEY, hash TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, content TEXT NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_ccr_chunks_hash ON ccr_chunks(hash)",
+        "CREATE VIRTUAL TABLE IF NOT EXISTS ccr_chunks_fts USING fts5(content, content='ccr_chunks', content_rowid='id', tokenize='porter unicode61')",
+        "CREATE TRIGGER IF NOT EXISTS trg_ccr_chunks_ai AFTER INSERT ON ccr_chunks BEGIN INSERT INTO ccr_chunks_fts(rowid, content) VALUES (new.id, new.content); END",
+        "CREATE TRIGGER IF NOT EXISTS trg_ccr_chunks_ad AFTER DELETE ON ccr_chunks BEGIN INSERT INTO ccr_chunks_fts(ccr_chunks_fts, rowid, content) VALUES ('delete', old.id, old.content); END",
+        "CREATE TRIGGER IF NOT EXISTS trg_ccr_chunks_au AFTER UPDATE ON ccr_chunks BEGIN INSERT INTO ccr_chunks_fts(ccr_chunks_fts, rowid, content) VALUES ('delete', old.id, old.content); INSERT INTO ccr_chunks_fts(rowid, content) VALUES (new.id, new.content); END",
+
+        "CREATE TABLE IF NOT EXISTS read_records (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, canonical_path TEXT NOT NULL, sha256 TEXT NOT NULL, mode TEXT NOT NULL, line_start INTEGER NOT NULL, line_end INTEGER NOT NULL, turn_index INTEGER NOT NULL, status TEXT NOT NULL, ccr_hash TEXT, content_snapshot TEXT NOT NULL, tokens INTEGER NOT NULL, created_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_read_session_path ON read_records(session_id, canonical_path, id DESC)",
+
+        "CREATE TABLE IF NOT EXISTS shared_entries (scope TEXT NOT NULL, scope_id TEXT NOT NULL, key_name TEXT NOT NULL, source_agent TEXT NOT NULL, source_provider TEXT NOT NULL, compressed_text TEXT NOT NULL, ccr_hash TEXT NOT NULL, original_tokens INTEGER NOT NULL, compressed_tokens INTEGER NOT NULL, transforms_json TEXT NOT NULL, tree_hash TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (scope, scope_id, key_name))",
+        "CREATE INDEX IF NOT EXISTS idx_shared_expires ON shared_entries(expires_at)",
+
+        "CREATE TABLE IF NOT EXISTS tool_cache (cache_key TEXT PRIMARY KEY, workspace_root TEXT NOT NULL, tree_hash TEXT NOT NULL, tool_name TEXT NOT NULL, args_hash TEXT NOT NULL, compressed_output TEXT NOT NULL, ccr_hash TEXT, raw_tokens INTEGER NOT NULL, compressed_tokens INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_tool_cache_tree ON tool_cache(workspace_root, tree_hash)",
+
+        "CREATE TABLE IF NOT EXISTS kv_sessions (session_id TEXT PRIMARY KEY, provider TEXT NOT NULL, frozen_message_count INTEGER NOT NULL, last_prefix_hash TEXT NOT NULL, last_turn_at INTEGER NOT NULL, total_cached_tokens INTEGER NOT NULL, prefix_hits INTEGER NOT NULL DEFAULT 0)",
+
+        "CREATE TABLE IF NOT EXISTS ledger_events (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, agent TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, category TEXT NOT NULL, command_or_tool TEXT NOT NULL, raw_tokens INTEGER NOT NULL, compressed_tokens INTEGER NOT NULL, tokens_saved INTEGER NOT NULL, cache_hit INTEGER NOT NULL, overhead_ms INTEGER NOT NULL, effective_tokens REAL, overhead_kind TEXT, created_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_ledger_created ON ledger_events(created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_ledger_session ON ledger_events(session_id)",
+
+        "CREATE TABLE IF NOT EXISTS browser_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, tab_id TEXT NOT NULL, origin TEXT NOT NULL, canonical_route TEXT NOT NULL, full_hash TEXT NOT NULL, structure_hash TEXT NOT NULL, chrome_hash TEXT, turn_index INTEGER NOT NULL, status TEXT NOT NULL, ccr_hash TEXT, nodes_json TEXT NOT NULL, tokens INTEGER NOT NULL, created_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_browser_snapshots_lookup ON browser_snapshots(session_id, tab_id, origin, canonical_route, id DESC)",
+
+        "CREATE TABLE IF NOT EXISTS browser_chrome (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, origin TEXT NOT NULL, landmark_role TEXT NOT NULL, chrome_hash TEXT NOT NULL, ccr_hash TEXT, compact_text TEXT NOT NULL, summary_label TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(session_id, origin, landmark_role))",
+
+        "CREATE TABLE IF NOT EXISTS browser_recipes (recipe_key TEXT PRIMARY KEY, origin TEXT NOT NULL, route_pattern TEXT NOT NULL, structure_hash TEXT NOT NULL, landmark_keys_json TEXT NOT NULL, intent TEXT NOT NULL, steps_json TEXT NOT NULL, success_count INTEGER NOT NULL DEFAULT 0, failure_count INTEGER NOT NULL DEFAULT 0, consecutive_failures INTEGER NOT NULL DEFAULT 0, quarantined INTEGER NOT NULL DEFAULT 0, last_verified_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_browser_recipes_origin_route ON browser_recipes(origin, route_pattern, quarantined)",
+
+        "CREATE TABLE IF NOT EXISTS model_pricing (model_pattern TEXT PRIMARY KEY, input_usd_per_1m REAL NOT NULL, cached_input_usd_per_1m REAL NOT NULL, output_usd_per_1m REAL NOT NULL, image_tokens_per_shot INTEGER NOT NULL DEFAULT 1300, cache_write_5m_usd_per_1m REAL NOT NULL DEFAULT 0.0, cache_write_1h_usd_per_1m REAL NOT NULL DEFAULT 0.0, updated_at INTEGER NOT NULL)",
+
+        "CREATE TABLE IF NOT EXISTS browser_cost_runs (session_id TEXT PRIMARY KEY, thread_id TEXT, agent TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, last_origin TEXT NOT NULL DEFAULT '', action_count INTEGER NOT NULL DEFAULT 0, raw_tokens INTEGER NOT NULL DEFAULT 0, delivered_tokens INTEGER NOT NULL DEFAULT 0, tokens_saved INTEGER NOT NULL DEFAULT 0, screenshot_count INTEGER NOT NULL DEFAULT 0, screenshot_dedup_hits INTEGER NOT NULL DEFAULT 0, recipe_replays INTEGER NOT NULL DEFAULT 0, ax_stubs INTEGER NOT NULL DEFAULT 0, ax_diffs INTEGER NOT NULL DEFAULT 0, chrome_strips INTEGER NOT NULL DEFAULT 0, baseline_usd REAL NOT NULL DEFAULT 0.0, actual_usd REAL NOT NULL DEFAULT 0.0, saved_usd REAL NOT NULL DEFAULT 0.0, started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_browser_cost_runs_updated ON browser_cost_runs(updated_at DESC)",
+
+        "CREATE TABLE IF NOT EXISTS pm_observations (id INTEGER PRIMARY KEY AUTOINCREMENT, sync_id TEXT NOT NULL UNIQUE, project_key TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'project', obs_type TEXT NOT NULL, topic_key TEXT, title TEXT NOT NULL, content TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', source_kind TEXT NOT NULL DEFAULT 'manual', source_ref TEXT NOT NULL DEFAULT '', source_agent TEXT, session_id TEXT, pinned INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', review_after INTEGER, revision_count INTEGER NOT NULL DEFAULT 1, origin_node TEXT NOT NULL DEFAULT 'local', updated_seq INTEGER NOT NULL DEFAULT 0, content_hash TEXT NOT NULL DEFAULT '', deleted_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_pm_observations_topic ON pm_observations(project_key, topic_key)",
+        "CREATE INDEX IF NOT EXISTS idx_pm_observations_type_status ON pm_observations(project_key, obs_type, status)",
+        "CREATE INDEX IF NOT EXISTS idx_pm_observations_pinned_updated ON pm_observations(project_key, pinned DESC, updated_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_pm_observations_updated_seq ON pm_observations(updated_seq)",
+        "CREATE INDEX IF NOT EXISTS idx_pm_observations_deleted_at ON pm_observations(deleted_at)",
+
+        "CREATE VIRTUAL TABLE IF NOT EXISTS pm_observations_fts USING fts5(title, content, topic_key, content='pm_observations', content_rowid='id', tokenize='porter unicode61')",
+        "CREATE TRIGGER IF NOT EXISTS trg_pm_observations_ai AFTER INSERT ON pm_observations BEGIN INSERT INTO pm_observations_fts(rowid, title, content, topic_key) VALUES (new.id, new.title, new.content, COALESCE(new.topic_key, '')); END",
+        "CREATE TRIGGER IF NOT EXISTS trg_pm_observations_ad AFTER DELETE ON pm_observations BEGIN INSERT INTO pm_observations_fts(pm_observations_fts, rowid, title, content, topic_key) VALUES ('delete', old.id, old.title, old.content, COALESCE(old.topic_key, '')); END",
+        "CREATE TRIGGER IF NOT EXISTS trg_pm_observations_au AFTER UPDATE ON pm_observations BEGIN INSERT INTO pm_observations_fts(pm_observations_fts, rowid, title, content, topic_key) VALUES ('delete', old.id, old.title, old.content, COALESCE(old.topic_key, '')); INSERT INTO pm_observations_fts(rowid, title, content, topic_key) VALUES (new.id, new.title, new.content, COALESCE(new.topic_key, '')); END",
+
+        "CREATE TABLE IF NOT EXISTS pm_observation_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, observation_id INTEGER NOT NULL REFERENCES pm_observations(id) ON DELETE CASCADE, revision INTEGER NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_pm_observation_versions_obs ON pm_observation_versions(observation_id, revision DESC)",
+
+        "CREATE TABLE IF NOT EXISTS pm_relations (id INTEGER PRIMARY KEY AUTOINCREMENT, source_id INTEGER NOT NULL REFERENCES pm_observations(id) ON DELETE CASCADE, target_id INTEGER NOT NULL REFERENCES pm_observations(id) ON DELETE CASCADE, relation TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '', confidence REAL NOT NULL DEFAULT 1.0, judgment_status TEXT NOT NULL DEFAULT 'proposed', sync_id TEXT, marked_by_actor TEXT NOT NULL DEFAULT 'agent', model_provenance TEXT, updated_seq INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_pm_relations_unique ON pm_relations(source_id, target_id, relation)",
+        "CREATE INDEX IF NOT EXISTS idx_pm_relations_source ON pm_relations(source_id)",
+        "CREATE INDEX IF NOT EXISTS idx_pm_relations_target ON pm_relations(target_id)",
+        "CREATE INDEX IF NOT EXISTS idx_pm_relations_sync_id ON pm_relations(sync_id)",
+
+        "CREATE TABLE IF NOT EXISTS pm_sessions (session_id TEXT PRIMARY KEY, project_key TEXT NOT NULL, agent_id TEXT, title TEXT NOT NULL, summary TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', origin_node TEXT NOT NULL DEFAULT 'local', updated_seq INTEGER NOT NULL DEFAULT 0, started_at INTEGER NOT NULL, ended_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_pm_sessions_project ON pm_sessions(project_key, ended_at DESC)",
+
+        "CREATE TABLE IF NOT EXISTS pm_prompts (id INTEGER PRIMARY KEY AUTOINCREMENT, sync_id TEXT NOT NULL UNIQUE, project_key TEXT NOT NULL, session_id TEXT, role TEXT NOT NULL DEFAULT 'user', content TEXT NOT NULL, content_hash TEXT NOT NULL DEFAULT '', origin_node TEXT NOT NULL DEFAULT 'local', updated_seq INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_pm_prompts_project_created ON pm_prompts(project_key, created_at DESC)",
+        "CREATE VIRTUAL TABLE IF NOT EXISTS pm_prompts_fts USING fts5(content, content='pm_prompts', content_rowid='id', tokenize='porter unicode61')",
+        "CREATE TRIGGER IF NOT EXISTS trg_pm_prompts_ai AFTER INSERT ON pm_prompts BEGIN INSERT INTO pm_prompts_fts(rowid, content) VALUES (new.id, new.content); END",
+        "CREATE TRIGGER IF NOT EXISTS trg_pm_prompts_ad AFTER DELETE ON pm_prompts BEGIN INSERT INTO pm_prompts_fts(pm_prompts_fts, rowid, content) VALUES ('delete', old.id, old.content); END",
+        "CREATE TRIGGER IF NOT EXISTS trg_pm_prompts_au AFTER UPDATE ON pm_prompts BEGIN INSERT INTO pm_prompts_fts(pm_prompts_fts, rowid, content) VALUES ('delete', old.id, old.content); INSERT INTO pm_prompts_fts(rowid, content) VALUES (new.id, new.content); END",
+
+        "CREATE TABLE IF NOT EXISTS pm_sync_cursors (peer_id TEXT NOT NULL, direction TEXT NOT NULL, last_seq INTEGER NOT NULL DEFAULT 0, last_synced_at INTEGER NOT NULL DEFAULT 0, last_error TEXT, PRIMARY KEY (peer_id, direction))",
+        "CREATE TABLE IF NOT EXISTS pm_recovery_tokens (token TEXT PRIMARY KEY, cwd TEXT NOT NULL, available_projects_json TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_pm_recovery_tokens_expires ON pm_recovery_tokens(expires_at)",
+        "CREATE TABLE IF NOT EXISTS pm_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS pm_sync_state (project_key TEXT NOT NULL, source_key TEXT NOT NULL, mtime_ms INTEGER, byte_len INTEGER NOT NULL, sha256 TEXT NOT NULL, synced_at INTEGER NOT NULL, PRIMARY KEY (project_key, source_key))",
+        "CREATE TABLE IF NOT EXISTS ctx_economy_config (scope_key TEXT NOT NULL, key TEXT NOT NULL, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (scope_key, key))",
+
+        "CREATE TABLE IF NOT EXISTS turn_guard_state (session_id TEXT PRIMARY KEY, host TEXT NOT NULL, repo_key TEXT NOT NULL, turn_key TEXT NOT NULL, segment INTEGER NOT NULL, cum_turns INTEGER NOT NULL, nudges_done INTEGER NOT NULL, aborted INTEGER NOT NULL, abort_delivered INTEGER NOT NULL, st_json TEXT NOT NULL, whole_json TEXT NOT NULL, events_json TEXT NOT NULL, judge_last INTEGER NOT NULL, judge_gap INTEGER NOT NULL, judge_calls INTEGER NOT NULL, judge_tokens REAL NOT NULL, writer_tokens REAL NOT NULL, last_edit INTEGER NOT NULL, last_verify INTEGER NOT NULL, last_verify_failed INTEGER NOT NULL, edits INTEGER NOT NULL, verifications INTEGER NOT NULL, judge_pending_json TEXT, nudge_ready TEXT, held_json TEXT, cursor_offset INTEGER NOT NULL DEFAULT 0, cursor_step_index INTEGER NOT NULL DEFAULT -1, turn_seq INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS repo_envelopes (repo_key TEXT NOT NULL, host TEXT NOT NULL, level TEXT NOT NULL, resolved_turns_json TEXT NOT NULL, resolved_snaps_json TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (repo_key, host))",
+        "CREATE TABLE IF NOT EXISTS loop_guard_events (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, host TEXT NOT NULL, repo_key TEXT NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL, tool_calls INTEGER NOT NULL, envelope REAL, shadow INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_loop_guard_events_repo ON loop_guard_events(repo_key, created_at DESC)",
+
+        "CREATE TABLE IF NOT EXISTS repo_env_facts (repo_key TEXT NOT NULL, host TEXT NOT NULL, fact_id TEXT NOT NULL, layer TEXT NOT NULL, family TEXT NOT NULL, state TEXT NOT NULL, high_stakes INTEGER NOT NULL, drift INTEGER NOT NULL, params_json TEXT NOT NULL, confirms_json TEXT NOT NULL, contradicts_json TEXT NOT NULL, fire_num INTEGER NOT NULL, fire_den INTEGER NOT NULL, seq_now INTEGER NOT NULL, promoted_at INTEGER, retired_at INTEGER, detector_json TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (repo_key, host, fact_id))",
+        "CREATE TABLE IF NOT EXISTS forgotten_env_facts (repo_key TEXT NOT NULL, host TEXT NOT NULL, fact_id TEXT NOT NULL, layer TEXT NOT NULL, claim TEXT NOT NULL, record_json TEXT NOT NULL, evidence_json TEXT, forgotten_at INTEGER NOT NULL, PRIMARY KEY (repo_key, host, fact_id))",
+        "CREATE TABLE IF NOT EXISTS folded_sessions (session_id TEXT NOT NULL, host TEXT NOT NULL, repo_key TEXT NOT NULL, transcript_path TEXT, status TEXT NOT NULL, imported INTEGER NOT NULL DEFAULT 0, prompts INTEGER, effective_tokens REAL, priced_by TEXT, optimizer_tokens REAL NOT NULL DEFAULT 0, folded_at INTEGER NOT NULL, PRIMARY KEY (session_id, host))",
+        "CREATE TABLE IF NOT EXISTS session_injections (session_id TEXT NOT NULL, host TEXT NOT NULL, repo_key TEXT NOT NULL, injected_ids_json TEXT NOT NULL, rendered_block TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (session_id, host))",
+
+        "CREATE TABLE IF NOT EXISTS tool_prune_evidence (repo_key TEXT NOT NULL, scope_target TEXT NOT NULL, role TEXT NOT NULL, tool_name TEXT NOT NULL, tool_desc TEXT NOT NULL DEFAULT '', ever_used INTEGER NOT NULL DEFAULT 0, used_count INTEGER NOT NULL DEFAULT 0, unused_sessions INTEGER NOT NULL DEFAULT 0, unused_prompts INTEGER NOT NULL DEFAULT 0, live_unused_sessions INTEGER NOT NULL DEFAULT 0, live_unused_prompts INTEGER NOT NULL DEFAULT 0, high_risk INTEGER NOT NULL DEFAULT 0, last_seen_at INTEGER NOT NULL, PRIMARY KEY (repo_key, scope_target, role, tool_name))",
+        "CREATE TABLE IF NOT EXISTS tool_prune_pending (repo_key TEXT NOT NULL, scope_target TEXT NOT NULL, role TEXT NOT NULL, items_json TEXT NOT NULL, target_root TEXT NOT NULL, proposed_at INTEGER NOT NULL, refused_reason TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (repo_key, scope_target, role))",
+        "CREATE TABLE IF NOT EXISTS tool_prune_applied (repo_key TEXT NOT NULL, scope_target TEXT NOT NULL, role TEXT NOT NULL, target_path TEXT NOT NULL, item_name TEXT NOT NULL, status TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (repo_key, scope_target, role, target_path, item_name))",
+        "CREATE TABLE IF NOT EXISTS repo_activity (repo_key TEXT NOT NULL, scope_target TEXT NOT NULL, last_activity_at INTEGER NOT NULL, PRIMARY KEY (repo_key, scope_target))",
+        "CREATE TABLE IF NOT EXISTS fold_sessions (session_id TEXT PRIMARY KEY, state_json TEXT NOT NULL, parent_session_id TEXT, updated_at INTEGER NOT NULL)",
+
+        "CREATE TABLE IF NOT EXISTS cache_ledger_lines (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, seq INTEGER NOT NULL, at_ms INTEGER NOT NULL, input_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, new_content INTEGER NOT NULL, comp_repay INTEGER NOT NULL, ttl_repay INTEGER NOT NULL, fold_seq INTEGER, model TEXT, provider TEXT, cred_fp TEXT, effort_fp TEXT, sys_fp TEXT, canon_sys_fp TEXT, body_digest TEXT, divergence_offset INTEGER, divergence_class TEXT, primary_cause TEXT, prov_arm TEXT)",
+        "CREATE INDEX IF NOT EXISTS idx_cache_ledger_lines_session ON cache_ledger_lines(session_id, seq)",
+        "CREATE TABLE IF NOT EXISTS cache_ledger_folds (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, fold_seq INTEGER NOT NULL, block_id TEXT NOT NULL, at_ms INTEGER NOT NULL, removed_tokens INTEGER NOT NULL, summary_tokens INTEGER NOT NULL, divergence_start_tokens INTEGER NOT NULL, view_before INTEGER NOT NULL, view_after INTEGER NOT NULL, repay_tokens INTEGER NOT NULL DEFAULT 0, requests_after INTEGER NOT NULL DEFAULT 0, turns_to_next_fold INTEGER, UNIQUE(session_id, fold_seq))",
+
+        "CREATE TABLE IF NOT EXISTS epistemic_seen (scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL, repo_key TEXT NOT NULL, rel_path TEXT NOT NULL, symbol_fqn TEXT NOT NULL, body_blake3 TEXT NOT NULL, sig_blake3 TEXT NOT NULL, body_snapshot TEXT NOT NULL, delivered_turn INTEGER NOT NULL, seen_at INTEGER NOT NULL, PRIMARY KEY (scope_kind, scope_id, repo_key, rel_path, symbol_fqn))",
+        "CREATE INDEX IF NOT EXISTS idx_epistemic_scope ON epistemic_seen(scope_kind, scope_id, repo_key)",
+    ]
+
+    exec_ddl_list(mut db, stmts.view_of())?
+    seed_default_model_pricing(mut db)?
+    let _ = db.exec("PRAGMA user_version = 10")?
+}
+
+priv fn seed_default_model_pricing(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR IGNORE INTO model_pricing (model_pattern, input_usd_per_1m, cached_input_usd_per_1m, output_usd_per_1m, image_tokens_per_shot, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 0)"
+    let rows: Vec<(str, f64, f64, f64, i64)> = [
+        ("opus", 15.0, 1.50, 75.0, 1600i64),
+        ("sonnet", 3.0, 0.30, 15.0, 1300i64),
+        ("haiku", 0.80, 0.08, 4.0, 1000i64),
+        ("gemini-4-neon", 2.50, 0.25, 15.0, 1024i64),
+        ("neon", 2.50, 0.25, 15.0, 1024i64),
+        ("gemini-4-hydrogen", 1.25, 0.125, 7.50, 768i64),
+        ("hydrogen", 1.25, 0.125, 7.50, 768i64),
+        ("gemini-pro", 1.25, 0.31, 10.0, 1024i64),
+        ("pro", 1.25, 0.31, 10.0, 1024i64),
+        ("flash", 0.30, 0.075, 2.50, 768i64),
+        ("gpt-5", 2.50, 0.625, 10.0, 1100i64),
+        ("gpt-4o", 2.50, 0.625, 10.0, 1100i64),
+        ("mini", 0.40, 0.10, 1.60, 768i64),
+        ("grok", 3.0, 0.75, 15.0, 1100i64),
+        ("default", 3.0, 0.30, 15.0, 1300i64),
+    ]
+    for r in rows {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(r.0),
+            bsqlite.OwnedVal.Real(r.1),
+            bsqlite.OwnedVal.Real(r.2),
+            bsqlite.OwnedVal.Real(r.3),
+            bsqlite.OwnedVal.Int(r.4),
+        ]
+        let _ = db.exec_params(sql, params.view_of())?
+    }
+}

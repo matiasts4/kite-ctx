@@ -1,0 +1,174 @@
+namespace kite_ctx.protocol.loop_guard
+
+/// Supported loop-guard sensitivity preset mirroring Rust `kite_ctx::economy_config::LoopGuardLevel`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum LoopGuardLevel {
+    Conservative
+    Default
+    Aggressive
+}
+
+/// Tunable thresholds for loop detection and escalation.
+@derive(Copy, Show, std.Json)
+pub struct LoopThresholds {
+    pub gate_min_turns: u64
+    pub gate_error_outputs: u64
+    pub min_turns: u64
+    pub edit_churn: u64
+    pub distinct_edit_files: u64
+    pub error_outputs: u64
+    pub stagnation: f64
+    pub backstop_turns: u64
+}
+
+/// Decision produced by folding a tool call into a turn guard.
+@derive(Eq, Show, std.Json)
+pub enum LoopDecision {
+    /// First-stage redirect: inject an ephemeral system/tool-result note and reset segment state.
+    Nudge { reason: str, text: str }
+    /// Post-nudge escalation: mark the turn aborted and surface a one-line user-facing alert.
+    Abort { reason: str, notice: str }
+}
+
+/// Baseline preset thresholds for a `LoopGuardLevel`.
+pub fn scaled_thresholds(level: LoopGuardLevel) -> LoopThresholds {
+    match level {
+        .Aggressive => LoopThresholds {
+            gate_min_turns: 6u64
+            gate_error_outputs: 3u64
+            min_turns: 6u64
+            edit_churn: 5u64
+            distinct_edit_files: 3u64
+            error_outputs: 3u64
+            stagnation: 0.40
+            backstop_turns: 18u64
+        }
+        .Default => LoopThresholds {
+            gate_min_turns: 8u64
+            gate_error_outputs: 4u64
+            min_turns: 8u64
+            edit_churn: 7u64
+            distinct_edit_files: 4u64
+            error_outputs: 4u64
+            stagnation: 0.50
+            backstop_turns: 25u64
+        }
+        .Conservative => LoopThresholds {
+            gate_min_turns: 12u64
+            gate_error_outputs: 6u64
+            min_turns: 12u64
+            edit_churn: 10u64
+            distinct_edit_files: 6u64
+            error_outputs: 6u64
+            stagnation: 0.60
+            backstop_turns: 35u64
+        }
+    }
+}
+
+/// Tier-0 free gate: opens only when the segment has enough turns AND shows repeated failure
+/// signatures or elevated error outputs.
+pub fn gate_for_judge(state: SpiralState, thr: LoopThresholds) -> bool {
+    let min_t = if thr.gate_min_turns > thr.min_turns { thr.gate_min_turns } else { thr.min_turns }
+    state.turns >= min_t && (state.repeated_fail_sigs >= 1u64 || state.error_outputs >= thr.gate_error_outputs)
+}
+
+/// Heuristic spiral check: conjunction of turn count, edit churn or file spread, error volume,
+/// and failure-signature stagnation.
+pub fn is_stuck(state: SpiralState, thr: LoopThresholds) -> bool {
+    state.turns >= thr.min_turns && (state.edit_churn() >= thr.edit_churn || state.distinct_edit_files() >= thr.distinct_edit_files) && state.error_outputs >= thr.error_outputs && state.stagnation() >= thr.stagnation
+}
+
+/// Assess whether the current segment/turn should trigger a redirect or abort.
+/// Order of precedence:
+/// 1. Hard backstop (`cum_turns >= thr.backstop_turns && is_stuck(state, thr)`) — judge cannot veto.
+/// 2. Explicit Tier-1 judge verdict (if confident `>= 0.60`).
+/// 3. Fallback heuristic (`is_stuck(state, thr)`), respecting `envelope` when present.
+pub fn assess_abort(
+    state: SpiralState,
+    cum_turns: u64,
+    envelope: Option<f64>,
+    judge_verdict: Option<JudgeVerdict>,
+    thr: LoopThresholds
+) -> Option<str> {
+    if cum_turns >= thr.backstop_turns && is_stuck(state, thr) {
+        return .Some("hard_backstop")
+    }
+
+    if judge_verdict is .Some(verdict) {
+        if verdict.stuck is .Some(true) && verdict.confidence >= 0.60 {
+            let reason = if verdict.reason.is_empty() {
+                "judge_stuck"
+            } else {
+                let r = verdict.reason
+                "judge:$r"
+            }
+            return .Some(reason)
+        }
+        if verdict.stuck is .Some(false) {
+            return .None
+        }
+    }
+
+    if !is_stuck(state, thr) {
+        return .None
+    }
+
+    if envelope is .Some(env) {
+        if state.turns.to_f64() < env && cum_turns.to_f64() < env {
+            return .None
+        }
+    }
+
+    .Some("heuristic_spiral")
+}
+
+priv struct FileEditPair {
+    pub name: str
+    pub count: u64
+}
+
+/// Build a leakage-safe redirect message mirroring the agent's own recent actions and asking
+/// for a materially different hypothesis. Never instructs the agent to stop or give up.
+pub fn nudge_text(state: SpiralState) -> str {
+    let pairs: Vec<FileEditPair> = []
+    let keys = state.edit_counts.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        let c: u64 = match state.edit_counts.get_view_str(k) {
+            .Some(v) => v
+            .None => 0u64
+        }
+        pairs.push(FileEditPair { name: k.clone(), count: c })
+        i += 1u64
+    }
+    pairs.sort_by { a, b =>
+        if b.count > a.count {
+            .Greater
+        } else if b.count < a.count {
+            .Less
+        } else {
+            a.name.cmp(b.name)
+        }
+    }
+
+    let file_summary = if pairs.is_empty() {
+        "the current target"
+    } else {
+        let parts: Vec<str> = []
+        let j: u64 = 0u64
+        while j < pairs.len() && j < 3u64 {
+            let p_name = pairs[j].name
+            let p_count = pairs[j].count
+            parts.push("$p_name (${p_count}x)")
+            j += 1u64
+        }
+        std.text.join(parts, ", ")
+    }
+
+    let turns = state.turns
+    let errors = state.error_outputs
+    let repeats = state.repeated_fail_sigs
+    "Loop-guard check: this segment has $turns tool calls, $errors error outputs ($repeats repeated failure signature(s)), and repeated edits on [$file_summary]. Step back from the current patch pattern: re-read the exact failure output, question your core assumption, and try a materially different hypothesis or diagnostic check."
+}

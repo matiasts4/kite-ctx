@@ -1,0 +1,362 @@
+namespace kite_ctx.protocol.harness
+
+// Thorough pure unit tests for `kite_ctx.protocol.harness`.
+// Runs deterministically against `HarnessFs.Memory` with zero host filesystem access.
+
+priv fn healthy_memory_snapshot() -> HarnessMemoryHealth {
+    HarnessMemoryHealth {
+        ok: true
+        schema_version: 5
+        required_schema_version: 5
+        missing_tables: Vec.new<str>()
+        active_observations: 42
+        review_due: 0
+        pending_judgments: 0
+        error: .None
+    }
+}
+
+priv fn find_check(report: HarnessDoctorReport, name: str) -> HarnessDoctorCheck {
+    for c in report.checks {
+        if c.name == name {
+            return c.clone()
+        }
+    }
+    HarnessDoctorCheck {
+        name: "missing"
+        status: "fail"
+        latency_ms: 0u64
+        detail: "check not found: $name"
+    }
+}
+
+// ============================================================================
+// Types & Profiles
+// ============================================================================
+
+test "parse_host_component_profile_aliases" {
+    let h1 = parse_harness_host("AGY") catch { _ => .Grok }
+    let h2 = parse_harness_host("claude-code") catch { _ => .Grok }
+    let h3 = parse_harness_host("open_code") catch { _ => .Grok }
+    let h4 = parse_harness_host("github-copilot") catch { _ => .Grok }
+    assert h1 == HarnessHost.Antigravity
+    assert h2 == HarnessHost.Claude
+    assert h3 == HarnessHost.OpenCode
+    assert h4 == HarnessHost.Copilot
+
+    let c1 = parse_harness_component("mcp") catch { _ => .Hooks }
+    let c2 = parse_harness_component("rules") catch { _ => .Hooks }
+    let c3 = parse_harness_component("guardrails") catch { _ => .Hooks }
+    assert c1 == HarnessComponent.MemoryMcp
+    assert c2 == HarnessComponent.AlwaysOnRules
+    assert c3 == HarnessComponent.PermissionGuardrails
+
+    let p1 = parse_harness_profile("eco") catch { _ => .Balanced }
+    let p2 = parse_harness_profile("deep_audit") catch { _ => .Balanced }
+    assert p1 == HarnessProfile.Economic
+    assert p2 == HarnessProfile.DeepAudit
+
+    let bad_host = try {
+        let _ = parse_harness_host("nonexistent")?
+        false
+    } catch {
+        _ => true
+    }
+    assert bad_host
+}
+
+test "effective_components_dedup_and_order" {
+    let opts = default_harness_options()
+    let defs = effective_components(opts)
+    assert defs.len() == 3u64
+    assert defs[0u64] == HarnessComponent.MemoryMcp
+    assert defs[1u64] == HarnessComponent.AlwaysOnRules
+    assert defs[2u64] == HarnessComponent.Hooks
+
+    let opts2 = HarnessOptions {
+        hosts: Vec.new<HarnessHost>()
+        components: [.Hooks, .MemoryMcp, .Hooks]
+        profile: .Balanced
+        replace_external_memory: false
+        include_permission_guardrails: true
+        kite_bin: "   "
+        memory_http_url: .None
+        memory_http_token: .None
+    }
+    let eff = effective_components(opts2)
+    assert eff.len() == 3u64
+    assert eff[0u64] == HarnessComponent.MemoryMcp
+    assert eff[1u64] == HarnessComponent.Hooks
+    assert eff[2u64] == HarnessComponent.PermissionGuardrails
+    assert effective_kite_bin(opts2) == "kite"
+}
+
+test "economy_profiles_and_report" {
+    let eco = economy_preset_entries(.Economic)
+    let bal = economy_preset_entries(.Balanced)
+    let aud = economy_preset_entries(.DeepAudit)
+    assert eco.len() == 16u64
+    assert bal.len() == 16u64
+    assert aud.len() == 16u64
+    assert eco[3u64].key == "loop_guard_level"
+    assert eco[3u64].value == "aggressive"
+    assert bal[3u64].value == "default"
+    assert aud[3u64].value == "conservative"
+
+    let rep_global = build_profile_apply_report(.Balanced, .None)
+    assert rep_global.scope == "global"
+    assert !rep_global.recommended_options.include_permission_guardrails
+
+    let rep_repo = build_profile_apply_report(.DeepAudit, .Some("  kite  "))
+    assert rep_repo.scope == "repo:kite"
+    assert rep_repo.recommended_options.include_permission_guardrails
+}
+
+// ============================================================================
+// Rules & Marker Preservation
+// ============================================================================
+
+test "upsert_delimited_block_idempotent_and_preserves_user_text" {
+    let initial = "# My Project\n\nCustom user rule here.\n"
+    let first = upsert_delimited_block(initial, "memory", "Body v1")
+    assert first.contains("# My Project")
+    assert first.contains("Custom user rule here.")
+    assert first.contains("<!-- kite-harness:memory:start -->")
+    assert first.contains("Body v1")
+    assert first.contains("<!-- kite-harness:memory:end -->")
+
+    // Re-running with identical content must be byte-for-byte identical.
+    let second = upsert_delimited_block(first, "memory", "Body v1")
+    std.test.assert_eq("idempotent upsert", second, first)
+
+    // Updating body replaces only inside markers and keeps user text intact.
+    let updated = upsert_delimited_block(second, "memory", "Body v2")
+    assert updated.contains("# My Project")
+    assert updated.contains("Custom user rule here.")
+    assert !updated.contains("Body v1")
+    assert updated.contains("Body v2")
+
+    // All 3 managed blocks compose idempotently.
+    let all1 = upsert_all_managed_blocks(initial)
+    let all2 = upsert_all_managed_blocks(all1)
+    std.test.assert_eq("all managed blocks idempotent", all2, all1)
+    assert all1.contains("<!-- kite-harness:memory:start -->")
+    assert all1.contains("<!-- kite-harness:odd:start -->")
+    assert all1.contains("<!-- kite-harness:ctx:start -->")
+    assert all1.contains("Custom user rule here.")
+}
+
+test "rule_rendering_and_managed_paths" {
+    let mods = managed_rule_modules()
+    assert mods.len() == 3u64
+    assert total_managed_rule_bytes() > 4_000u64
+
+    let agy = render_antigravity_rule(mods[0u64])
+    assert agy.starts_with("---\ntrigger: always_on\n---\n\n")
+
+    let cur = render_cursor_rule(mods[1u64])
+    assert cur.contains("alwaysApply: true")
+
+    assert is_kite_managed_rule_path("/home/u/.gemini/config/rules/kite-01-memory.md")
+    assert is_kite_managed_rule_path("/home/u/.cursor/rules/kite-odd.mdc")
+    assert is_kite_managed_rule_path("/home/u/.config/kite-harness/extra.md")
+    assert !is_kite_managed_rule_path("/home/u/.gemini/config/rules/my-custom.md")
+}
+
+// ============================================================================
+// Adapters: JSONC, TOML, Legacy Detection
+// ============================================================================
+
+test "jsonc_comment_strip_and_preserve" {
+    let raw = "// top comment\n/* block */\n{\n  \"a\": 1, // inline\n  \"url\": \"https://example.com\", // keep string\n}\n"
+    let stripped = strip_jsonc_comments(raw)
+    assert stripped.contains("https://example.com")
+    assert !stripped.contains("// inline")
+
+    let no_commas = strip_json_trailing_commas("{\n  \"a\": 1,\n  \"b\": [1, 2,],\n}")
+    let parsed = parse_json_str(no_commas) catch { _ => std.json.Value.Null }
+    match parsed {
+        .Object { keys, values: _ } => assert keys.len() == 2u64
+        _ => std.test.fail_msg("expected parsed JSON object")
+    }
+
+    let preserved = preserve_leading_jsonc_comments(raw, "{\n  \"a\": 2\n}\n")
+    assert preserved.starts_with("// top comment\n/* block */\n{\n")
+    assert preserved.contains("\"a\": 2")
+}
+
+test "codex_toml_update_idempotent_and_legacy_strip" {
+    let existing = "# user config\nmodel = \"o3\"\n\n[mcp_servers.engram]\ncommand = \"engram\"\n\n[mcp_servers.custom]\ncommand = \"my-tool\"\n"
+    let opts = default_harness_options()
+    let (out1, removed1) = update_codex_config_toml(existing, true, true, opts)
+    assert removed1.len() == 1u64
+    assert removed1[0u64] == "engram"
+    assert out1.contains("# user config")
+    assert out1.contains("[mcp_servers.custom]")
+    assert !out1.contains("[mcp_servers.engram]")
+    assert out1.contains("[mcp_servers.kite-memory]")
+    assert toml_has_kite_memory_mcp(out1)
+
+    // Idempotent second run
+    let (out2, removed2) = update_codex_config_toml(out1, true, true, opts)
+    assert removed2.is_empty()
+    std.test.assert_eq("codex toml idempotent", out2, out1)
+}
+
+test "legacy_rule_and_mcp_detection" {
+    assert is_legacy_conflicting_rule_file("/home/u/.gemini/config/rules/engram-protocol.md")
+    assert is_legacy_conflicting_rule_file("/home/u/.cursor/rules/gentle-ai.mdc")
+    assert is_legacy_conflicting_rule_file("/home/u/.cursor/rules/gentle-ai-02-foo.mdc")
+    assert !is_legacy_conflicting_rule_file("/home/u/.gemini/config/rules/kite-01-memory.md")
+    assert !is_legacy_conflicting_rule_file("/home/u/.gemini/config/rules/AGENTS.local.md")
+    assert !is_legacy_conflicting_rule_file("/home/u/.gemini/config/rules/gentle-ai-01-persona.md")
+
+    let (stripped, did_strip) = strip_legacy_memory_protocol_blocks(
+        "Header\n\n<!-- engram:start -->\nold\n<!-- engram:end -->\n\nFooter\n",
+    )
+    assert did_strip
+    assert stripped.contains("Header")
+    assert stripped.contains("Footer")
+    assert !stripped.contains("engram:start")
+}
+
+// ============================================================================
+// Planner: Idempotent Full Cycle & Rule Budgets
+// ============================================================================
+
+test "plan_apply_replan_idempotent_claude_and_antigravity" {
+    provide { HarnessFs.Memory } {
+        let home = "/home/dev"
+        HarnessFs.mkdir(fs_join(home, ".claude"))
+        HarnessFs.write_file(fs_join(home, ".claude/CLAUDE.md"), "# User CLAUDE\n\nKeep me.\n")
+        HarnessFs.mkdir(fs_join(home, ".gemini/config"))
+
+        let opts = default_harness_options()
+        let plan1 = plan_harness(home, opts) catch { err => { std.test.fail_msg("plan1 failed: ${err}"); return } }
+        assert plan1.detected_hosts.len() == 2u64
+        assert plan1.has_changes
+        assert plan1.create_count > 0u64
+        assert plan1.update_count > 0u64
+
+        apply_plan_to_fs(plan1)
+
+        // Verify user content survived inside CLAUDE.md
+        let claude_md = HarnessFs.read_file(fs_join(home, ".claude/CLAUDE.md")) catch { _ => "" }
+        assert claude_md.contains("# User CLAUDE")
+        assert claude_md.contains("Keep me.")
+        assert claude_md.contains("<!-- kite-harness:memory:start -->")
+
+        // Second plan must be 100% Skip (zero drift)
+        let plan2 = plan_harness(home, opts) catch { err => { std.test.fail_msg("plan2 failed: ${err}"); return } }
+        assert !plan2.has_changes
+        assert plan2.create_count == 0u64
+        assert plan2.update_count == 0u64
+        assert plan2.disable_count == 0u64
+        assert plan2.skip_count == plan1.actions.len()
+    }
+}
+
+test "plan_disables_legacy_rules_and_mcp" {
+    provide { HarnessFs.Memory } {
+        let home = "/home/dev"
+        let rules_dir = fs_join(home, ".gemini/config/rules")
+        HarnessFs.mkdir(rules_dir)
+        HarnessFs.write_file(fs_join(rules_dir, "engram-memory.md"), "legacy rule")
+        HarnessFs.write_file(
+            fs_join(home, ".gemini/config/mcp_config.json"),
+            "{\"mcpServers\":{\"engram\":{\"command\":\"engram\"}}}",
+        )
+
+        let opts = HarnessOptions {
+            hosts: [.Antigravity]
+            components: [.MemoryMcp, .AlwaysOnRules]
+            profile: .Balanced
+            replace_external_memory: true
+            include_permission_guardrails: false
+            kite_bin: "kite"
+            memory_http_url: .None
+            memory_http_token: .None
+        }
+        let plan = plan_harness(home, opts) catch { err => { std.test.fail_msg("plan failed: ${err}"); return } }
+        assert plan.disable_count == 1u64
+        assert plan.update_count == 1u64
+
+        apply_plan_to_fs(plan)
+        assert !HarnessFs.is_file(fs_join(rules_dir, "engram-memory.md"))
+        let mcp = HarnessFs.read_file(fs_join(home, ".gemini/config/mcp_config.json")) catch { _ => "" }
+        assert !mcp.contains("engram")
+        assert mcp.contains("kite-memory")
+    }
+}
+
+// ============================================================================
+// Doctor Checks
+// ============================================================================
+
+test "doctor_healthy_after_sync" {
+    provide { HarnessFs.Memory } {
+        let home = "/home/dev"
+        HarnessFs.mkdir(fs_join(home, ".claude"))
+        HarnessFs.mkdir(fs_join(home, ".cursor"))
+
+        let opts = default_harness_options()
+        let plan = plan_harness(home, opts) catch { err => { std.test.fail_msg("plan failed: ${err}"); return } }
+        apply_plan_to_fs(plan)
+
+        let report = run_harness_doctor(home, healthy_memory_snapshot())
+        assert report.ok
+        assert report.checks.len() == 6u64
+        std.test.assert_eq("mcp check", find_check(report, "kite_memory_mcp_wired").status, "ok")
+        std.test.assert_eq("split brain", find_check(report, "split_brain_external_memory").status, "ok")
+        std.test.assert_eq("rule budget", find_check(report, "always_on_rule_budget").status, "ok")
+        std.test.assert_eq("hooks check", find_check(report, "hooks_installed").status, "ok")
+        std.test.assert_eq("mem db", find_check(report, "memory_db_health").status, "ok")
+        std.test.assert_eq("backup store", find_check(report, "backup_store_health").status, "ok")
+
+        let text = format_harness_doctor_text(report)
+        assert text.contains("kite harness doctor [OK]")
+    }
+}
+
+test "doctor_detects_over_budget_split_brain_and_bad_backup" {
+    provide { HarnessFs.Memory } {
+        let home = "/home/dev"
+        HarnessFs.mkdir(fs_join(home, ".claude"))
+        HarnessFs.write_file(
+            fs_join(home, ".claude.json"),
+            "{\"mcpServers\":{\"engram\":{\"command\":\"engram\"}}}",
+        )
+
+        // Create > 40 KiB CLAUDE.md
+        let buf = std.bytes.Bytes.with_capacity(42_000u64)
+        let i: u64 = 0u64
+        while i < 42_000u64 {
+            buf.push_byte(97u8)
+            i += 1u64
+        }
+        let huge = buf.to_str() catch { _ => "" }
+        HarnessFs.write_file(fs_join(home, ".claude/CLAUDE.md"), huge)
+
+        // Create corrupt backup dir missing manifest.json
+        HarnessFs.mkdir(fs_join(home, ".kite/harness/backups/bk-001"))
+
+        let mh = HarnessMemoryHealth {
+            ok: true
+            schema_version: 4
+            required_schema_version: 5
+            missing_tables: Vec.new<str>()
+            active_observations: 10
+            review_due: 2
+            pending_judgments: 1
+            error: .None
+        }
+
+        let report = run_harness_doctor(home, mh)
+        assert !report.ok
+        std.test.assert_eq("mcp missing warn", find_check(report, "kite_memory_mcp_wired").status, "warn")
+        std.test.assert_eq("split brain warn", find_check(report, "split_brain_external_memory").status, "warn")
+        std.test.assert_eq("over budget fail", find_check(report, "always_on_rule_budget").status, "fail")
+        std.test.assert_eq("mem db warn", find_check(report, "memory_db_health").status, "warn")
+        std.test.assert_eq("backup fail", find_check(report, "backup_store_health").status, "fail")
+    }
+}

@@ -1,0 +1,1299 @@
+namespace kite_ctx.core.budget
+
+/// Default inline byte budget for standard MCP host windows.
+pub const DEFAULT_INLINE_MAX_BYTES: u64 = 8_800u64
+
+/// Default inline byte budget for large-window MCP host clients.
+pub const DEFAULT_LARGE_WINDOW_INLINE_BYTES: u64 = 16_384u64
+
+/// Head allocation ratio for general Head-Tail truncation (38% head / 62% tail).
+pub const GENERAL_HEAD_RATIO: f64 = 0.38
+
+/// Head allocation ratio for failure-focused Head-Tail truncation (28% head / 72% tail).
+pub const FAILURE_HEAD_RATIO: f64 = 0.28
+
+priv const DEFAULT_PROTECTED_TAIL_LINES: u64 = 15u64
+priv const GREEN_RUN_MIN_LINES: u64 = 4u64
+
+priv const BENIGN_ZERO_PATTERN: str = "(?i)\\b(?:0\\s+(?:errors?|warnings?|failed|failures?)|(?:errors?|warnings?|failed|failures?):\\s*0)\\b"
+priv const DANGER_TOKEN_PATTERN: str = "(?i)(?:\\b(?:error|errors|fatal|panic|panicked|fail|failed|failing|failure|failures|exception|traceback|assertion|warning|warnings|aborted|segfault|timeout|unhandled|broken|rejected|stacktrace|5xx)\\b|timed\\s+out|not\\s+ok|\\berror\\[E\\d+\\]|\\bTS\\d{3,5}\\b|[✗✘❌✖])"
+priv const JSON_DANGER_TOKEN_PATTERN: str = "(?i)(?:\\b(?:error|errors|err|fatal|panic|panicked|fail|failed|failing|failure|failures|exception|traceback|stack|stacktrace|segfault|unhandled|5xx)\\b|\\b50[0-9]\\b|(?:http(?:/\\d\\.\\d)?|status(?:_?code)?|returned|got|resp(?:onse)?)\\s*[:=]?\\s*5\\d{2}\\b)"
+priv const GREEN_BUILD_LINE_PATTERN: str = "(?i)^(?:test\\s+.+\\.\\.\\.\\s*ok\\s*$|ok\\s+\\S+\\s+[\\d.]+|\\S+\\s+PASSED\\b|built in \\d|added \\d+ packages)"
+priv const BANNER_LINE_PATTERN: str = "^\\s*[=\\-*~_─━═╭╮╰╯│]{4,}\\s*$"
+priv const CCR_TOKEN_PATTERN: str = "<<ccr:[A-Za-z0-9_-]+>>"
+
+priv fn compile_re(pattern: str) -> Option<regex.Matcher> {
+    try {
+        .Some(regex.Matcher.compile(pattern, .{})?)
+    } catch {
+        regex.Refused { .. } => .None
+    }
+}
+
+priv fn replace_all_re(m: regex.Matcher, text: str, replacement: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let pos: u64 = 0u64
+    let n = text.len()
+    while pos <= n {
+        let hit = regex.find_at(m, text, pos)
+        match hit {
+            .Some(span) => {
+                if span.lo > pos {
+                    let seg: view str = text[pos..span.lo]
+                    out.push_str(seg)
+                }
+                out.push_str(replacement)
+                if span.hi > pos {
+                    pos = span.hi
+                } else {
+                    if pos >= n {
+                        break
+                    }
+                    let dec = std.text.decode_char(text, pos)
+                    let ch_end = pos + dec.len
+                    let seg: view str = text[pos..ch_end]
+                    out.push_str(seg)
+                    pos = ch_end
+                }
+            }
+            .None => {
+                if pos < n {
+                    let rest: view str = text[pos..n]
+                    out.push_str(rest)
+                }
+                break
+            }
+        }
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed => text.clone()
+    }
+}
+
+priv fn trim_end_cr(s: view str) -> view str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '\r' {
+        end -= 1u64
+    }
+    s[0u64..end]
+}
+
+priv fn trim_end_newlines(s: view str) -> view str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == '\r' || b == '\n' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end]
+}
+
+priv fn trim_start_newlines(s: view str) -> view str {
+    let start: u64 = 0u64
+    let n = s.len()
+    while start < n && s.byte(start) == '\n' {
+        start += 1u64
+    }
+    s[start..n]
+}
+
+priv fn strip_ansi_clean(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pending = ansi.Pending.None
+    let n = raw.len()
+    let i: u64 = 0u64
+    let line_start: u64 = 0u64
+    while i < n {
+        if raw.byte(i) == '\r' {
+            // Check for `\r\x1b[2K` erase-line sequence to clear the current line buffer.
+            if i + 4u64 < n && raw.byte(i + 1u64) == 0x1bu8 && raw.byte(i + 2u64) == '[' && raw.byte(i + 3u64) == '2' && raw.byte(i + 4u64) == 'K' {
+                let keep_end = line_start
+                let kept_vec = out.view_of()
+                let rebuilt = std.bytes.Bytes.with_capacity(n)
+                if keep_end > 0u64 && keep_end <= kept_vec.len() {
+                    rebuilt.push_bytes(kept_vec[0u64..keep_end])
+                }
+                out = move rebuilt
+                pending = .None
+                i += 5u64
+                continue
+            }
+        }
+        let next = i + 1u64
+        if raw.byte(i) == '\n' {
+            out.push_byte('\n')
+            line_start = out.len()
+            i = next
+            continue
+        }
+        let chunk: view str = raw[i..n]
+        let stop: u64 = 0u64
+        while stop < chunk.len() {
+            let b = chunk.byte(stop)
+            if b == '\n' || b == '\r' {
+                break
+            }
+            stop += 1u64
+        }
+        let seg: view str = chunk[0u64..stop]
+        ansi.strip_into(seg, mut pending, ansi.Strip.All, mut out)
+        i += stop
+        if i < n && raw.byte(i) == '\r' {
+            if !(i + 4u64 < n && raw.byte(i + 1u64) == 0x1bu8 && raw.byte(i + 2u64) == '[' && raw.byte(i + 3u64) == '2' && raw.byte(i + 4u64) == 'K') {
+                i += 1u64
+            }
+        }
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed => raw.clone()
+    }
+}
+
+priv fn minify_blank_lines_local(text: str) -> str {
+    let out: Vec<str> = []
+    let blank_run: u64 = 0u64
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line: view str = text[start..end]
+        if line.trim_view().is_empty() {
+            blank_run += 1u64
+            if blank_run <= 1u64 {
+                out.push("")
+            }
+        } else {
+            blank_run = 0u64
+            out.push(line.to_owned())
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Return the default inline byte MTU for a given MCP host client name.
+pub fn host_default_inline_mtu(client: str) -> u64 {
+    let lower = std.text.ascii_lower_str(client.trim_view().to_owned())
+    if lower == "claude-code" || lower == "claude-desktop" || lower == "codex" || lower == "cursor" {
+        DEFAULT_LARGE_WINDOW_INLINE_BYTES
+    } else {
+        DEFAULT_INLINE_MAX_BYTES
+    }
+}
+
+/// Return the longest valid UTF-8 prefix of `s` whose byte length is `<= max_bytes`.
+pub fn slice_utf8_prefix(s: str, max_bytes: u64) -> str {
+    if max_bytes >= s.len() {
+        return s.clone()
+    }
+    let end = max_bytes
+    while end > 0u64 && !s.is_char_boundary(end) {
+        end -= 1u64
+    }
+    let sub: view str = s[0u64..end]
+    sub.to_owned()
+}
+
+/// Return the longest valid UTF-8 suffix of `s` whose byte length is `<= max_bytes`.
+pub fn slice_utf8_suffix(s: str, max_bytes: u64) -> str {
+    if max_bytes >= s.len() {
+        return s.clone()
+    }
+    let start = s.len() - max_bytes
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1u64
+    }
+    let sub: view str = s[start..s.len()]
+    sub.to_owned()
+}
+
+/// Detect a CommonMark fenced code block marker (`0..=3` leading spaces + `>= 3` backticks or `~`)
+/// at the start of `line`. Returns `.Some((fence_byte, count))` when valid.
+pub fn fence_marker(line: str) -> Option<(u8, u64)> {
+    let trimmed_cr: view str = trim_end_cr(line)
+    let n = trimmed_cr.len()
+    let spaces: u64 = 0u64
+    while spaces < n && trimmed_cr.byte(spaces) == ' ' {
+        spaces += 1u64
+        if spaces > 3u64 {
+            return .None
+        }
+    }
+    if spaces >= n {
+        return .None
+    }
+    let ch = trimmed_cr.byte(spaces)
+    if ch != '`' && ch != '~' {
+        return .None
+    }
+    let count: u64 = 0u64
+    while spaces + count < n && trimmed_cr.byte(spaces + count) == ch {
+        count += 1u64
+    }
+    if count < 3u64 {
+        return .None
+    }
+    if ch == '`' {
+        let j = spaces + count
+        while j < n {
+            if trimmed_cr.byte(j) == '`' {
+                return .None
+            }
+            j += 1u64
+        }
+    }
+    .Some((ch, count))
+}
+
+priv fn is_closing_fence(line: str, open_ch: u8, open_len: u64) -> bool {
+    let trimmed_cr: view str = trim_end_cr(line)
+    let n = trimmed_cr.len()
+    let spaces: u64 = 0u64
+    while spaces < n && trimmed_cr.byte(spaces) == ' ' {
+        spaces += 1u64
+        if spaces > 3u64 {
+            return false
+        }
+    }
+    let count: u64 = 0u64
+    while spaces + count < n && trimmed_cr.byte(spaces + count) == open_ch {
+        count += 1u64
+    }
+    if count < open_len {
+        return false
+    }
+    let j = spaces + count
+    while j < n {
+        let b = trimmed_cr.byte(j)
+        if b != ' ' && b != '\t' {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+/// Tracks open CommonMark fenced code blocks across lines so truncated
+/// Markdown snippets can be cleanly closed before inserting truncation or CCR markers.
+@derive(Copy, Eq, Show)
+pub struct FenceTracker {
+    pub open: Option<(u8, u64)> = .None
+}
+
+pub fn FenceTracker.new() -> FenceTracker {
+    FenceTracker { open: .None }
+}
+
+pub fn FenceTracker.feed_line(mut ft: FenceTracker, line: str) {
+    match ft.open {
+        .None => {
+            if fence_marker(line) is .Some(pair) {
+                ft.open = .Some(pair)
+            }
+        }
+        .Some((open_ch, open_len)) => {
+            if is_closing_fence(line, open_ch, open_len) {
+                ft.open = .None
+            }
+        }
+    }
+}
+
+pub fn FenceTracker.feed_text(mut ft: FenceTracker, text: str) {
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line: view str = text[start..end]
+        ft.feed_line(line.to_owned())
+    }
+}
+
+pub fn FenceTracker.is_open(ft: FenceTracker) -> bool {
+    ft.open is .Some(_)
+}
+
+pub fn FenceTracker.closing_fence(ft: FenceTracker) -> Option<str> {
+    match ft.open {
+        .None => .None
+        .Some((ch, len)) => {
+            let out = std.bytes.Bytes.with_capacity(len)
+            let i: u64 = 0u64
+            while i < len {
+                out.push_byte(ch)
+                i += 1u64
+            }
+            try {
+                .Some(std.bytes.Bytes.into_str(move out)?)
+            } catch {
+                Malformed => .None
+            }
+        }
+    }
+}
+
+/// Truncate `text` to at most `max_bytes` UTF-8 bytes while closing any open CommonMark
+/// fenced code block within `max_bytes`.
+pub fn truncate_utf8_fence_safe(text: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 {
+        return ""
+    }
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+
+    let budget = max_bytes
+    let attempt: u64 = 0u64
+    while attempt < 3u64 {
+        attempt += 1u64
+        let prefix = slice_utf8_prefix(text, budget)
+        let tracker = FenceTracker.new()
+        tracker.feed_text(prefix)
+        let .Some(close) = tracker.closing_fence() else {
+            return prefix
+        }
+        let sep = if prefix.is_empty() || prefix.ends_with("\n") { "" } else { "\n" }
+        let close_cost = sep.len() + close.len()
+        if prefix.len() + close_cost <= max_bytes {
+            let out = prefix
+            out.push(sep)
+            out.push(close)
+            return out
+        }
+        let sub = close.len() + 1u64
+        let next_budget = if max_bytes > sub { max_bytes - sub } else { 0u64 }
+        if next_budget == budget {
+            break
+        }
+        budget = next_budget
+    }
+
+    slice_utf8_prefix(text, max_bytes)
+}
+
+priv fn extract_trailing_ccr(text: str) -> (str, Option<str>) {
+    let trimmed_end: view str = trim_end_newlines(text)
+    let .Some(re) = compile_re(CCR_TOKEN_PATTERN) else {
+        return (text.clone(), .None)
+    }
+    let last_span: Option<regex.Span> = .None
+    let pos: u64 = 0u64
+    while pos <= trimmed_end.len() {
+        let hit = regex.find_at(re, trimmed_end.to_owned(), pos)
+        match hit {
+            .Some(span) => {
+                last_span = .Some(span)
+                if span.hi > pos {
+                    pos = span.hi
+                } else {
+                    break
+                }
+            }
+            .None => break
+        }
+    }
+    let .Some(m) = last_span else {
+        return (text.clone(), .None)
+    }
+    if m.hi != trimmed_end.len() {
+        return (text.clone(), .None)
+    }
+    let prefix_before: view str = trimmed_end[0u64..m.lo]
+    let line_start: u64 = try {
+        prefix_before.rfind("\n")? + 1u64
+    } catch {
+        NotFound => 0u64
+    }
+    let last_line_prefix: view str = trimmed_end[line_start..m.lo].trim_view()
+    if line_start > 0u64 && (last_line_prefix.is_empty() || last_line_prefix.starts_with("...")) {
+        let body_raw: view str = trimmed_end[0u64..line_start]
+        let body: view str = trim_end_newlines(body_raw)
+        let notice: view str = trimmed_end[line_start..trimmed_end.len()].trim_view()
+        return (body.to_owned(), .Some(notice.to_owned()))
+    }
+    let body_raw: view str = trimmed_end[0u64..m.lo]
+    let body: view str = body_raw.trim_view()
+    let tok: view str = trimmed_end[m.lo..m.hi]
+    (body.to_owned(), .Some(tok.to_owned()))
+}
+
+priv fn snap_head_newline(body: str, raw_head: str) -> str {
+    if raw_head.len() >= body.len() {
+        return raw_head.clone()
+    }
+    if raw_head.len() < body.len() && body.byte(raw_head.len()) == '\n' {
+        return raw_head.clone()
+    }
+    let found_nl: Option<u64> = try {
+        .Some(raw_head.rfind("\n")?)
+    } catch {
+        NotFound => .None
+    }
+    if found_nl is .Some(nl) {
+        if nl > raw_head.len() / 2u64 {
+            let sub: view str = raw_head[0u64..nl]
+            return sub.to_owned()
+        }
+    }
+    raw_head.clone()
+}
+
+priv fn snap_tail_newline(body: str, raw_tail: str) -> str {
+    let tail_start = if body.len() > raw_tail.len() { body.len() - raw_tail.len() } else { 0u64 }
+    if tail_start == 0u64 || body.byte(tail_start - 1u64) == '\n' {
+        return raw_tail.clone()
+    }
+    let found_nl: Option<u64> = try {
+        .Some(raw_tail.find("\n")?)
+    } catch {
+        NotFound => .None
+    }
+    if found_nl is .Some(nl) {
+        let after = nl + 1u64
+        let surviving = if raw_tail.len() > after { raw_tail.len() - after } else { 0u64 }
+        if surviving > raw_tail.len() / 2u64 {
+            let sub: view str = raw_tail[after..raw_tail.len()]
+            return sub.to_owned()
+        }
+    }
+    raw_tail.clone()
+}
+
+priv fn join_head_tail(h: str, mid_sep: str, t: str) -> str {
+    if h.is_empty() && !t.is_empty() {
+        let out = trim_start_newlines(mid_sep).to_owned()
+        out.push(t)
+        out
+    } else if t.is_empty() && !h.is_empty() {
+        let out = h.clone()
+        out.push(trim_end_newlines(mid_sep))
+        out
+    } else {
+        let out = h.clone()
+        out.push(mid_sep)
+        out.push(t)
+        out
+    }
+}
+
+/// Truncate `text` to at most `max_bytes` UTF-8 bytes using a Head-Tail split (`head_ratio`),
+/// snapping cuts to newline boundaries when `>50%` of the slice survives and preserving any
+/// trailing `<<ccr:...>>` notice.
+pub fn truncate_utf8_head_tail(text: str, max_bytes: u64, head_ratio: f64, notice_template: Option<str>) -> str {
+    if max_bytes == 0u64 {
+        return ""
+    }
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+
+    let (body, extracted_ccr) = extract_trailing_ccr(text)
+    let mid_notice: Option<str> = .None
+    let trailing_ccr = extracted_ccr
+
+    if notice_template is .Some(raw_tmpl) {
+        let tmpl: view str = raw_tmpl.trim_view()
+        if !tmpl.is_empty() {
+            if tmpl.starts_with("<<ccr:") && tmpl.ends_with(">>") {
+                trailing_ccr = .Some(tmpl.to_owned())
+            } else {
+                mid_notice = .Some(tmpl.to_owned())
+            }
+        }
+    }
+
+    let trailing = match trailing_ccr {
+        .Some(n) => {
+            let t = "\n"
+            t.push(n)
+            t
+        }
+        .None => ""
+    }
+
+    if trailing.len() >= max_bytes {
+        if trailing_ccr is .Some(bare) {
+            if bare.len() <= max_bytes {
+                let prefix_space = max_bytes - bare.len()
+                if prefix_space > 1u64 {
+                    let head = truncate_utf8_fence_safe(body, prefix_space - 1u64)
+                    head.push("\n")
+                    head.push(bare)
+                    return head
+                }
+                return bare.clone()
+            }
+        }
+        return truncate_utf8_fence_safe(text, max_bytes)
+    }
+
+    let avail = max_bytes - trailing.len()
+    let omitted_est = if body.len() > avail { body.len() - avail } else { 0u64 }
+    let raw_mid = match mid_notice {
+        .Some(tmpl) => {
+            let est_str = ""
+            std.text.push_u64(mut est_str, omitted_est)
+            let formatted = tmpl.replace("{omitted}", est_str).replace("{bytes}", est_str)
+            let s = ""
+            if !formatted.starts_with("\n") {
+                s.push("\n")
+            }
+            s.push(formatted)
+            if !formatted.ends_with("\n") {
+                s.push("\n")
+            }
+            s
+        }
+        .None => {
+            let s = "\n... [omitted "
+            std.text.push_u64(mut s, omitted_est)
+            s.push(" bytes] ...\n")
+            s
+        }
+    }
+
+    let mid_sep = if raw_mid.len() + 2u64 <= avail {
+        raw_mid
+    } else if 7u64 <= avail {
+        "\n...\n"
+    } else {
+        let head = truncate_utf8_fence_safe(body, avail)
+        head.push(trailing)
+        return head
+    }
+
+    let content_budget = avail - mid_sep.len()
+    let ratio = if std.f64.is_finite(head_ratio) {
+        std.f64.clamp(head_ratio, 0.0, 1.0)
+    } else {
+        GENERAL_HEAD_RATIO
+    }
+    let head_budget = std.f64.floor(content_budget.to_f64() * ratio).to_u64()
+
+    let raw_head = slice_utf8_prefix(body, head_budget)
+    let initial_head = snap_head_newline(body, raw_head)
+    let head_tracker = FenceTracker.new()
+    head_tracker.feed_text(initial_head)
+    let head_owned = match head_tracker.closing_fence() {
+        .Some(close) => {
+            let sep = if initial_head.is_empty() || initial_head.ends_with("\n") { "" } else { "\n" }
+            let close_cost = sep.len() + close.len()
+            if initial_head.len() + close_cost <= head_budget {
+                let h = initial_head
+                h.push(sep)
+                h.push(close)
+                h
+            } else if head_budget > close.len() + 1u64 {
+                let shrunk_raw = slice_utf8_prefix(body, head_budget - close.len() - 1u64)
+                let shrunk_head = snap_head_newline(body, shrunk_raw)
+                let recheck = FenceTracker.new()
+                recheck.feed_text(shrunk_head)
+                match recheck.closing_fence() {
+                    .Some(close2) => {
+                        let sep2 = if shrunk_head.is_empty() || shrunk_head.ends_with("\n") { "" } else { "\n" }
+                        if shrunk_head.len() + sep2.len() + close2.len() <= head_budget {
+                            let h = shrunk_head
+                            h.push(sep2)
+                            h.push(close2)
+                            h
+                        } else {
+                            truncate_utf8_fence_safe(shrunk_head, head_budget)
+                        }
+                    }
+                    .None => shrunk_head
+                }
+            } else {
+                truncate_utf8_fence_safe(initial_head, head_budget)
+            }
+        }
+        .None => initial_head
+    }
+
+    let tail_budget = if content_budget > head_owned.len() { content_budget - head_owned.len() } else { 0u64 }
+    let raw_tail = slice_utf8_suffix(body, tail_budget)
+    let tail = snap_tail_newline(body, raw_tail)
+
+    let body_out = join_head_tail(head_owned, mid_sep, tail)
+    let full_tracker = FenceTracker.new()
+    full_tracker.feed_text(body_out)
+    if full_tracker.closing_fence() is .Some(close_tail) {
+        let sep = if body_out.ends_with("\n") { "" } else { "\n" }
+        let close_cost = sep.len() + close_tail.len()
+        if body_out.len() + close_cost <= avail {
+            body_out.push(sep)
+            body_out.push(close_tail)
+        } else if tail.len() > close_tail.len() + 1u64 {
+            let trimmed_tail = slice_utf8_suffix(tail, tail.len() - close_tail.len() - 1u64)
+            let cand = join_head_tail(head_owned, mid_sep, trimmed_tail)
+            let recheck = FenceTracker.new()
+            recheck.feed_text(cand)
+            match recheck.closing_fence() {
+                .Some(close2) => {
+                    let sep2 = if cand.ends_with("\n") { "" } else { "\n" }
+                    if cand.len() + sep2.len() + close2.len() <= avail {
+                        cand.push(sep2)
+                        cand.push(close2)
+                        body_out = cand
+                    } else {
+                        body_out = truncate_utf8_fence_safe(body_out, avail)
+                    }
+                }
+                .None => {
+                    body_out = cand
+                }
+            }
+        } else {
+            body_out = truncate_utf8_fence_safe(body_out, avail)
+        }
+    }
+
+    body_out.push(trailing)
+    if body_out.len() <= max_bytes {
+        body_out
+    } else {
+        slice_utf8_prefix(body_out, max_bytes)
+    }
+}
+
+/// Fairly allocate `total_budget` bytes across items via progressive water-filling so short
+/// items retain 100% of their bytes and surplus flows equally to larger items.
+pub fn compute_water_fill_budgets(sizes: [u64], total_budget: u64, min_per_item: u64) -> Vec<u64> {
+    let n = sizes.len()
+    if n == 0u64 {
+        return []
+    }
+    if total_budget == 0u64 {
+        return Vec.filled<u64>(n, 0u64)
+    }
+    let total_needed: u64 = 0u64
+    let k: u64 = 0u64
+    while k < n {
+        total_needed += sizes[k]
+        k += 1u64
+    }
+    if total_needed <= total_budget {
+        let out: Vec<u64> = []
+        let j: u64 = 0u64
+        while j < n {
+            out.push(sizes[j])
+            j += 1u64
+        }
+        return out
+    }
+
+    let alloc: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    if min_per_item > 0u64 {
+        let floor_sum: u64 = 0u64
+        let j: u64 = 0u64
+        while j < n {
+            let f = if sizes[j] < min_per_item { sizes[j] } else { min_per_item }
+            floor_sum += f
+            j += 1u64
+        }
+        if floor_sum <= total_budget {
+            let j2: u64 = 0u64
+            while j2 < n {
+                alloc[j2] = if sizes[j2] < min_per_item { sizes[j2] } else { min_per_item }
+                j2 += 1u64
+            }
+        }
+    }
+
+    let alloc_sum: u64 = 0u64
+    let s_idx: u64 = 0u64
+    while s_idx < n {
+        alloc_sum += alloc[s_idx]
+        s_idx += 1u64
+    }
+    let remaining = if total_budget > alloc_sum { total_budget - alloc_sum } else { 0u64 }
+
+    let active: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < n {
+        if alloc[i] < sizes[i] {
+            active.push(i)
+        }
+        i += 1u64
+    }
+    active.sort_by { a, b =>
+        let na = sizes[a] - alloc[a]
+        let nb = sizes[b] - alloc[b]
+        if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+    }
+
+    let pos: u64 = 0u64
+    let alen = active.len()
+    while pos < alen {
+        if remaining == 0u64 {
+            break
+        }
+        let rem_count = alen - pos
+        let fair_share = remaining / rem_count
+        let idx = active[pos]
+        let need = sizes[idx] - alloc[idx]
+        if need <= fair_share {
+            alloc[idx] += need
+            remaining -= need
+            pos += 1u64
+        } else {
+            let extra = remaining % rem_count
+            let offset: u64 = 0u64
+            while pos + offset < alen {
+                let j = active[pos + offset]
+                let bump: u64 = if offset < extra { 1u64 } else { 0u64 }
+                let add = fair_share + bump
+                let cap = sizes[j] - alloc[j]
+                let give = if add < cap { add } else { cap }
+                alloc[j] += give
+                remaining = if remaining > give { remaining - give } else { 0u64 }
+                offset += 1u64
+            }
+            break
+        }
+    }
+
+    alloc
+}
+
+/// Allocate `budget` bytes across sections while honoring explicit per-section
+/// `reserve_output_bytes` proportionally, filling smaller needs first and redistributing
+/// any unused surplus across remaining sections under `budget`.
+pub fn fit_sections_with_reservations(needs: [u64], reservations: [Option<u64>], budget: u64) -> Vec<u64> {
+    let n = needs.len()
+    if n == 0u64 {
+        return []
+    }
+    if budget == 0u64 {
+        return Vec.filled<u64>(n, 0u64)
+    }
+    let total_need: u64 = 0u64
+    let k: u64 = 0u64
+    while k < n {
+        total_need += needs[k]
+        k += 1u64
+    }
+    if total_need <= budget {
+        let out: Vec<u64> = []
+        let j: u64 = 0u64
+        while j < n {
+            out.push(needs[j])
+            j += 1u64
+        }
+        return out
+    }
+
+    let alloc: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let target_res: Vec<Option<u64>> = []
+    let res_total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let item_res: Option<u64> = if i < reservations.len() {
+            match reservations[i] {
+                .Some(r) => {
+                    let capped = if r < needs[i] { r } else { needs[i] }
+                    res_total += capped
+                    .Some(capped)
+                }
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        target_res.push(item_res)
+        i += 1u64
+    }
+
+    if res_total > 0u64 {
+        if res_total <= budget {
+            let j: u64 = 0u64
+            while j < n {
+                if target_res[j] is .Some(r) {
+                    alloc[j] = r
+                }
+                j += 1u64
+            }
+        } else {
+            let alloc_sum_res: u64 = 0u64
+            let j: u64 = 0u64
+            while j < n {
+                if target_res[j] is .Some(r) {
+                    let share = std.f64.floor((r.to_f64() * budget.to_f64()) / res_total.to_f64()).to_u64()
+                    let capped = if share < r { share } else { r }
+                    alloc[j] = capped
+                    alloc_sum_res += capped
+                }
+                j += 1u64
+            }
+            let rem = if budget > alloc_sum_res { budget - alloc_sum_res } else { 0u64 }
+            if rem > 0u64 {
+                let res_indices: Vec<u64> = []
+                let j2: u64 = 0u64
+                while j2 < n {
+                    if target_res[j2] is .Some(_) {
+                        res_indices.push(j2)
+                    }
+                    j2 += 1u64
+                }
+                res_indices.sort_by { a, b =>
+                    let va = match target_res[a] { .Some(x) => x, .None => 0u64 }
+                    let vb = match target_res[b] { .Some(x) => x, .None => 0u64 }
+                    if va < vb { .Less } else if va > vb { .Greater } else { .Equal }
+                }
+                let p: u64 = 0u64
+                while p < res_indices.len() && rem > 0u64 {
+                    let idx = res_indices[p]
+                    let cap = match target_res[idx] { .Some(x) => x, .None => 0u64 }
+                    if alloc[idx] < cap {
+                        alloc[idx] += 1u64
+                        rem -= 1u64
+                    }
+                    p += 1u64
+                }
+            }
+        }
+    }
+
+    let sum_after_res: u64 = 0u64
+    let m1: u64 = 0u64
+    while m1 < n {
+        sum_after_res += alloc[m1]
+        m1 += 1u64
+    }
+    let remaining_after_res = if budget > sum_after_res { budget - sum_after_res } else { 0u64 }
+    if remaining_after_res > 0u64 {
+        let unreserved: Vec<u64> = []
+        let unres_needs: Vec<u64> = []
+        let j: u64 = 0u64
+        while j < n {
+            let is_none = match target_res[j] { .None => true, .Some(_) => false }
+            if is_none && alloc[j] < needs[j] {
+                unreserved.push(j)
+                unres_needs.push(needs[j] - alloc[j])
+            }
+            j += 1u64
+        }
+        if !unreserved.is_empty() {
+            let unres_alloc = compute_water_fill_budgets(unres_needs, remaining_after_res, 0u64)
+            let p: u64 = 0u64
+            while p < unreserved.len() {
+                alloc[unreserved[p]] += unres_alloc[p]
+                p += 1u64
+            }
+        }
+    }
+
+    let sum_after_unres: u64 = 0u64
+    let m2: u64 = 0u64
+    while m2 < n {
+        sum_after_unres += alloc[m2]
+        m2 += 1u64
+    }
+    let surplus = if budget > sum_after_unres { budget - sum_after_unres } else { 0u64 }
+    if surplus > 0u64 {
+        let unmet: Vec<u64> = []
+        let unmet_needs: Vec<u64> = []
+        let j: u64 = 0u64
+        while j < n {
+            if alloc[j] < needs[j] {
+                unmet.push(j)
+                unmet_needs.push(needs[j] - alloc[j])
+            }
+            j += 1u64
+        }
+        if !unmet.is_empty() {
+            let unmet_alloc = compute_water_fill_budgets(unmet_needs, surplus, 0u64)
+            let p: u64 = 0u64
+            while p < unmet.len() {
+                alloc[unmet[p]] += unmet_alloc[p]
+                p += 1u64
+            }
+        }
+    }
+
+    alloc
+}
+
+/// Fit multiple `(label, body)` sections into `total_budget` UTF-8 bytes using water-filling
+/// allocation and Head-Tail folding on oversized sections.
+pub fn fit_sections_to_byte_budget(sections: [(str, str)], total_budget: u64, head_ratio: f64) -> Vec<(str, str)> {
+    let n = sections.len()
+    if n == 0u64 {
+        return []
+    }
+    let label_bytes: u64 = 0u64
+    let sizes: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < n {
+        let (label, body) = sections[i]
+        label_bytes += label.len()
+        sizes.push(body.len())
+        i += 1u64
+    }
+    let body_budget = if total_budget > label_bytes { total_budget - label_bytes } else { 0u64 }
+    let raw_min = body_budget / n
+    let min_per_item = if raw_min < 256u64 { raw_min } else { 256u64 }
+    let budgets = compute_water_fill_budgets(sizes, body_budget, min_per_item)
+
+    let out: Vec<(str, str)> = []
+    let j: u64 = 0u64
+    while j < n {
+        let (label, body) = sections[j]
+        let b = budgets[j]
+        let fitted = if body.len() <= b {
+            body.clone()
+        } else {
+            truncate_utf8_head_tail(body, b, head_ratio, .None)
+        }
+        out.push((label.clone(), move fitted))
+        j += 1u64
+    }
+    out
+}
+
+/// Strip benign zero-count phrases (`"0 errors"`, `"0 warnings"`, `"0 failed"`, `"errors: 0"`, etc.)
+/// case-insensitively before error/danger token checks.
+pub fn strip_benign_zero_counts(line: str) -> str {
+    let .Some(re) = compile_re(BENIGN_ZERO_PATTERN) else {
+        return line.clone()
+    }
+    replace_all_re(re, line, "")
+}
+
+priv fn has_danger_signal(line: str) -> bool {
+    let cleaned = strip_benign_zero_counts(line)
+    match compile_re(DANGER_TOKEN_PATTERN) {
+        .Some(re) => regex.is_match(re, cleaned)
+        .None => false
+    }
+}
+
+priv fn value_has_5xx_status(v: view std.json.Value) -> bool {
+    let keys: [str; 5] = ["status", "statusCode", "status_code", "http_status", "code"]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        if v.get_view(keys[i]) is .Some(field) {
+            if field.as_u64() is .Some(code) {
+                if code >= 500u64 && code <= 599u64 {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Detect single-line structured JSON logs at `trace`/`debug`/`info` levels (`10`/`20`/`30` or
+/// `"trace"`/`"debug"`/`"info"`) that do not carry error, 5xx, exception, panic, or stack tokens.
+pub fn is_json_low_level_log_line(line: str) -> bool {
+    let trimmed: view str = line.trim_view()
+    if !(trimmed.starts_with("{") && trimmed.ends_with("}")) {
+        return false
+    }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(trimmed.to_owned())?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(val) = parsed else {
+        return false
+    }
+    if !val.is_object() {
+        return false
+    }
+    let is_low_level = match val.get_view("level") {
+        .Some(lvl) => {
+            if lvl.as_u64() is .Some(n) {
+                n == 10u64 || n == 20u64 || n == 30u64
+            } else if lvl.as_str_view() is .Some(s) {
+                let lower = std.text.ascii_lower_str(s.trim_view().to_owned())
+                lower == "trace" || lower == "debug" || lower == "info"
+            } else {
+                false
+            }
+        }
+        .None => false
+    }
+    if !is_low_level || value_has_5xx_status(val) {
+        return false
+    }
+    let cleaned = strip_benign_zero_counts(trimmed.to_owned())
+    match compile_re(JSON_DANGER_TOKEN_PATTERN) {
+        .Some(re) => !regex.is_match(re, cleaned)
+        .None => true
+    }
+}
+
+priv fn has_word_prefix(lower: str, prefix: str) -> bool {
+    if !lower.starts_with(prefix) {
+        return false
+    }
+    if lower.len() == prefix.len() {
+        return true
+    }
+    let b = lower.byte(prefix.len())
+    let is_alnum = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+    !is_alnum
+}
+
+priv fn is_green_build_line(line: str) -> bool {
+    let trimmed: view str = line.trim_view()
+    if trimmed.is_empty() || has_danger_signal(trimmed.to_owned()) {
+        return false
+    }
+    let t = trimmed.to_owned()
+    if t.starts_with("✓ ") || t.starts_with("✔ ") || t.starts_with("✅ ") || t.starts_with("✓\t") || t.starts_with("✔\t") || t.starts_with("✅\t") {
+        return true
+    }
+    let lower = std.text.ascii_lower_str(t)
+    if has_word_prefix(lower, "compiling")
+        || has_word_prefix(lower, "downloading")
+        || has_word_prefix(lower, "downloaded")
+        || has_word_prefix(lower, "checking")
+        || has_word_prefix(lower, "fresh")
+        || has_word_prefix(lower, "locking")
+        || has_word_prefix(lower, "updating")
+        || has_word_prefix(lower, "documenting")
+        || has_word_prefix(lower, "blocking waiting for file lock")
+        || has_word_prefix(lower, "pass")
+        || lower.starts_with("--- pass:")
+        || lower.starts_with("=== run ")
+        || lower.starts_with("[ok]")
+        || lower.starts_with("[pass]")
+        || lower.starts_with("dist/")
+        || lower.starts_with("build/")
+        || lower.starts_with("assets/")
+        || lower.starts_with("transforming")
+        || lower.starts_with("rendering chunks")
+        || lower.starts_with("computing gzip size")
+        || lower.starts_with("modules transformed")
+        || has_word_prefix(lower, "up to date") {
+        return true
+    }
+    if lower.starts_with("test ") && lower.ends_with("... ok") {
+        return true
+    }
+    match compile_re(GREEN_BUILD_LINE_PATTERN) {
+        .Some(re) => regex.is_match(re, t)
+        .None => false
+    }
+}
+
+/// Collapse contiguous runs (`>= 4` non-empty lines) of green/passing build/test/bundler noise
+/// outside the last `protected_tail_lines`, sparing any line matching danger tokens after
+/// `strip_benign_zero_counts`.
+pub fn fold_green_build_lines(lines: [str], protected_tail_lines: u64) -> Vec<str> {
+    let n = lines.len()
+    let head_limit = if n > protected_tail_lines { n - protected_tail_lines } else { 0u64 }
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+
+    while i < head_limit {
+        if is_green_build_line(lines[i]) {
+            let start = i
+            while i < head_limit && is_green_build_line(lines[i]) {
+                i += 1u64
+            }
+            let run_len = i - start
+            if run_len >= GREEN_RUN_MIN_LINES {
+                let msg = "... ("
+                std.text.push_u64(mut msg, run_len)
+                msg.push(" passing/build lines collapsed)")
+                out.push(move msg)
+            } else {
+                let j = start
+                while j < i {
+                    out.push(lines[j].clone())
+                    j += 1u64
+                }
+            }
+        } else {
+            out.push(lines[i].clone())
+            i += 1u64
+        }
+    }
+
+    let t = head_limit
+    while t < n {
+        out.push(lines[t].clone())
+        t += 1u64
+    }
+    out
+}
+
+priv fn select_failure_clusters(lines: [str]) -> str {
+    let n = lines.len()
+    if n == 0u64 {
+        return ""
+    }
+
+    let failure_indices: Vec<u64> = []
+    let idx: u64 = 0u64
+    while idx < n {
+        let trimmed: view str = lines[idx].trim_view()
+        if !trimmed.is_empty() && has_danger_signal(trimmed.to_owned()) {
+            failure_indices.push(idx)
+        }
+        idx += 1u64
+    }
+
+    if failure_indices.is_empty() {
+        let all: Vec<str> = []
+        let j: u64 = 0u64
+        while j < n {
+            all.push(lines[j].clone())
+            j += 1u64
+        }
+        return std.text.join(all, "\n")
+    }
+
+    let keep: Vec<bool> = Vec.filled<bool>(n, false)
+    let pos: u64 = 0u64
+    while pos < failure_indices.len() {
+        let err_idx = failure_indices[pos]
+        let after: u64 = if pos == 0u64 { 8u64 } else { 3u64 }
+        let start = if err_idx > 0u64 { err_idx - 1u64 } else { 0u64 }
+        let raw_end = err_idx + after
+        let end = if raw_end < n - 1u64 { raw_end } else { n - 1u64 }
+        let k = start
+        while k <= end {
+            keep[k] = true
+            k += 1u64
+        }
+        pos += 1u64
+    }
+    let tail_start = if n > DEFAULT_PROTECTED_TAIL_LINES { n - DEFAULT_PROTECTED_TAIL_LINES } else { 0u64 }
+    let tk = tail_start
+    while tk < n {
+        keep[tk] = true
+        tk += 1u64
+    }
+
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < n {
+        if keep[i] {
+            out.push(lines[i].clone())
+            i += 1u64
+        } else {
+            let gap_start = i
+            while i < n && !keep[i] {
+                i += 1u64
+            }
+            let omitted = i - gap_start
+            if omitted == 1u64 {
+                out.push(lines[gap_start].clone())
+            } else {
+                let msg = "... ["
+                std.text.push_u64(mut msg, omitted)
+                msg.push(" lines omitted] ...")
+                out.push(move msg)
+            }
+        }
+    }
+
+    std.text.join(out, "\n")
+}
+
+/// Compact failing command/test output: strips ANSI + `\x1b[2K`, drops low-level JSON log lines,
+/// collapses green build runs, retains root-cause (`i-1..=i+8`) + secondary (`i-1..=i+3`) error
+/// clusters and the last 15 tail lines, and caps to `max_bytes` via `FAILURE_HEAD_RATIO` (`0.28`)
+/// while preserving `ccr_hint`.
+pub fn compact_failure_output(raw: str, max_bytes: u64, ccr_hint: Option<str>) -> str {
+    if max_bytes == 0u64 {
+        return ""
+    }
+
+    let cleaned = strip_ansi_clean(raw)
+    let filtered: Vec<str> = []
+    let at: u64 = 0u64
+    let n = cleaned.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(cleaned, mut at)
+        let line: view str = cleaned[start..end]
+        if !is_json_low_level_log_line(line.to_owned()) {
+            filtered.push(line.to_owned())
+        }
+    }
+    let folded = fold_green_build_lines(filtered, DEFAULT_PROTECTED_TAIL_LINES)
+    let body = select_failure_clusters(folded)
+
+    let hint: Option<str> = match ccr_hint {
+        .Some(h) => {
+            let th: view str = h.trim_view()
+            if th.is_empty() { .None } else { .Some(th.to_owned()) }
+        }
+        .None => .None
+    }
+    if hint is .Some(h) {
+        if !body.contains(h) {
+            if !body.is_empty() {
+                body.push("\n")
+            }
+            body.push(h)
+        }
+    }
+
+    truncate_utf8_head_tail(body, max_bytes, FAILURE_HEAD_RATIO, hint)
+}
+
+/// Compact passing command/test output by stripping ANSI, decorative banners, low-level JSON log
+/// lines, and individual passing test/compile lines, returning a crisp summary capped at `max_bytes`.
+pub fn summarize_passing_output(raw: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 {
+        return ""
+    }
+
+    let cleaned = strip_ansi_clean(raw)
+    let banner_re = compile_re(BANNER_LINE_PATTERN)
+    let kept: Vec<str> = []
+    let stripped_passing: u64 = 0u64
+
+    let at: u64 = 0u64
+    let n = cleaned.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(cleaned, mut at)
+        let line: view str = cleaned[start..end]
+        let trimmed: view str = line.trim_view()
+        if trimmed.is_empty() {
+            continue
+        }
+        let is_banner = match banner_re {
+            .Some(re) => regex.is_match(re, trimmed.to_owned())
+            .None => false
+        }
+        if is_json_low_level_log_line(trimmed.to_owned()) || is_banner {
+            continue
+        }
+        if is_green_build_line(trimmed.to_owned()) {
+            stripped_passing += 1u64
+            continue
+        }
+        kept.push(trimmed.to_owned())
+    }
+
+    let summary = if kept.is_empty() {
+        if stripped_passing > 0u64 {
+            let s = "ok ("
+            std.text.push_u64(mut s, stripped_passing)
+            s.push(" passing/build lines)")
+            s
+        } else {
+            ""
+        }
+    } else {
+        minify_blank_lines_local(std.text.join(kept, "\n"))
+    }
+
+    truncate_utf8_head_tail(summary, max_bytes, GENERAL_HEAD_RATIO, .None)
+}

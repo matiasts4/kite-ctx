@@ -1,0 +1,41 @@
+{
+  "generated_by": "src-tauri/target/release/kite-ctx.exe",
+  "vectors": [
+    {
+      "id": "ansi_and_repeats_log",
+      "kind": "log",
+      "input": "\u001b[32mINFO\u001b[0m boot start\n\u001b[33mWARN\u001b[0m retrying connection\n\u001b[33mWARN\u001b[0m retrying connection\n\u001b[33mWARN\u001b[0m retrying connection\n\u001b[33mWARN\u001b[0m retrying connection\n\u001b[33mWARN\u001b[0m retrying connection\n\u001b[31mERROR\u001b[0m timeout after 30s\n",
+      "rust_output": "INFO boot start\nWARN retrying connection\n... (repeated 5 times)\nERROR timeout after 30s\n\n"
+    },
+    {
+      "id": "grep_grouped",
+      "kind": "grep",
+      "input": "src/core/a.rs:10:pub fn alpha() {}\nsrc/core/a.rs:25:pub fn beta() {}\nsrc/core/b.rs:5:pub fn gamma() {}\nsrc/core/b.rs:42:pub fn delta() {}\n",
+      "rust_output": "src/core/a.rs\n10:pub fn alpha() {}\n25:pub fn beta() {}\nsrc/core/b.rs\n5:pub fn gamma() {}\n42:pub fn delta() {}\n\n"
+    },
+    {
+      "id": "paths_grouped",
+      "kind": "paths",
+      "input": "src/components/ui/Button.tsx\nsrc/components/ui/Input.tsx\nsrc/components/ui/Dialog.tsx\nsrc/components/ui/Card.tsx\nsrc/lib/utils/format.ts\nsrc/lib/utils/parse.ts\n",
+      "rust_output": "src/components/ui/\nButton.tsx\nInput.tsx\nDialog.tsx\nCard.tsx\nsrc/lib/utils/\nformat.ts\nparse.ts\n\n"
+    },
+    {
+      "id": "diff_compacted",
+      "kind": "diff",
+      "input": "diff --git a/src/lib.rs b/src/lib.rs\nindex 1234567..89abcdef 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,4 +1,4 @@\n fn main() {\n-    println!(\"old\");\n+    println!(\"new\");\n }\n",
+      "rust_output": "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,4 +1,4 @@\n fn main() {\n-    println!(\"old\");\n+    println!(\"new\");\n }\n\n"
+    },
+    {
+      "id": "json_tabular_crush",
+      "kind": "json",
+      "input": "[{\"id\":1,\"status\":\"error\",\"service\":\"kite-ctx\",\"latency_ms\":10,\"region\":\"us-east\"},{\"id\":2,\"status\":\"ok\",\"service\":\"kite-ctx\",\"latency_ms\":12,\"region\":\"us-east\"},{\"id\":3,\"status\":\"ok\",\"service\":\"kite-ctx\",\"latency_ms\":14,\"region\":\"us-east\"},{\"id\":4,\"status\":\"error\",\"service\":\"kite-ctx\",\"latency_ms\":16,\"region\":\"us-east\"},{\"id\":5,\"status\":\"ok\",\"service\":\"kite-ctx\",\"latency_ms\":18,\"region\":\"us-east\"},{\"id\":6,\"status\":\"ok\",\"service\":\"kite-ctx\",\"latency_ms\":20,\"region\":\"us-east\"},{\"id\":7,\"status\":\"error\",\"service\":\"kite-ctx\",\"latency_ms\":22,\"region\":\"us-east\"},{\"id\":8,\"status\":\"ok\",\"service\":\"kite-ctx\",\"latency_ms\":24,\"region\":\"us-east\"},{\"id\":9,\"status\":\"ok\",\"service\":\"kite-ctx\",\"latency_ms\":26,\"region\":\"us-east\"},{\"id\":10,\"status\":\"error\",\"service\":\"kite-ctx\",\"latency_ms\":28,\"region\":\"us-east\"},{\"id\":11,\"status\":\"ok\",\"service\":\"kite-ctx\",\"latency_ms\":30,\"region\":\"us-east\"},{\"id\":12,\"status\":\"ok\",\"service\":\"kite-ctx\",\"latency_ms\":32,\"region\":\"us-east\"}]",
+      "rust_output": "[12]{id:int,latency_ms:int,region:str,service:str,status:str}\n@region=[\"us-east\"]\n@service=[\"kite-ctx\"]\n1,10,0,0,error\n2,12,0,0,ok\n3,14,0,0,ok\n4,16,0,0,error\n5,18,0,0,ok\n6,20,0,0,ok\n7,22,0,0,error\n8,24,0,0,ok\n9,26,0,0,ok\n10,28,0,0,error\n11,30,0,0,ok\n12,32,0,0,ok\n"
+    },
+    {
+      "id": "dom_svg_style_elision",
+      "kind": "auto",
+      "input": "<!DOCTYPE html><html><head><style>body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } </style></head><body><svg viewBox=\"0 0 100 100\"><path d=\"M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 \"/></svg><button>Click me</button></body></html>",
+      "rust_output": "<!DOCTYPE html><html><head><style [elided: 435 chars]/></head><body><svg [elided: 325 chars]/><button>Click me</button></body></html>\n"
+    }
+  ]
+}

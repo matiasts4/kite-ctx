@@ -1,0 +1,672 @@
+namespace kite_ctx.runtime.daemon
+
+// Lightweight stdio MCP JSON-RPC response compressor (`kite ctx mcp-proxy`).
+// Mirrors Rust `kite_ctx::mcp_proxy`: forwards outbound JSON-RPC requests untouched while
+// tracking `tools/list` / `tools/call` metadata, deduplicating identical base64 screenshots
+// per `(session_id, tab_id)`, redacting sensitive browser headers/tokens, and compressing
+// oversized non-error `result.content[].text` blocks.
+
+pub const DEFAULT_MCP_MIN_BYTES: u64 = 1024u64
+
+/// Browser read strategy forwarded from outbound `tools/call` arguments.
+@derive(Copy, Eq, Show, std.Json)
+pub enum BrowserReadMode {
+    Auto
+    Full
+    Diff
+    Summary
+}
+
+pub fn BrowserReadMode.from_str_lossy(s: str) -> BrowserReadMode {
+    let lower = std.text.ascii_lower_str(s.trim())
+    match lower {
+        "full" => .Full
+        "diff" => .Diff
+        "summary" => .Summary
+        _ => .Auto
+    }
+}
+
+/// Metadata captured from an outbound JSON-RPC `tools/call` request so the matching
+/// response can be routed through stateful browser dedup, redaction, and compression.
+@derive(Eq, Show)
+pub struct McpToolCallMeta {
+    pub tool_name: str
+    pub tab_id: str
+    pub url: Option<str> = .None
+    pub mode: BrowserReadMode = .Auto
+    pub fresh: bool = false
+}
+
+/// Per-proxy-session tracking state mapping JSON-RPC IDs to tool call metadata and
+/// deduplicating identical base64 screenshots per `(session_id, tab_id)`.
+pub struct McpProxySessionState {
+    pub pending_calls: Map<str, McpToolCallMeta>
+    pub pending_tools_list_ids: Set<str>
+    pub seen_image_hashes: Map<str, Map<str, u64>>
+    pub turn_counter: u64
+    pub repo_key: Option<str> = .None
+    pub role: Option<str> = .None
+}
+
+pub fn McpProxySessionState.new() -> McpProxySessionState {
+    McpProxySessionState {
+        pending_calls: Map.new<str, McpToolCallMeta>()
+        pending_tools_list_ids: Set.new<str>()
+        seen_image_hashes: Map.new<str, Map<str, u64>>()
+        turn_counter: 0u64
+        repo_key: .None
+        role: .None
+    }
+}
+
+pub fn McpProxySessionState.with_context(repo_key: Option<str>, role: Option<str>) -> McpProxySessionState {
+    let rk = clean_opt_str(repo_key)
+    let rl = clean_opt_str(role)
+    McpProxySessionState {
+        pending_calls: Map.new<str, McpToolCallMeta>()
+        pending_tools_list_ids: Set.new<str>()
+        seen_image_hashes: Map.new<str, Map<str, u64>>()
+        turn_counter: 0u64
+        repo_key: move rk
+        role: move rl
+    }
+}
+
+pub fn McpProxySessionState.set_context(mut s: McpProxySessionState, repo_key: Option<str>, role: Option<str>) {
+    s.repo_key = clean_opt_str(repo_key)
+    s.role = clean_opt_str(role)
+}
+
+pub fn McpProxySessionState.resolved_repo_key(s: McpProxySessionState) -> str {
+    if s.repo_key is .Some(k) {
+        let trimmed = k.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    "default"
+}
+
+pub fn McpProxySessionState.resolved_role(s: McpProxySessionState) -> str {
+    if s.role is .Some(r) {
+        let trimmed = r.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    "default"
+}
+
+priv fn clean_opt_str(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(move t) }
+        }
+        .None => .None
+    }
+}
+
+priv fn jsonrpc_id_key_from_value(val: view std.json.Value) -> Option<str> {
+    let .Some(id_v) = val.get_view("id") else {
+        return .None
+    }
+    if id_v.as_str_view() is .Some(s) {
+        return .Some("s:$s")
+    }
+    if id_v.as_u64() is .Some(n) {
+        return .Some("n:$n")
+    }
+    if id_v.as_i64() is .Some(n) {
+        return .Some("n:$n")
+    }
+    .None
+}
+
+priv fn image_bucket_key(session_id: str, tab_id: str) -> str {
+    "$session_id|$tab_id"
+}
+
+/// Inspect an outbound stdin JSON-RPC request line and record `tools/list` IDs and `tools/call` metadata.
+pub fn McpProxySessionState.observe_request_line(mut s: McpProxySessionState, line: str) {
+    if !line.contains("\"tools/call\"") && !line.contains("\"tools/list\"") {
+        return
+    }
+    let parsed = std.json.Value.parse(line) catch {
+        std.json.Bad => return
+    }
+    let .Some(method_v) = parsed.get_view("method") else {
+        return
+    }
+    let .Some(method) = method_v.as_str_view() else {
+        return
+    }
+    let .Some(id_key) = jsonrpc_id_key_from_value(parsed) else {
+        return
+    }
+    if method == "tools/list" {
+        let _ = s.pending_tools_list_ids.insert(move id_key)
+        return
+    }
+    if method != "tools/call" {
+        return
+    }
+    let .Some(params) = parsed.get_view("params") else {
+        return
+    }
+    let .Some(name_v) = params.get_view("name") else {
+        return
+    }
+    let .Some(base_raw) = name_v.as_str_view() else {
+        return
+    }
+    let base_name = base_raw.trim()
+    if base_name.is_empty() {
+        return
+    }
+
+    let action: Option<str> = match params.get_view("arguments") {
+        .Some(args) => match args.get_view("action") {
+            .Some(av) => match av.as_str_view() {
+                .Some(a) => {
+                    let t = a.trim()
+                    if t.is_empty() { Option.None } else { Option.Some(move t) }
+                }
+                .None => Option.None
+            }
+            .None => Option.None
+        }
+        .None => Option.None
+    }
+    let tool_name = match action {
+        .Some(act) => "$base_name:$act"
+        .None => base_name.clone()
+    }
+
+    let tab_id = match params.get_view("arguments") {
+        .Some(args) => {
+            let tv: Option<view std.json.Value> = match args.get_view("tab_id") {
+                .Some(v) => .Some(v)
+                .None => args.get_view("tabId")
+            }
+            match tv {
+                .Some(v) => match v.as_str_view() {
+                    .Some(ts) => {
+                        let t = ts.trim()
+                        if t.is_empty() { "default" } else { move t }
+                    }
+                    .None => "default"
+                }
+                .None => "default"
+            }
+        }
+        .None => "default"
+    }
+
+    let url: Option<str> = match params.get_view("arguments") {
+        .Some(args) => match args.get_view("url") {
+            .Some(uv) => match uv.as_str_view() {
+                .Some(us) => {
+                    let t = us.trim()
+                    if t.is_empty() { Option.None } else { Option.Some(move t) }
+                }
+                .None => Option.None
+            }
+            .None => Option.None
+        }
+        .None => Option.None
+    }
+
+    let mode: BrowserReadMode = match params.get_view("arguments") {
+        .Some(args) => match args.get_view("mode") {
+            .Some(mv) => match mv.as_str_view() {
+                .Some(ms) => BrowserReadMode.from_str_lossy(ms)
+                .None => BrowserReadMode.Auto
+            }
+            .None => BrowserReadMode.Auto
+        }
+        .None => BrowserReadMode.Auto
+    }
+
+    let fresh = match params.get_view("arguments") {
+        .Some(args) => match args.get_view("fresh") {
+            .Some(fv) => match fv.as_bool() {
+                .Some(b) => b
+                .None => false
+            }
+            .None => false
+        }
+        .None => false
+    }
+
+    s.pending_calls.insert(
+        move id_key,
+        McpToolCallMeta {
+            tool_name: move tool_name
+            tab_id: move tab_id
+            url: move url
+            mode: mode
+            fresh: fresh
+        },
+    )
+}
+
+pub fn McpProxySessionState.take_call_meta(mut s: McpProxySessionState, id_key: str) -> Option<McpToolCallMeta> {
+    s.pending_calls.remove(id_key)
+}
+
+pub fn McpProxySessionState.take_tools_list_id(mut s: McpProxySessionState, id_key: str) -> bool {
+    s.pending_tools_list_ids.remove(id_key)
+}
+
+/// Record `sha256` for `(session_id, tab_id)` and return `.Some(first_turn)` if already seen.
+pub fn McpProxySessionState.check_or_record_image(mut s: McpProxySessionState, session_id: str, tab_id: str, sha256: str) -> Option<u64> {
+    let bkey = image_bucket_key(session_id, tab_id)
+    if s.seen_image_hashes.get_view_str(bkey) is .Some(existing_bucket) {
+        if existing_bucket.get_view_str(sha256) is .Some(first_turn) {
+            return .Some(first_turn)
+        }
+    }
+    let bucket = match s.seen_image_hashes.remove(bkey) {
+        .Some(b) => move b
+        .None => Map.new<str, u64>()
+    }
+    bucket.insert(sha256.clone(), s.turn_counter)
+    s.seen_image_hashes.insert(move bkey, move bucket)
+    .None
+}
+
+priv fn is_browser_network_or_console_tool(tool_name: str) -> bool {
+    let lower = std.text.ascii_lower_str(tool_name)
+    lower.contains("network") || lower.contains("console") || lower.contains(":errors")
+}
+
+/// Redact common sensitive credentials (`Bearer ...`, `Cookie: ...`, `Authorization: ...`).
+pub fn redact_sensitive_browser_text(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let at: u64 = 0u64
+    let n = raw.len()
+    let first = true
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(raw, mut at)
+        let line = raw[start..end].clone()
+        let lower = std.text.ascii_lower_str(line)
+        if !first {
+            out.push_byte(10u8)
+        }
+        first = false
+        if lower.contains("authorization:") {
+            out.push_str("Authorization: [REDACTED]")
+        } else if lower.contains("cookie:") {
+            out.push_str("Cookie: [REDACTED]")
+        } else if lower.contains("set-cookie:") {
+            out.push_str("Set-Cookie: [REDACTED]")
+        } else if lower.contains("x-api-key:") {
+            out.push_str("X-Api-Key: [REDACTED]")
+        } else if lower.contains("bearer ") {
+            out.push_str("[REDACTED BEARER TOKEN]")
+        } else {
+            out.push_str(line)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) catch {
+        Malformed => raw.clone()
+    }
+}
+
+priv fn write_json_id_field(mut w: std.json.Writer, parsed: view std.json.Value) {
+    if parsed.get_view("id") is .Some(id_v) {
+        w.key("id")
+        if id_v.as_str_view() is .Some(s) {
+            w.str(s)
+        } else if id_v.as_u64() is .Some(n) {
+            w.u64(n)
+        } else if id_v.as_i64() is .Some(n) {
+            w.i64(n)
+        } else {
+            w.null()
+        }
+    }
+}
+
+priv fn write_modified_content_response(parsed: view std.json.Value, content_items: [str]) -> str {
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    if parsed.get_view("jsonrpc") is .Some(jr) {
+        if jr.as_str_view() is .Some(jrs) {
+            w.key("jsonrpc")
+            w.str(jrs)
+        }
+    }
+    write_json_id_field(mut w, parsed)
+    w.key("result")
+    w.begin_object()
+    if parsed.get_view("result") is .Some(res) {
+        w.key("content")
+        w.begin_array()
+        for item_json in content_items {
+            w.raw(item_json) catch {
+                std.json.Bad => w.null()
+            }
+        }
+        w.end_array()
+        if res.get_view("isError") is .Some(ie) {
+            if ie.as_bool() is .Some(b) {
+                w.key("isError")
+                w.bool(b)
+            }
+        }
+    }
+    w.end_object()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn encode_text_content_item(text: str) -> str {
+    let w = std.json.Writer.with_capacity(text.len() + 32u64)
+    w.begin_object()
+    w.key("type")
+    w.str("text")
+    w.key("text")
+    w.str(text)
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn normalize_server_label(server_name: str) -> str {
+    let trimmed = server_name.trim()
+    if trimmed.is_empty() {
+        "mcp:stdio"
+    } else if trimmed.starts_with("mcp:") {
+        move trimmed
+    } else {
+        "mcp:$trimmed"
+    }
+}
+
+/// Inspect a single JSON-RPC stdout line from an MCP server and compress oversized
+/// non-error `result.content[].text` blocks if doing so reduces token and byte footprint.
+pub fn compress_mcp_jsonrpc_line(
+    line: str,
+    server_name: str,
+    min_bytes: u64,
+    _session_id: str,
+    _agent: str,
+    _provider: str,
+    _model: str,
+) -> str {
+    let threshold = if min_bytes < 128u64 { 128u64 } else { min_bytes }
+    if line.len() < threshold || !line.contains("\"result\"") || !line.contains("\"content\"") {
+        return line.clone()
+    }
+    let parsed = std.json.Value.parse(line) catch {
+        std.json.Bad => return line.clone()
+    }
+    let .Some(result_v) = parsed.get_view("result") else {
+        return line.clone()
+    }
+    if result_v.get_view("isError") is .Some(ie) {
+        if ie.as_bool() is .Some(true) {
+            return line.clone()
+        }
+    }
+    let .Some(content_v) = result_v.get_view("content") else {
+        return line.clone()
+    }
+    if !content_v.is_array() {
+        return line.clone()
+    }
+
+    let label = normalize_server_label(server_name)
+    let count = content_v.len()
+    let rebuilt: Vec<str> = Vec.with_capacity<str>(count)
+    let any_compressed = false
+    let i: u64 = 0u64
+    while i < count {
+        let .Some(item) = content_v.at_view(i) else {
+            i += 1u64
+            continue
+        }
+        let is_text = match item.get_view("type") {
+            .Some(tv) => match tv.as_str_view() {
+                .Some(ts) => ts == "text"
+                .None => false
+            }
+            .None => false
+        }
+        if !is_text {
+            rebuilt.push(item.encode())
+            i += 1u64
+            continue
+        }
+        let raw_opt: Option<str> = match item.get_view("text") {
+            .Some(tv) => match tv.as_str_view() {
+                .Some(s) => Option.Some(s.to_owned())
+                .None => Option.None
+            }
+            .None => Option.None
+        }
+        let .Some(raw_text) = raw_opt else {
+            rebuilt.push(item.encode())
+            i += 1u64
+            continue
+        }
+        if raw_text.len() < threshold {
+            rebuilt.push(item.encode())
+            i += 1u64
+            continue
+        }
+        let raw_tokens = kite_ctx.core.estimate_tokens(raw_text)
+        let (compressed, _) = compress_with_ccr_anchor(raw_text, threshold, "$label MCP proxy")
+        let comp_tokens = kite_ctx.core.estimate_tokens(compressed)
+        if comp_tokens < raw_tokens && compressed.len() < raw_text.len() {
+            rebuilt.push(encode_text_content_item(compressed))
+            any_compressed = true
+        } else {
+            rebuilt.push(item.encode())
+        }
+        i += 1u64
+    }
+
+    if !any_compressed {
+        return line.clone()
+    }
+    write_modified_content_response(parsed, rebuilt.view_of())
+}
+
+/// Stateful variant of `compress_mcp_jsonrpc_line` that correlates JSON-RPC response IDs
+/// with recorded `tools/call` metadata to deduplicate identical base64 `image` blocks per
+/// `(session_id, tab_id)`, redact sensitive browser tokens, and compress oversized text blocks.
+pub fn compress_mcp_jsonrpc_line_stateful(
+    mut state: McpProxySessionState,
+    line: str,
+    server_name: str,
+    min_bytes: u64,
+    session_id: str,
+    _agent: str,
+    _provider: str,
+    _model: str,
+) -> str {
+    let threshold = if min_bytes < 128u64 { 128u64 } else { min_bytes }
+    if !line.contains("\"result\"") || (!line.contains("\"content\"") && !line.contains("\"tools\"")) {
+        return line.clone()
+    }
+    let parsed = std.json.Value.parse(line) catch {
+        std.json.Bad => return line.clone()
+    }
+    let id_key_opt = jsonrpc_id_key_from_value(parsed)
+    if id_key_opt is .Some(ref_id) {
+        if state.take_tools_list_id(ref_id) {
+            return line.clone()
+        }
+    }
+    let meta: Option<McpToolCallMeta> = match id_key_opt {
+        .Some(rk) => state.take_call_meta(rk)
+        .None => Option.None
+    }
+    let .Some(result_v) = parsed.get_view("result") else {
+        return line.clone()
+    }
+    if result_v.get_view("isError") is .Some(ie) {
+        if ie.as_bool() is .Some(true) {
+            return line.clone()
+        }
+    }
+    let .Some(content_v) = result_v.get_view("content") else {
+        return line.clone()
+    }
+    if !content_v.is_array() {
+        return line.clone()
+    }
+
+    state.turn_counter += 1u64
+    let tab_id = match meta {
+        .Some(m) => m.tab_id.clone()
+        .None => "default"
+    }
+    let tool_name = match meta {
+        .Some(m) => m.tool_name.clone()
+        .None => ""
+    }
+    let label = normalize_server_label(server_name)
+    let is_net_or_console = is_browser_network_or_console_tool(tool_name)
+
+    let count = content_v.len()
+    let rebuilt: Vec<str> = Vec.with_capacity<str>(count)
+    let any_modified = false
+    let i: u64 = 0u64
+    while i < count {
+        let .Some(item) = content_v.at_view(i) else {
+            i += 1u64
+            continue
+        }
+        let item_type: str = match item.get_view("type") {
+            .Some(tv) => match tv.as_str_view() {
+                .Some(ts) => ts.to_owned()
+                .None => ""
+            }
+            .None => ""
+        }
+        if item_type == "image" {
+            let b64_opt: Option<str> = match item.get_view("data") {
+                .Some(dv) => match dv.as_str_view() {
+                    .Some(s) => Option.Some(s.to_owned())
+                    .None => Option.None
+                }
+                .None => Option.None
+            }
+            let .Some(b64_data) = b64_opt else {
+                rebuilt.push(item.encode())
+                i += 1u64
+                continue
+            }
+            if b64_data.is_empty() {
+                rebuilt.push(item.encode())
+                i += 1u64
+                continue
+            }
+            let digest = kite_ctx.core.sha256_hex(b64_data)
+            if state.check_or_record_image(session_id, tab_id, digest) is .Some(first_turn) {
+                let short_sha: view str = digest[0u64..12u64]
+                let stub = "[Screenshot unchanged since turn #$first_turn — tab:$tab_id sha256:$short_sha]"
+                rebuilt.push(encode_text_content_item(stub))
+                any_modified = true
+            } else {
+                rebuilt.push(item.encode())
+            }
+            i += 1u64
+            continue
+        }
+        if item_type != "text" {
+            rebuilt.push(item.encode())
+            i += 1u64
+            continue
+        }
+        let raw_opt: Option<str> = match item.get_view("text") {
+            .Some(tv) => match tv.as_str_view() {
+                .Some(s) => Option.Some(s.to_owned())
+                .None => Option.None
+            }
+            .None => Option.None
+        }
+        let .Some(raw_text) = raw_opt else {
+            rebuilt.push(item.encode())
+            i += 1u64
+            continue
+        }
+        let working = if is_net_or_console {
+            redact_sensitive_browser_text(raw_text)
+        } else {
+            raw_text.clone()
+        }
+        let redacted_changed = working != raw_text
+        if working.len() < threshold {
+            if redacted_changed {
+                rebuilt.push(encode_text_content_item(working))
+                any_modified = true
+            } else {
+                rebuilt.push(item.encode())
+            }
+            i += 1u64
+            continue
+        }
+        let raw_tokens = kite_ctx.core.estimate_tokens(working)
+        let (compressed, _) = compress_with_ccr_anchor(working, threshold, "$label MCP proxy")
+        let comp_tokens = kite_ctx.core.estimate_tokens(compressed)
+        if comp_tokens < raw_tokens && compressed.len() < working.len() {
+            rebuilt.push(encode_text_content_item(compressed))
+            any_modified = true
+        } else if redacted_changed {
+            rebuilt.push(encode_text_content_item(working))
+            any_modified = true
+        } else {
+            rebuilt.push(item.encode())
+        }
+        i += 1u64
+    }
+
+    if !any_modified {
+        return line.clone()
+    }
+    write_modified_content_response(parsed, rebuilt.view_of())
+}
+
+/// Filter JSON-RPC response lines from stdin to stdout using `std.sys.Stdio`.
+pub fn run_mcp_stdio_proxy_stream(
+    mut state: McpProxySessionState,
+    server_name: str,
+    min_bytes: u64,
+    session_id: str,
+    agent: str,
+    provider: str,
+    model: str,
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(DEFAULT_MAX_LINE_BYTES))
+    let writer = std.io.StdoutWriter.new()
+    defer {
+        let _ = writer.flush() catch { _ => () }
+    }
+    while true {
+        let line_opt = reader.next_line() catch {
+            _ => break
+        }
+        let .Some(line) = line_opt else {
+            break
+        }
+        let out_line = compress_mcp_jsonrpc_line_stateful(
+            mut state,
+            line,
+            server_name,
+            min_bytes,
+            session_id,
+            agent,
+            provider,
+            model,
+        )
+        writer.write_str(out_line)?
+        writer.write_byte(10u8)?
+    }
+    writer.flush()?
+}

@@ -1,0 +1,1592 @@
+namespace kite_ctx.core
+
+// Deterministic Stage-0 lossless compression pipeline.
+// Mirrors Rust `kite_ctx::lossless`.
+
+const FOLD_MIN_BLOCK: u64 = 3u64
+const FOLD_MAX_BLOCK: u64 = 64u64
+const FOLD_MAX_CANDIDATES: u64 = 8u64
+const FOLD_MAX_LINES: u64 = 20_000u64
+const MAX_ESCAPE_STRING_SCAN_BYTES: u64 = 4_096u64
+
+// ---------------------------------------------------------------------------
+// Line splitting / joining helpers (preserve trailing newline fidelity)
+// ---------------------------------------------------------------------------
+
+priv fn split_keep_trailing(text: str) -> (Vec<str>, bool) {
+    if text.is_empty() {
+        let empty: Vec<str> = []
+        return (move empty, false)
+    }
+    let n = text.len()
+    let had_trailing = text.ends_with("\n")
+    let body_end = if had_trailing { n - 1u64 } else { n }
+    let body: view str = text[0u64..body_end]
+    let lines: Vec<str> = []
+    let start: u64 = 0u64
+    let bn = body.len()
+    while start <= bn {
+        let nl = std.bytes.find_byte(body, start, bn, '\n')
+        let seg: view str = body[start..nl]
+        lines.push(seg.to_owned())
+        if nl == bn {
+            break
+        }
+        start = nl + 1u64
+    }
+    (move lines, had_trailing)
+}
+
+priv fn join_keep_trailing(lines: Vec<str>, had_trailing: bool) -> str {
+    let out = std.text.join(lines, "\n")
+    if had_trailing {
+        out.push("\n")
+    }
+    move out
+}
+
+priv fn trim_end_ascii(s: view str) -> view str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end]
+}
+
+priv fn strip_suffix_cr(s: view str) -> view str {
+    let n = s.len()
+    if n > 0u64 && s.byte(n - 1u64) == '\r' {
+        s[0u64..(n - 1u64)]
+    } else {
+        s
+    }
+}
+
+priv fn parse_u64_digits(s: view str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn contains_byte(s: view str, target: u8) -> bool {
+    let n = s.len()
+    std.bytes.find_byte(s, 0u64, n, target) < n
+}
+
+priv fn has_suffix_slash_or_backslash(s: view str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let last = s.byte(n - 1u64)
+    last == '/' || last == '\\'
+}
+
+priv fn find_last_sep(s: view str) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = s.byte(i)
+        if b == '/' || b == '\\' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// ANSI escape stripping & carriage-return progress collapsing
+// ---------------------------------------------------------------------------
+
+priv fn is_line_erase_csi(seq: view str) -> bool {
+    seq == "\x1b[K" || seq == "\x1b[0K" || seq == "\x1b[1K" || seq == "\x1b[2K"
+}
+
+priv fn strip_ansi_impl(input: str, preserve_line_erase: bool) -> str {
+    let n = input.len()
+    let first_esc = std.bytes.find_byte(input, 0u64, n, 0x1bu8)
+    if first_esc == n {
+        return input.clone()
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n)
+    let last_copied: u64 = 0u64
+    let i = first_esc
+
+    while true {
+        if i > last_copied {
+            let chunk: view str = input[last_copied..i]
+            out.push_str(chunk)
+        }
+        if i >= n {
+            break
+        }
+        if i + 1u64 >= n {
+            break
+        }
+
+        let next = input.byte(i + 1u64)
+        let emitted_len: u64 = 0u64
+        let advance_to: u64 = i + 1u64
+
+        if next == '[' {
+            // CSI: ESC [ params/intermediates final
+            let limit = if i + 256u64 < n { i + 256u64 } else { n }
+            let j = i + 2u64
+            while j < limit && input.byte(j) >= 0x20u8 && input.byte(j) <= 0x3fu8 {
+                j += 1u64
+            }
+            if j < limit && input.byte(j) >= 0x40u8 && input.byte(j) <= 0x7eu8 {
+                let end = j + 1u64
+                if preserve_line_erase {
+                    let seq: view str = input[i..end]
+                    if is_line_erase_csi(seq) {
+                        emitted_len = end - i
+                    }
+                }
+                advance_to = end
+            } else {
+                advance_to = i + 2u64
+            }
+        } else if next == ']' {
+            // OSC: ESC ] ... (BEL or ST), bounded and stops at newline
+            let limit = if i + MAX_ESCAPE_STRING_SCAN_BYTES < n { i + MAX_ESCAPE_STRING_SCAN_BYTES } else { n }
+            let j = i + 2u64
+            let end = i + 2u64
+            while j < limit {
+                let bj = input.byte(j)
+                if bj == 0x07u8 {
+                    end = j + 1u64
+                    break
+                }
+                if bj == 0x1bu8 && j + 1u64 < n && input.byte(j + 1u64) == '\\' {
+                    end = j + 2u64
+                    break
+                }
+                if bj == '\n' {
+                    break
+                }
+                j += 1u64
+            }
+            advance_to = end
+        } else if next == 'P' || next == 'X' || next == '^' || next == '_' {
+            // DCS (P), SOS (X), PM (^), APC (_): ESC <ch> ... ST (ESC \)
+            let limit = if i + MAX_ESCAPE_STRING_SCAN_BYTES < n { i + MAX_ESCAPE_STRING_SCAN_BYTES } else { n }
+            let j = i + 2u64
+            let end = i + 2u64
+            while j < limit {
+                if input.byte(j) == 0x1bu8 && j + 1u64 < n && input.byte(j + 1u64) == '\\' {
+                    end = j + 2u64
+                    break
+                }
+                j += 1u64
+            }
+            advance_to = end
+        } else if next >= 0x20u8 && next <= 0x2fu8 {
+            // ISO-2022 / nF escape sequences: ESC <0x20..=0x2f>+ <0x30..=0x7e>
+            let limit = if i + 16u64 < n { i + 16u64 } else { n }
+            let j = i + 1u64
+            while j < limit && input.byte(j) >= 0x20u8 && input.byte(j) <= 0x2fu8 {
+                j += 1u64
+            }
+            if j < limit && input.byte(j) >= 0x30u8 && input.byte(j) <= 0x7eu8 {
+                advance_to = j + 1u64
+            } else {
+                advance_to = i + 2u64
+            }
+        } else if next >= 0x30u8 && next <= 0x7eu8 {
+            // Standard 2-byte Fp/Fe/Fs ESC sequences
+            advance_to = i + 2u64
+        } else {
+            advance_to = i + 1u64
+        }
+
+        if emitted_len > 0u64 {
+            let kept: view str = input[i..(i + emitted_len)]
+            out.push_str(kept)
+        }
+        last_copied = advance_to
+        let next_esc = std.bytes.find_byte(input, advance_to, n, 0x1bu8)
+        if next_esc == n {
+            if advance_to < n {
+                let tail: view str = input[advance_to..n]
+                out.push_str(tail)
+            }
+            break
+        }
+        i = next_esc
+    }
+
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Strip ANSI escape sequences without preserving line-erase CSI codes.
+/// Fast-path returns owned copy directly when no ESC (`0x1b`) byte is present.
+pub fn strip_ansi_clean(input: str) -> str {
+    strip_ansi_impl(input, false)
+}
+
+/// Strip ANSI escape sequences using Blood's `ansi.strip_into` primitive.
+pub fn strip_ansi_via_pkg(input: str) -> str {
+    let n = input.len()
+    if std.bytes.find_byte(input, 0u64, n, 0x1bu8) == n {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pending = ansi.Pending.None
+    ansi.strip_into(input, mut pending, ansi.Strip.All, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn final_cr_frame(stripped_crlf: view str) -> view str {
+    let n = stripped_crlf.len()
+    let end = n
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if stripped_crlf.byte(i) == '\r' {
+            let seg_start = i + 1u64
+            if seg_start < end {
+                return stripped_crlf[seg_start..end]
+            }
+            end = i
+        }
+    }
+    if end > 0u64 {
+        return stripped_crlf[0u64..end]
+    }
+    ""
+}
+
+/// Resolve `\r`-overwritten terminal progress lines (keeping final non-empty frame)
+/// while leaving standard `\r\n` newlines untouched.
+pub fn strip_carriage_return_progress(text: str) -> str {
+    if !contains_byte(text, '\r') {
+        return text.clone()
+    }
+    let (lines, had_trailing) = split_keep_trailing(text)
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = lines.len()
+    while i < n {
+        let line: view str = lines[i]
+        let stripped_crlf = strip_suffix_cr(line)
+        if contains_byte(stripped_crlf, '\r') {
+            out.push(final_cr_frame(stripped_crlf).to_owned())
+        } else {
+            out.push(line.to_owned())
+        }
+        i += 1u64
+    }
+    join_keep_trailing(out, had_trailing)
+}
+
+priv fn apply_line_erase_buffer(line: str) -> Option<str> {
+    let buf: Vec<std.text.Char> = []
+    let cursor: u64 = 0u64
+    let had_erase = false
+    let n = line.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        if line.byte(i) == 0x1bu8 && i + 1u64 < n && line.byte(i + 1u64) == '[' {
+            let rest: view str = line[i..n]
+            if rest.starts_with("\x1b[2K") {
+                buf.clear()
+                cursor = 0u64
+                had_erase = true
+                i += 4u64
+                continue
+            } else if rest.starts_with("\x1b[0K") {
+                buf.truncate(cursor)
+                had_erase = true
+                i += 4u64
+                continue
+            } else if rest.starts_with("\x1b[1K") {
+                let drop = if cursor < buf.len() { cursor } else { buf.len() }
+                let remaining: Vec<std.text.Char> = []
+                let k = drop
+                while k < buf.len() {
+                    remaining.push(buf[k])
+                    k += 1u64
+                }
+                buf = move remaining
+                cursor = 0u64
+                had_erase = true
+                i += 4u64
+                continue
+            } else if rest.starts_with("\x1b[K") {
+                buf.truncate(cursor)
+                had_erase = true
+                i += 3u64
+                continue
+            }
+        }
+        let dec = std.text.decode_char(line, i)
+        i += dec.len
+        let cp = dec.c
+        if cp == 0x0du32 {
+            cursor = 0u64
+        } else {
+            if cursor < buf.len() {
+                buf[cursor] = cp
+            } else {
+                buf.push(cp)
+            }
+            cursor += 1u64
+        }
+    }
+
+    if had_erase && buf.is_empty() {
+        return .None
+    }
+    let out = ""
+    let k: u64 = 0u64
+    let bn = buf.len()
+    while k < bn {
+        std.text.push_char(mut out, buf[k])
+        k += 1u64
+    }
+    .Some(move out)
+}
+
+priv fn resolve_line_erase_and_cr(text: str) -> str {
+    let (lines, had_trailing) = split_keep_trailing(text)
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = lines.len()
+    while i < n {
+        let line: view str = lines[i]
+        if !line.contains("\x1b[") {
+            let stripped_crlf = strip_suffix_cr(line)
+            if contains_byte(stripped_crlf, '\r') {
+                out.push(final_cr_frame(stripped_crlf).to_owned())
+            } else {
+                out.push(line.to_owned())
+            }
+        } else {
+            let resolved = apply_line_erase_buffer(line.to_owned())
+            if resolved is .Some(r) {
+                out.push(move r)
+            }
+        }
+        i += 1u64
+    }
+    if out.is_empty() {
+        return ""
+    }
+    join_keep_trailing(out, had_trailing)
+}
+
+/// Remove non-semantic ANSI CSI/OSC/DCS/ISO-2022 escape sequences and collapse `\r`-overwritten
+/// terminal progress bars together with line-erase CSI sequences (`\x1b[2K`, `\x1b[K`,
+/// `\x1b[0K`, `\x1b[1K`) while preserving CRLF line endings cleanly.
+pub fn strip_ansi(text: str) -> str {
+    let n = text.len()
+    if std.bytes.find_byte(text, 0u64, n, 0x1bu8) == n {
+        if contains_byte(text, '\r') {
+            return strip_carriage_return_progress(text)
+        }
+        return text.clone()
+    }
+    let no_other_ansi = strip_ansi_impl(text, true)
+    if !no_other_ansi.contains("\x1b[") {
+        return strip_carriage_return_progress(no_other_ansi)
+    }
+    resolve_line_erase_and_cr(no_other_ansi)
+}
+
+// ---------------------------------------------------------------------------
+// Regex replace helpers for base64 / SVG / style elision
+// ---------------------------------------------------------------------------
+
+priv fn replace_with_spans(text: str, spans: buf<regex.Span>, make_repl: (view str) -> str) -> str {
+    let n = text.len()
+    let sc = spans.len()
+    if sc == 0u64 {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    while i < sc {
+        let sp = spans[i]
+        if sp.lo > cursor {
+            let prefix: view str = text[cursor..sp.lo]
+            out.push_str(prefix)
+        }
+        let matched: view str = text[sp.lo..sp.hi]
+        let repl = make_repl(matched)
+        out.push_str(repl)
+        cursor = sp.hi
+        i += 1u64
+    }
+    if cursor < n {
+        let tail: view str = text[cursor..n]
+        out.push_str(tail)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn has_mixed_b64_classes(s: view str) -> bool {
+    let has_upper = false
+    let has_lower = false
+    let has_digit = false
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            has_upper = true
+        } else if b >= 'a' && b <= 'z' {
+            has_lower = true
+        } else if b >= '0' && b <= '9' {
+            has_digit = true
+        }
+        if has_upper && has_lower && has_digit {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_long_b64_run(text: str, min_len: u64) -> bool {
+    let n = text.len()
+    if n < min_len {
+        return false
+    }
+    let run: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '/' {
+            run += 1u64
+            if run >= min_len {
+                return true
+            }
+        } else {
+            run = 0u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Replace large inline base64 data URIs (`>= 256` chars) and standalone base64 payloads
+/// (`>= 512` chars with mixed alphanumeric characters) with a compact char-count marker.
+pub fn elide_base64_blobs(text: str) -> str {
+    let step1 = if text.contains(";base64,") {
+        try {
+            let m = regex.Matcher.compile("data:[a-zA-Z0-9.+/-]+;base64,[A-Za-z0-9+/=]{256,}", .{})?
+            let spans = regex.find_all(m, text)
+            replace_with_spans(text, spans) { matched =>
+                let mlen = matched.len()
+                "[data-uri base64 elided: $mlen chars]"
+            }
+        } catch {
+            regex.Refused { .. } => text.clone()
+        }
+    } else {
+        text.clone()
+    }
+    if step1.len() < 512u64 || !has_long_b64_run(step1, 512u64) {
+        return move step1
+    }
+    try {
+        let m2 = regex.Matcher.compile("[A-Za-z0-9+/]{512,}={0,2}", .{})?
+        let spans2 = regex.find_all(m2, step1)
+        replace_with_spans(step1, spans2) { matched =>
+            if has_mixed_b64_classes(matched) {
+                let mlen = matched.len()
+                "[base64 elided: $mlen chars]"
+            } else {
+                matched.to_owned()
+            }
+        }
+    } catch {
+        regex.Refused { .. } => move step1
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn match_tag_ci_at(s: view str, at: u64, tag_lower: view str) -> bool {
+    let n = s.len()
+    let tn = tag_lower.len()
+    if at + 1u64 + tn > n || s.byte(at) != '<' {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < tn {
+        if ascii_lower_byte(s.byte(at + 1u64 + k)) != tag_lower.byte(k) {
+            return false
+        }
+        k += 1u64
+    }
+    // Check word boundary after tag name
+    if at + 1u64 + tn < n {
+        let next = s.byte(at + 1u64 + tn)
+        let is_word = (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || (next >= '0' && next <= '9') || next == '_'
+        if is_word {
+            return false
+        }
+    }
+    true
+}
+
+priv fn match_close_tag_ci_at(s: view str, at: u64, tag_lower: view str) -> Option<u64> {
+    let n = s.len()
+    let tn = tag_lower.len()
+    if at + 3u64 + tn > n || s.byte(at) != '<' || s.byte(at + 1u64) != '/' {
+        return .None
+    }
+    let k: u64 = 0u64
+    while k < tn {
+        if ascii_lower_byte(s.byte(at + 2u64 + k)) != tag_lower.byte(k) {
+            return .None
+        }
+        k += 1u64
+    }
+    let j = at + 2u64 + tn
+    while j < n && (s.byte(j) == ' ' || s.byte(j) == '\t' || s.byte(j) == '\r' || s.byte(j) == '\n') {
+        j += 1u64
+    }
+    if j < n && s.byte(j) == '>' {
+        return .Some(j + 1u64)
+    }
+    .None
+}
+
+// Scanner for `<tag ...>...</tag>` (case-insensitive, dotall, lazy) matching Rust `(?is)<tag\b[^>]*>.*?</tag>`.
+priv fn elide_html_block(input: str, tag_lower: str) -> str {
+    let n = input.len()
+    if n < 8u64 {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    let changed = false
+
+    while i < n {
+        let lt = std.bytes.find_byte(input, i, n, '<')
+        if lt == n {
+            break
+        }
+        if match_tag_ci_at(input, lt, tag_lower) {
+            let gt = std.bytes.find_byte(input, lt + 1u64 + tag_lower.len(), n, '>')
+            if gt < n {
+                let search = gt + 1u64
+                let close_end: Option<u64> = .None
+                while search < n {
+                    let cand = std.bytes.find_byte(input, search, n, '<')
+                    if cand == n {
+                        break
+                    }
+                    let ce = match_close_tag_ci_at(input, cand, tag_lower)
+                    if ce is .Some(end_pos) {
+                        close_end = .Some(end_pos)
+                        break
+                    }
+                    search = cand + 1u64
+                }
+                if close_end is .Some(end_pos) {
+                    if lt > cursor {
+                        let pre: view str = input[cursor..lt]
+                        out.push_str(pre)
+                    }
+                    let block_len = end_pos - lt
+                    if block_len > 48u64 {
+                        out.push_str("<$tag_lower [elided: $block_len chars]/>")
+                        changed = true
+                    } else {
+                        let kept: view str = input[lt..end_pos]
+                        out.push_str(kept)
+                    }
+                    cursor = end_pos
+                    i = end_pos
+                    continue
+                }
+            }
+        }
+        i = lt + 1u64
+    }
+
+    if !changed {
+        return input.clone()
+    }
+    if cursor < n {
+        let tail: view str = input[cursor..n]
+        out.push_str(tail)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+// Scanner matching Rust `(?is)\s<attr>\s*=\s*(?:"[^"]{64,}"|'[^']{64,}')`.
+priv fn elide_verbose_attr(input: str, attr_lower: str) -> str {
+    let n = input.len()
+    let an = attr_lower.len()
+    if n < 70u64 {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    let changed = false
+
+    while i + 2u64 + an + 66u64 <= n {
+        if !is_ws_byte(input.byte(i)) {
+            i += 1u64
+            continue
+        }
+        let j = i + 1u64
+        let matched_name = true
+        let k: u64 = 0u64
+        while k < an {
+            if j + k >= n || ascii_lower_byte(input.byte(j + k)) != attr_lower.byte(k) {
+                matched_name = false
+                break
+            }
+            k += 1u64
+        }
+        if !matched_name {
+            i += 1u64
+            continue
+        }
+        let p = j + an
+        while p < n && is_ws_byte(input.byte(p)) {
+            p += 1u64
+        }
+        if p >= n || input.byte(p) != '=' {
+            i += 1u64
+            continue
+        }
+        p += 1u64
+        while p < n && is_ws_byte(input.byte(p)) {
+            p += 1u64
+        }
+        if p >= n {
+            break
+        }
+        let q = input.byte(p)
+        if q != '"' && q != '\'' {
+            i += 1u64
+            continue
+        }
+        let qend = std.bytes.find_byte(input, p + 1u64, n, q)
+        if qend < n && (qend - (p + 1u64)) >= 64u64 {
+            let match_end = qend + 1u64
+            let mlen = match_end - i
+            if i > cursor {
+                let pre: view str = input[cursor..i]
+                out.push_str(pre)
+            }
+            out.push_str(" $attr_lower=\"[elided: $mlen chars]\"")
+            changed = true
+            cursor = match_end
+            i = match_end
+            continue
+        }
+        i += 1u64
+    }
+
+    if !changed {
+        return input.clone()
+    }
+    if cursor < n {
+        let tail: view str = input[cursor..n]
+        out.push_str(tail)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Strip noisy `<svg>...</svg>`, `<style>...</style>`, and verbose inline `style="..."` /
+/// SVG `d="..."` attributes from DOM/browser captures while preserving structure.
+pub fn elide_svg_and_style_noise(input: str) -> str {
+    if input.is_empty() {
+        return ""
+    }
+    let step1 = elide_html_block(input, "svg")
+    let step2 = elide_html_block(step1, "style")
+    let step3 = elide_verbose_attr(step2, "style")
+    let step4 = elide_verbose_attr(step3, "d")
+    elide_base64_blobs(step4)
+}
+
+// ---------------------------------------------------------------------------
+// Run-length line deduplication (exact inverse)
+// ---------------------------------------------------------------------------
+
+/// Collapse runs of >=2 identical consecutive lines into `<line>\n... (repeated N times)`.
+pub fn collapse_runs(text: str) -> str {
+    let (lines, had_trailing) = split_keep_trailing(text)
+    if lines.is_empty() {
+        return text.clone()
+    }
+    let out: Vec<str> = []
+    let n = lines.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j = i
+        while j + 1u64 < n && lines[j + 1u64] == lines[i] {
+            j += 1u64
+        }
+        let run_len = j - i + 1u64
+        let cur: view str = lines[i]
+        out.push(cur.to_owned())
+        if run_len >= 2u64 {
+            out.push("... (repeated $run_len times)")
+        }
+        i = j + 1u64
+    }
+    join_keep_trailing(out, had_trailing)
+}
+
+priv fn parse_run_marker(line: view str) -> Option<u64> {
+    let prefix = "... (repeated "
+    let suffix = " times)"
+    if !line.starts_with(prefix) || !line.ends_with(suffix) {
+        return .None
+    }
+    let plen = prefix.len()
+    let slen = suffix.len()
+    if line.len() <= plen + slen {
+        return .None
+    }
+    let num: view str = line[plen..(line.len() - slen)]
+    parse_u64_digits(num)
+}
+
+/// Exact inverse of `collapse_runs`.
+pub fn expand_runs(text: str) -> str {
+    let (lines, had_trailing) = split_keep_trailing(text)
+    if lines.is_empty() {
+        return text.clone()
+    }
+    let out: Vec<str> = []
+    let n = lines.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i + 1u64 < n {
+            let nxt: view str = lines[i + 1u64]
+            if parse_run_marker(nxt) is .Some(count) {
+                let cur: view str = lines[i]
+                let k: u64 = 0u64
+                while k < count {
+                    out.push(cur.to_owned())
+                    k += 1u64
+                }
+                i += 2u64
+                continue
+            }
+        }
+        let cur: view str = lines[i]
+        out.push(cur.to_owned())
+        i += 1u64
+    }
+    join_keep_trailing(out, had_trailing)
+}
+
+// ---------------------------------------------------------------------------
+// Repeating-block folding (LZ-style back-references, exact inverse)
+// ---------------------------------------------------------------------------
+
+priv fn remember_pos(mut positions: Map<str, Vec<u64>>, line: str, idx: u64) {
+    if positions.get_view_str(line) is .Some(_) {
+        let existing = positions.remove(line)
+        if existing is .Some(bucket) {
+            bucket.push(idx)
+            if bucket.len() > FOLD_MAX_CANDIDATES {
+                let trimmed: Vec<u64> = []
+                let k: u64 = 1u64
+                while k < bucket.len() {
+                    trimmed.push(bucket[k])
+                    k += 1u64
+                }
+                positions.insert(line.clone(), move trimmed)
+            } else {
+                positions.insert(line.clone(), move bucket)
+            }
+        }
+    } else {
+        let bucket: Vec<u64> = [idx]
+        positions.insert(line.clone(), move bucket)
+    }
+}
+
+/// Collapse repeated multi-line blocks (`>= 3` lines) into LZ-style back-references.
+pub fn fold_repeated_blocks(text: str) -> str {
+    let (lines, had_trailing) = split_keep_trailing(text)
+    let n = lines.len()
+    if n < FOLD_MIN_BLOCK * 2u64 || n > FOLD_MAX_LINES {
+        return text.clone()
+    }
+
+    let positions: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+
+    while i < n {
+        let best_len: u64 = 0u64
+        let best_dist: u64 = 0u64
+        let cur: view str = lines[i]
+
+        if positions.get_view_str(cur) is .Some(cands) {
+            let ci = cands.len()
+            while ci > 0u64 {
+                ci -= 1u64
+                let q = cands[ci]
+                let rem = n - i
+                let dist = i - q
+                let m1 = if FOLD_MAX_BLOCK < rem { FOLD_MAX_BLOCK } else { rem }
+                let max_len = if m1 < dist { m1 } else { dist }
+                let length: u64 = 0u64
+                while length < max_len && lines[q + length] == lines[i + length] {
+                    length += 1u64
+                }
+                if length > best_len {
+                    best_len = length
+                    best_dist = dist
+                }
+            }
+        }
+
+        if best_len >= FOLD_MIN_BLOCK {
+            let marker = "... (repeats $best_len lines from $best_dist lines back)"
+            let block_chars: u64 = 0u64
+            let k: u64 = 0u64
+            while k < best_len {
+                block_chars += lines[i + k].len() + 1u64
+                k += 1u64
+            }
+            if block_chars > marker.len() + 1u64 {
+                out.push(move marker)
+                let k2: u64 = 0u64
+                while k2 < best_len {
+                    let lv: view str = lines[i + k2]
+                    remember_pos(mut positions, lv.to_owned(), i + k2)
+                    k2 += 1u64
+                }
+                i += best_len
+                continue
+            }
+        }
+
+        remember_pos(mut positions, cur.to_owned(), i)
+        out.push(cur.to_owned())
+        i += 1u64
+    }
+
+    join_keep_trailing(out, had_trailing)
+}
+
+priv fn parse_block_marker(line: view str) -> Option<(u64, u64)> {
+    let prefix = "... (repeats "
+    let mid = " lines from "
+    let suffix = " lines back)"
+    if !line.starts_with(prefix) || !line.ends_with(suffix) {
+        return .None
+    }
+    let plen = prefix.len()
+    let slen = suffix.len()
+    if line.len() <= plen + slen {
+        return .None
+    }
+    let inner: view str = line[plen..(line.len() - slen)]
+    let mid_pos = try {
+        inner.find(mid)?
+    } catch {
+        NotFound { .. } => return .None
+    }
+    let len_s: view str = inner[0u64..mid_pos]
+    let dist_s: view str = inner[(mid_pos + mid.len())..inner.len()]
+    let len_v = parse_u64_digits(len_s)
+    let dist_v = parse_u64_digits(dist_s)
+    if len_v is .Some(lv) {
+        if dist_v is .Some(dv) {
+            return .Some((lv, dv))
+        }
+    }
+    .None
+}
+
+/// Exact inverse of `fold_repeated_blocks`.
+pub fn unfold_repeated_blocks(text: str) -> str {
+    let (lines, had_trailing) = split_keep_trailing(text)
+    if lines.is_empty() {
+        return text.clone()
+    }
+    let out: Vec<str> = []
+    let n = lines.len()
+    let i: u64 = 0u64
+    while i < n {
+        let line: view str = lines[i]
+        let parsed = parse_block_marker(line)
+        if parsed is .Some((blen, dist)) {
+            if dist <= out.len() && blen <= dist {
+                let start = out.len() - dist
+                let k: u64 = 0u64
+                while k < blen {
+                    let s: view str = out[start + k]
+                    out.push(s.to_owned())
+                    k += 1u64
+                }
+                i += 1u64
+                continue
+            }
+        }
+        out.push(line.to_owned())
+        i += 1u64
+    }
+    join_keep_trailing(out, had_trailing)
+}
+
+// ---------------------------------------------------------------------------
+// Grep heading & directory heading (exact inverses)
+// ---------------------------------------------------------------------------
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_timestamp_row(line: view str) -> bool {
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1u64
+    }
+    if i < n && line.byte(i) == '[' {
+        i += 1u64
+    }
+    let rem = n - i
+    if rem < 7u64 {
+        return false
+    }
+    // 1. YYYY-MM-DD[ T]H[H]:MM
+    if rem >= 15u64 && is_digit_byte(line.byte(i)) && is_digit_byte(line.byte(i + 1u64)) && is_digit_byte(line.byte(i + 2u64)) && is_digit_byte(line.byte(i + 3u64)) && line.byte(i + 4u64) == '-' && is_digit_byte(line.byte(i + 5u64)) && is_digit_byte(line.byte(i + 6u64)) && line.byte(i + 7u64) == '-' && is_digit_byte(line.byte(i + 8u64)) && is_digit_byte(line.byte(i + 9u64)) && (line.byte(i + 10u64) == ' ' || line.byte(i + 10u64) == 'T') {
+        let j = i + 11u64
+        if j < n && is_digit_byte(line.byte(j)) {
+            j += 1u64
+            if j < n && is_digit_byte(line.byte(j)) { j += 1u64 }
+            if j + 2u64 < n && line.byte(j) == ':' && is_digit_byte(line.byte(j + 1u64)) && is_digit_byte(line.byte(j + 2u64)) {
+                return true
+            }
+        }
+    }
+    // 2. DD/MM/YY[YY][ T]H[H]:MM
+    if rem >= 13u64 && is_digit_byte(line.byte(i)) && is_digit_byte(line.byte(i + 1u64)) && line.byte(i + 2u64) == '/' && is_digit_byte(line.byte(i + 3u64)) && is_digit_byte(line.byte(i + 4u64)) && line.byte(i + 5u64) == '/' && is_digit_byte(line.byte(i + 6u64)) && is_digit_byte(line.byte(i + 7u64)) {
+        let j = i + 8u64
+        if j < n && is_digit_byte(line.byte(j)) { j += 1u64 }
+        if j < n && is_digit_byte(line.byte(j)) { j += 1u64 }
+        if j + 4u64 < n && (line.byte(j) == ' ' || line.byte(j) == 'T') {
+            j += 1u64
+            if is_digit_byte(line.byte(j)) {
+                j += 1u64
+                if j < n && is_digit_byte(line.byte(j)) { j += 1u64 }
+                if j + 2u64 < n && line.byte(j) == ':' && is_digit_byte(line.byte(j + 1u64)) && is_digit_byte(line.byte(j + 2u64)) {
+                    return true
+                }
+            }
+        }
+    }
+    // 3. Mon DD HH:MM (syslog)
+    if rem >= 12u64 && line.byte(i) >= 'A' && line.byte(i) <= 'Z' && line.byte(i + 1u64) >= 'a' && line.byte(i + 1u64) <= 'z' && line.byte(i + 2u64) >= 'a' && line.byte(i + 2u64) <= 'z' {
+        let j = i + 3u64
+        let saw_sp = false
+        while j < n && (line.byte(j) == ' ' || line.byte(j) == '\t') { saw_sp = true; j += 1u64 }
+        if saw_sp && j < n && is_digit_byte(line.byte(j)) {
+            j += 1u64
+            if j < n && is_digit_byte(line.byte(j)) { j += 1u64 }
+            let saw_sp2 = false
+            while j < n && (line.byte(j) == ' ' || line.byte(j) == '\t') { saw_sp2 = true; j += 1u64 }
+            if saw_sp2 && j + 3u64 < n && is_digit_byte(line.byte(j)) {
+                j += 1u64
+                if j < n && is_digit_byte(line.byte(j)) { j += 1u64 }
+                if j + 2u64 < n && line.byte(j) == ':' && is_digit_byte(line.byte(j + 1u64)) && is_digit_byte(line.byte(j + 2u64)) {
+                    return true
+                }
+            }
+        }
+    }
+    // 4. H[H]:MM:SS([.,]frac)?(\s|\]|$)
+    if is_digit_byte(line.byte(i)) {
+        let j = i + 1u64
+        if j < n && is_digit_byte(line.byte(j)) { j += 1u64 }
+        if j + 5u64 < n && line.byte(j) == ':' && is_digit_byte(line.byte(j + 1u64)) && is_digit_byte(line.byte(j + 2u64)) && line.byte(j + 3u64) == ':' && is_digit_byte(line.byte(j + 4u64)) && is_digit_byte(line.byte(j + 5u64)) {
+            j += 6u64
+            if j + 1u64 < n && (line.byte(j) == '.' || line.byte(j) == ',') && is_digit_byte(line.byte(j + 1u64)) {
+                j += 1u64
+                while j < n && is_digit_byte(line.byte(j)) { j += 1u64 }
+            }
+            if j == n || line.byte(j) == ' ' || line.byte(j) == '\t' || line.byte(j) == ']' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Parse `path:line:content` where `path` may optionally start with a Windows drive prefix `C:`.
+priv fn parse_grep_row(line: view str) -> Option<(u64, u64, u64)> {
+    // Returns (path_end, line_start, line_end); content starts at line_end + 1.
+    let n = line.len()
+    if n < 4u64 {
+        return .None
+    }
+    let search_from: u64 = 0u64
+    let b0 = line.byte(0u64)
+    let is_alpha = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+    if is_alpha && line.byte(1u64) == ':' {
+        search_from = 2u64
+    }
+    let c1 = std.bytes.find_byte(line, search_from, n, ':')
+    if c1 == n || c1 == 0u64 {
+        return .None
+    }
+    let c2 = std.bytes.find_byte(line, c1 + 1u64, n, ':')
+    if c2 == n || c2 == c1 + 1u64 {
+        return .None
+    }
+    let k = c1 + 1u64
+    while k < c2 {
+        let bk = line.byte(k)
+        if bk < '0' || bk > '9' {
+            return .None
+        }
+        k += 1u64
+    }
+    .Some((c1, c1 + 1u64, c2))
+}
+
+priv fn is_heading_row(line: view str) -> bool {
+    let n = line.len()
+    let c1 = std.bytes.find_byte(line, 0u64, n, ':')
+    if c1 == n || c1 == 0u64 {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < c1 {
+        let bk = line.byte(k)
+        if bk < '0' || bk > '9' {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn is_dir_data_row(line: view str) -> bool {
+    let n = line.len()
+    let c1 = std.bytes.find_byte(line, 0u64, n, ':')
+    if c1 == n || c1 == 0u64 {
+        return false
+    }
+    if contains_byte(line[0u64..c1], '/') {
+        return false
+    }
+    let c2 = std.bytes.find_byte(line, c1 + 1u64, n, ':')
+    if c2 == n || c2 == c1 + 1u64 {
+        return false
+    }
+    let k = c1 + 1u64
+    while k < c2 {
+        let bk = line.byte(k)
+        if bk < '0' || bk > '9' {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+/// Group `path:line:content` search output under shared file headings.
+pub fn search_heading(text: str) -> str {
+    let (lines, had_trailing) = split_keep_trailing(text)
+    if lines.is_empty() {
+        return text.clone()
+    }
+    let out: Vec<str> = []
+    let current_path: Option<str> = .None
+    let n = lines.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let line: view str = lines[i]
+        let matched: Option<(u64, u64, u64)> = if is_timestamp_row(line) {
+            .None
+        } else {
+            parse_grep_row(line)
+        }
+        if matched is .Some((path_end, line_start, _line_end)) {
+            let path: view str = line[0u64..path_end]
+            let same = if current_path is .Some(cp) { cp == path } else { false }
+            if !same {
+                out.push(path.to_owned())
+                current_path = .Some(path.to_owned())
+            }
+            let rest: view str = line[line_start..line.len()]
+            out.push(rest.to_owned())
+        } else {
+            out.push(line.to_owned())
+            current_path = .None
+        }
+        i += 1u64
+    }
+    join_keep_trailing(out, had_trailing)
+}
+
+/// Exact inverse of `search_heading`.
+pub fn search_unheading(text: str) -> str {
+    let (lines, had_trailing) = split_keep_trailing(text)
+    if lines.is_empty() {
+        return text.clone()
+    }
+    let out: Vec<str> = []
+    let current_path: Option<str> = .None
+    let n = lines.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let line: view str = lines[i]
+        let is_data = is_heading_row(line)
+        if is_data {
+            if current_path is .Some(cp) {
+                out.push("$cp:$line")
+                i += 1u64
+                continue
+            }
+        }
+        if !is_data && i + 1u64 < n {
+            let nxt: view str = lines[i + 1u64]
+            if is_heading_row(nxt) {
+                current_path = .Some(line.to_owned())
+                i += 1u64
+                continue
+            }
+        }
+        current_path = .None
+        out.push(line.to_owned())
+        i += 1u64
+    }
+    join_keep_trailing(out, had_trailing)
+}
+
+/// Group `dir/file:line:content` search rows by shared parent directory header (`dir/`).
+pub fn search_dir_heading(text: str) -> str {
+    let (lines, had_trailing) = split_keep_trailing(text)
+    if lines.is_empty() {
+        return text.clone()
+    }
+    let out: Vec<str> = []
+    let current_dir: Option<str> = .None
+    let n = lines.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let line: view str = lines[i]
+        let matched: Option<(u64, u64, u64)> = if is_timestamp_row(line) {
+            .None
+        } else {
+            parse_grep_row(line)
+        }
+        if matched is .Some((path_end, line_start, _line_end)) {
+            let path: view str = line[0u64..path_end]
+            if find_last_sep(path) is .Some(cut) {
+                let dir_part: view str = path[0u64..(cut + 1u64)]
+                let base: view str = path[(cut + 1u64)..path_end]
+                let rest: view str = line[line_start..line.len()]
+                let same = if current_dir is .Some(cd) { cd == dir_part } else { false }
+                if !same {
+                    out.push(dir_part.to_owned())
+                    current_dir = .Some(dir_part.to_owned())
+                }
+                out.push("$base:$rest")
+                i += 1u64
+                continue
+            }
+        }
+        out.push(line.to_owned())
+        current_dir = .None
+        i += 1u64
+    }
+    join_keep_trailing(out, had_trailing)
+}
+
+/// Exact inverse of `search_dir_heading`.
+pub fn search_dir_unheading(text: str) -> str {
+    let (lines, had_trailing) = split_keep_trailing(text)
+    if lines.is_empty() {
+        return text.clone()
+    }
+    let out: Vec<str> = []
+    let current_dir: Option<str> = .None
+    let n = lines.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let line: view str = lines[i]
+        let is_data = is_dir_data_row(line)
+        if is_data {
+            if current_dir is .Some(cd) {
+                out.push("$cd$line")
+                i += 1u64
+                continue
+            }
+        }
+        if line.ends_with("/") && i + 1u64 < n {
+            let nxt: view str = lines[i + 1u64]
+            if is_dir_data_row(nxt) {
+                current_dir = .Some(line.to_owned())
+                i += 1u64
+                continue
+            }
+        }
+        current_dir = .None
+        out.push(line.to_owned())
+        i += 1u64
+    }
+    join_keep_trailing(out, had_trailing)
+}
+
+// ---------------------------------------------------------------------------
+// File path grouping (exact inverse)
+// ---------------------------------------------------------------------------
+
+priv fn is_bad_path_char(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ':'
+}
+
+priv fn parse_path_row_split(line: view str) -> Option<u64> {
+    // Returns index immediately after the last `/` or `\` separator (valid dir+base split).
+    let n = line.len()
+    if n < 2u64 {
+        return .None
+    }
+    let last_sep_opt = find_last_sep(line)
+    let cut = match last_sep_opt {
+        .Some(c) => c
+        .None => return .None
+    }
+    if cut + 1u64 >= n {
+        return .None
+    }
+    // Check base has no whitespace or ':'
+    let k = cut + 1u64
+    while k < n {
+        if is_bad_path_char(line.byte(k)) {
+            return .None
+        }
+        k += 1u64
+    }
+    // Check dir part allows optional Windows drive prefix `C:/` or `C:\`
+    let dir_start: u64 = 0u64
+    let b0 = line.byte(0u64)
+    let is_alpha = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+    if is_alpha && n >= 3u64 && line.byte(1u64) == ':' && (line.byte(2u64) == '/' || line.byte(2u64) == '\\') {
+        dir_start = 3u64
+    }
+    let j = dir_start
+    while j <= cut {
+        let bj = line.byte(j)
+        if is_bad_path_char(bj) {
+            return .None
+        }
+        j += 1u64
+    }
+    .Some(cut + 1u64)
+}
+
+/// Group file-path listings (`find` / `rg --files`) by repeated directory headers (`dir/`).
+pub fn path_heading(text: str) -> str {
+    let (lines, had_trailing) = split_keep_trailing(text)
+    let n = lines.len()
+    let splits: Vec<Option<u64>> = []
+    let path_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let lv: view str = lines[i]
+        let sp = parse_path_row_split(lv)
+        if sp is .Some(_) {
+            path_count += 1u64
+        }
+        splits.push(sp)
+        i += 1u64
+    }
+    if path_count < 2u64 {
+        return text.clone()
+    }
+
+    let out: Vec<str> = []
+    let current: Option<str> = .None
+    let k: u64 = 0u64
+    while k < n {
+        let lv: view str = lines[k]
+        if splits[k] is .Some(split_at) {
+            let dir: view str = lv[0u64..split_at]
+            let base: view str = lv[split_at..lv.len()]
+            let same = if current is .Some(cd) { cd == dir } else { false }
+            if !same {
+                out.push(dir.to_owned())
+                current = .Some(dir.to_owned())
+            }
+            out.push(base.to_owned())
+        } else {
+            out.push(lv.to_owned())
+            current = .None
+        }
+        k += 1u64
+    }
+    join_keep_trailing(out, had_trailing)
+}
+
+/// Exact inverse of `path_heading`.
+pub fn path_unheading(text: str) -> str {
+    let (lines, had_trailing) = split_keep_trailing(text)
+    if lines.is_empty() {
+        return text.clone()
+    }
+    let out: Vec<str> = []
+    let current: Option<str> = .None
+    let n = lines.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let line: view str = lines[i]
+        let is_base = !line.is_empty() && !contains_byte(line, '/') && !contains_byte(line, '\\')
+        if is_base {
+            if current is .Some(cd) {
+                out.push("$cd$line")
+                i += 1u64
+                continue
+            }
+        }
+        if has_suffix_slash_or_backslash(line) && i + 1u64 < n {
+            let nxt: view str = lines[i + 1u64]
+            if !nxt.is_empty() && !contains_byte(nxt, '/') && !contains_byte(nxt, '\\') {
+                current = .Some(line.to_owned())
+                i += 1u64
+                continue
+            }
+        }
+        current = .None
+        out.push(line.to_owned())
+        i += 1u64
+    }
+    join_keep_trailing(out, had_trailing)
+}
+
+// ---------------------------------------------------------------------------
+// Diff index stripping & blank-line minification
+// ---------------------------------------------------------------------------
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_diff_index_line(line: view str) -> bool {
+    if !line.starts_with("index ") {
+        return false
+    }
+    let n = line.len()
+    let i: u64 = 6u64
+    let first_start = i
+    while i < n && is_hex_byte(line.byte(i)) {
+        i += 1u64
+    }
+    if i == first_start || i + 2u64 > n || line.byte(i) != '.' || line.byte(i + 1u64) != '.' {
+        return false
+    }
+    i += 2u64
+    let second_start = i
+    while i < n && is_hex_byte(line.byte(i)) {
+        i += 1u64
+    }
+    if i == second_start {
+        return false
+    }
+    if i == n {
+        return true
+    }
+    if line.byte(i) != ' ' {
+        return false
+    }
+    i += 1u64
+    let mode_start = i
+    while i < n && line.byte(i) >= '0' && line.byte(i) <= '7' {
+        i += 1u64
+    }
+    i > mode_start && i == n
+}
+
+/// Drop `index <sha>..<sha>[ mode]` bookkeeping lines from unified diffs.
+pub fn diff_strip_index(text: str) -> str {
+    let (lines, had_trailing) = split_keep_trailing(text)
+    if lines.is_empty() {
+        return text.clone()
+    }
+    let out: Vec<str> = []
+    let n = lines.len()
+    let i: u64 = 0u64
+    while i < n {
+        let lv: view str = lines[i]
+        if !is_diff_index_line(lv) {
+            out.push(lv.to_owned())
+        }
+        i += 1u64
+    }
+    join_keep_trailing(out, had_trailing)
+}
+
+/// Trim trailing whitespace per line and collapse multiple consecutive blank lines to one.
+pub fn minify_blank_lines(text: str) -> str {
+    let (lines, had_trailing) = split_keep_trailing(text)
+    if lines.is_empty() {
+        return text.clone()
+    }
+    let out: Vec<str> = []
+    let blank_run: u64 = 0u64
+    let n = lines.len()
+    let i: u64 = 0u64
+    while i < n {
+        let lv: view str = lines[i]
+        let trimmed = trim_end_ascii(lv)
+        if trimmed.is_empty() {
+            blank_run += 1u64
+            if blank_run == 1u64 {
+                out.push("")
+            }
+        } else {
+            blank_run = 0u64
+            out.push(trimmed.to_owned())
+        }
+        i += 1u64
+    }
+    join_keep_trailing(out, had_trailing)
+}
+
+// ---------------------------------------------------------------------------
+// Stage-0 lossless dispatcher
+// ---------------------------------------------------------------------------
+
+/// Dispatch deterministic Stage-0 lossless transforms with strict size & round-trip checks.
+pub fn compact_lossless(input: str, kind: ContentKind) -> str {
+    if input.is_empty() {
+        return ""
+    }
+    match kind {
+        .Log => {
+            let baseline = elide_base64_blobs(strip_ansi(input))
+            let candidate = collapse_runs(baseline)
+            let best = if expand_runs(candidate) == baseline && candidate.len() < baseline.len() {
+                move candidate
+            } else {
+                move baseline
+            }
+            let minified = minify_blank_lines(best)
+            let final_out = if minified.len() < best.len() {
+                move minified
+            } else {
+                move best
+            }
+            if final_out.len() < input.len() { move final_out } else { input.clone() }
+        }
+        .Grep => {
+            let best = input.clone()
+            let cand_file = search_heading(input)
+            if search_unheading(cand_file) == input && cand_file.len() < best.len() {
+                best = move cand_file
+            }
+            let cand_dir = search_dir_heading(input)
+            if search_dir_unheading(cand_dir) == input && cand_dir.len() < best.len() {
+                best = move cand_dir
+            }
+            move best
+        }
+        .Paths => {
+            let candidate = path_heading(input)
+            if path_unheading(candidate) == input && candidate.len() < input.len() {
+                move candidate
+            } else {
+                input.clone()
+            }
+        }
+        .Diff => {
+            let candidate = diff_strip_index(input)
+            if candidate.len() < input.len() {
+                move candidate
+            } else {
+                input.clone()
+            }
+        }
+        .Json => {
+            let trimmed: view str = input.trim_view()
+            try {
+                let value = std.json.Value.parse(trimmed.to_owned())?
+                let compact = value.encode()
+                if compact.len() < input.len() { move compact } else { input.clone() }
+            } catch {
+                std.json.Bad { .. } => input.clone()
+            }
+        }
+        .Dom => {
+            let cleaned = minify_blank_lines(elide_svg_and_style_noise(strip_ansi(input)))
+            if cleaned.len() < input.len() { move cleaned } else { input.clone() }
+        }
+        .AxTree | .NetworkWaterfall => {
+            let baseline = elide_base64_blobs(strip_ansi(input))
+            let runs_folded = collapse_runs(baseline)
+            let best = if expand_runs(runs_folded) == baseline && runs_folded.len() < baseline.len() {
+                move runs_folded
+            } else {
+                move baseline
+            }
+            let minified = minify_blank_lines(best)
+            if minified.len() < input.len() { move minified } else { input.clone() }
+        }
+        .Text | .Auto => {
+            let baseline = elide_base64_blobs(strip_ansi(input))
+            let runs_folded = collapse_runs(baseline)
+            let candidate = if expand_runs(runs_folded) == baseline {
+                let blocks_folded = fold_repeated_blocks(runs_folded)
+                if unfold_repeated_blocks(blocks_folded) == runs_folded {
+                    move blocks_folded
+                } else {
+                    move runs_folded
+                }
+            } else {
+                move baseline
+            }
+            let minified = minify_blank_lines(candidate)
+            let best = if minified.len() < candidate.len() { move minified } else { move candidate }
+            if best.len() < input.len() { move best } else { input.clone() }
+        }
+    }
+}

@@ -1,0 +1,818 @@
+namespace kite_ctx.runtime.fs
+
+// Hermetic dependency-closure check cache key derivation, TTL/invalidation, and RAM LRU + SQLite cache.
+// Mirrors Rust `kite_ctx::hermetic`.
+
+pub const HERMETIC_TOOL_NAME: str = "kite_hermetic_check"
+pub const HERMETIC_CACHE_TTL_SECS: i64 = 604_800i64
+pub const DEFAULT_HERMETIC_RAM_CAP: u64 = 256u64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CheckEcosystem {
+    RustCargo
+    Vitest
+    TypeScriptTsc
+    Pytest
+    GoTest
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ParsedCheckTarget {
+    pub ecosystem: CheckEcosystem
+    pub canonical_command: str
+    pub target_paths: Vec<str>
+    pub package_filter: Option<str>
+    pub manifest_path: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HermeticClosure {
+    pub fingerprint: str
+    pub ecosystem: CheckEcosystem
+    pub file_count: u64
+    pub canonical_command: str
+    pub closure_files: Vec<str>
+    pub cache_scope_root: str
+    pub eval_root: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HermeticCacheEntry {
+    pub exit_code: i64
+    pub timed_out: bool
+    pub elapsed_ms: u64
+    pub raw_bytes: u64
+    pub output: str
+    pub ccr_hash: Option<str>
+    pub source: str
+    pub closure_files: u64
+    pub recorded_at: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HermeticCacheStats {
+    pub hits: u64
+    pub misses: u64
+    pub shadow_hits: u64
+    pub stores: u64
+    pub ram_entries: u64
+}
+
+priv struct RamEntry {
+    tick: u64
+    expires_at: i64
+    entry: HermeticCacheEntry
+}
+
+/// Bounded RAM LRU cache with TTL expiry and optional write-through persistence to `tool_cache`.
+pub struct HermeticCheckCache {
+    max_entries: u64
+    ttl_secs: i64
+    lru_clock: u64
+    ram: Map<str, RamEntry>
+    hits: u64
+    misses: u64
+    shadow_hits: u64
+    stores: u64
+}
+
+pub fn HermeticCheckCache.new(max_entries: u64) -> HermeticCheckCache {
+    HermeticCheckCache.with_ttl(max_entries, HERMETIC_CACHE_TTL_SECS)
+}
+
+pub fn HermeticCheckCache.with_ttl(max_entries: u64, ttl_secs: i64) -> HermeticCheckCache {
+    let cap = if max_entries == 0u64 { 1u64 } else { max_entries }
+    HermeticCheckCache {
+        max_entries: cap
+        ttl_secs: ttl_secs
+        lru_clock: 1u64
+        ram: Map.new<str, RamEntry>()
+        hits: 0u64
+        misses: 0u64
+        shadow_hits: 0u64
+        stores: 0u64
+    }
+}
+
+priv fn make_ram_key(ws_root: str, fingerprint: str, canonical_args: str) -> str {
+    "$ws_root|$fingerprint|$canonical_args"
+}
+
+priv fn make_db_cache_key(ws_root: str, fingerprint: str, canonical_args: str) -> str {
+    let raw = "$ws_root|$fingerprint|$HERMETIC_TOOL_NAME|$canonical_args"
+    kite_ctx.core.sha256_hex(raw)
+}
+
+priv fn now_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+priv fn HermeticCheckCache.record_hit(mut c: HermeticCheckCache, entry: HermeticCacheEntry) {
+    c.hits += 1u64
+    if entry.source == "shadow_verify" {
+        c.shadow_hits += 1u64
+    }
+}
+
+priv fn HermeticCheckCache.ram_get(mut c: HermeticCheckCache, key: str, now: i64) -> Option<HermeticCacheEntry> {
+    let expired = false
+    let res: Option<HermeticCacheEntry> = .None
+    if c.ram.get_view_str(key) is .Some(item) {
+        if item.expires_at <= now {
+            expired = true
+        } else {
+            res = .Some(item.entry.clone())
+        }
+    }
+    if expired {
+        let _ = c.ram.remove(key)
+        return .None
+    }
+    if res is .Some(e) {
+        let tick = c.lru_clock
+        c.lru_clock += 1u64
+        let prev_exp = match c.ram.get_view_str(key) {
+            .Some(it) => it.expires_at
+            .None => now + c.ttl_secs
+        }
+        c.ram.insert(key.clone(), RamEntry {
+            tick: tick
+            expires_at: prev_exp
+            entry: e.clone()
+        })
+        return .Some(e)
+    }
+    .None
+}
+
+priv fn HermeticCheckCache.ram_put(mut c: HermeticCheckCache, key: str, entry: HermeticCacheEntry, expires_at: i64) {
+    let tick = c.lru_clock
+    c.lru_clock += 1u64
+    if c.ram.len() >= c.max_entries && !c.ram.contains(key) {
+        let lru_key: Option<str> = .None
+        let lru_tick: u64 = std.u64.MAX
+        let keys = c.ram.keys_view()
+        for k in keys {
+            if c.ram.get_view_str(k) is .Some(it) {
+                if it.tick < lru_tick {
+                    lru_tick = it.tick
+                    lru_key = .Some(k.clone())
+                }
+            }
+        }
+        if lru_key is .Some(victim) {
+            let _ = c.ram.remove(victim)
+        }
+    }
+    c.ram.insert(key.clone(), RamEntry {
+        tick: tick
+        expires_at: expires_at
+        entry: entry.clone()
+    })
+}
+
+/// Lookup an entry in RAM LRU only.
+pub fn HermeticCheckCache.get_ram(
+    mut c: HermeticCheckCache,
+    ws_root: str,
+    fingerprint: str,
+    canonical_args: str
+) -> Option<HermeticCacheEntry> needs { std.sys.Clock } {
+    let now = now_secs()
+    let key = make_ram_key(ws_root, fingerprint, canonical_args)
+    if c.ram_get(key, now) is .Some(entry) {
+        c.record_hit(entry)
+        return .Some(entry)
+    }
+    c.misses += 1u64
+    .None
+}
+
+/// Lookup an entry in RAM LRU first, falling back to `tool_cache` in SQLite.
+pub fn HermeticCheckCache.get_with_db(
+    mut c: HermeticCheckCache,
+    mut db: bsqlite.Database,
+    ws_root: str,
+    fingerprint: str,
+    canonical_args: str
+) -> Option<HermeticCacheEntry> needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_secs()
+    let key = make_ram_key(ws_root, fingerprint, canonical_args)
+    if c.ram_get(key, now) is .Some(entry) {
+        c.record_hit(entry)
+        return .Some(entry)
+    }
+    let db_key = make_db_cache_key(ws_root, fingerprint, canonical_args)
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(db_key),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let rs = db.query_params(
+        "SELECT compressed_output, expires_at FROM tool_cache WHERE cache_key = ?1 AND expires_at > ?2",
+        params.view_of()
+    ) catch { _ => {
+        c.misses += 1u64
+        return .None
+    } }
+    if rs.len() > 0u64 {
+        if rs.cell(0u64, 0u64) is .Some(payload_v) {
+            if payload_v.as_str() is .Some(payload) {
+                let exp = match rs.cell(0u64, 1u64) {
+                    .Some(ev) => ev.as_i64() ?? (now + c.ttl_secs)
+                    .None => now + c.ttl_secs
+                }
+                let decoded = std.json.decode<HermeticCacheEntry>(payload) catch {
+                    _ => {
+                        c.misses += 1u64
+                        return .None
+                    }
+                }
+                c.ram_put(key, decoded.clone(), exp)
+                c.record_hit(decoded)
+                return .Some(decoded)
+            }
+        }
+    }
+    c.misses += 1u64
+    .None
+}
+
+/// Store an entry in RAM LRU only.
+pub fn HermeticCheckCache.put_ram(
+    mut c: HermeticCheckCache,
+    ws_root: str,
+    fingerprint: str,
+    canonical_args: str,
+    entry: HermeticCacheEntry
+) needs { std.sys.Clock } {
+    let now = now_secs()
+    let expires_at = now + c.ttl_secs
+    let key = make_ram_key(ws_root, fingerprint, canonical_args)
+    c.ram_put(key, entry, expires_at)
+    c.stores += 1u64
+}
+
+/// Store an entry in RAM LRU and persist write-through to `tool_cache` in SQLite.
+pub fn HermeticCheckCache.put_with_db(
+    mut c: HermeticCheckCache,
+    mut db: bsqlite.Database,
+    ws_root: str,
+    fingerprint: str,
+    canonical_args: str,
+    entry: HermeticCacheEntry
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_secs()
+    let expires_at = now + c.ttl_secs
+    let key = make_ram_key(ws_root, fingerprint, canonical_args)
+    c.ram_put(key, entry.clone(), expires_at)
+    c.stores += 1u64
+
+    let db_key = make_db_cache_key(ws_root, fingerprint, canonical_args)
+    let args_hash = kite_ctx.core.sha256_hex(canonical_args)
+    let payload = std.json.encode(entry)
+    let est = kite_ctx.core.estimate_tokens(entry.output)
+    let raw_by_bytes = entry.raw_bytes / 4u64
+    let raw_tokens = if est > raw_by_bytes { est } else { raw_by_bytes }
+    let compressed_tokens = kite_ctx.core.estimate_tokens(payload)
+    let ccr_val = match entry.ccr_hash {
+        .Some(h) => bsqlite.OwnedVal.text(h)
+        .None => bsqlite.OwnedVal.Null
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(db_key),
+        bsqlite.OwnedVal.text(ws_root),
+        bsqlite.OwnedVal.text(fingerprint),
+        bsqlite.OwnedVal.text(HERMETIC_TOOL_NAME),
+        bsqlite.OwnedVal.text(args_hash),
+        bsqlite.OwnedVal.text(payload),
+        move ccr_val,
+        bsqlite.OwnedVal.Int(raw_tokens.to_i64()),
+        bsqlite.OwnedVal.Int(compressed_tokens.to_i64()),
+        bsqlite.OwnedVal.Int(now),
+        bsqlite.OwnedVal.Int(expires_at),
+    ]
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO tool_cache (cache_key, workspace_root, tree_hash, tool_name, args_hash, compressed_output, ccr_hash, raw_tokens, compressed_tokens, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params.view_of()
+    ) catch { _ => 0i64 }
+}
+
+/// Remove a specific key from RAM (and SQLite `tool_cache`).
+pub fn HermeticCheckCache.invalidate_with_db(
+    mut c: HermeticCheckCache,
+    mut db: bsqlite.Database,
+    ws_root: str,
+    fingerprint: str,
+    canonical_args: str
+) needs { std.sys.Fs } {
+    let key = make_ram_key(ws_root, fingerprint, canonical_args)
+    let _ = c.ram.remove(key)
+    let db_key = make_db_cache_key(ws_root, fingerprint, canonical_args)
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(db_key)]
+    let _ = db.exec_params("DELETE FROM tool_cache WHERE cache_key = ?1", params.view_of()) catch { _ => 0i64 }
+}
+
+/// Evict all expired entries from RAM (and expired `kite_hermetic_check` rows from SQLite).
+pub fn HermeticCheckCache.invalidate_expired_with_db(
+    mut c: HermeticCheckCache,
+    mut db: bsqlite.Database
+) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_secs()
+    let victims: Vec<str> = []
+    let keys = c.ram.keys_view()
+    for k in keys {
+        if c.ram.get_view_str(k) is .Some(it) {
+            if it.expires_at <= now {
+                victims.push(k.clone())
+            }
+        }
+    }
+    let removed: u64 = 0u64
+    for v in victims {
+        if c.ram.remove(v) is .Some(_) {
+            removed += 1u64
+        }
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(HERMETIC_TOOL_NAME),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let db_del = db.exec_params(
+        "DELETE FROM tool_cache WHERE tool_name = ?1 AND expires_at <= ?2",
+        params.view_of()
+    ) catch { _ => 0i64 }
+    if db_del > 0i64 {
+        removed += db_del.to_u64()
+    }
+    removed
+}
+
+pub fn HermeticCheckCache.clear_ram(mut c: HermeticCheckCache) {
+    c.ram = Map.new<str, RamEntry>()
+}
+
+pub fn HermeticCheckCache.stats(c: HermeticCheckCache) -> HermeticCacheStats {
+    HermeticCacheStats {
+        hits: c.hits
+        misses: c.misses
+        shadow_hits: c.shadow_hits
+        stores: c.stores
+        ram_entries: c.ram.len()
+    }
+}
+
+pub fn build_hermetic_entry(
+    exit_code: i64,
+    timed_out: bool,
+    elapsed_ms: u64,
+    raw_bytes: u64,
+    output: str,
+    ccr_hash: Option<str>,
+    source: str,
+    closure_files: u64
+) -> HermeticCacheEntry needs { std.sys.Clock } {
+    HermeticCacheEntry {
+        exit_code: exit_code
+        timed_out: timed_out
+        elapsed_ms: elapsed_ms
+        raw_bytes: raw_bytes
+        output: output.clone()
+        ccr_hash: ccr_hash.clone()
+        source: source.clone()
+        closure_files: closure_files
+        recorded_at: now_secs()
+    }
+}
+
+priv fn has_shell_metachar(s: str) -> bool {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 124u8 || b == 38u8 || b == 59u8 || b == 62u8 || b == 60u8 ||
+           b == 96u8 || b == 36u8 || b == 40u8 || b == 41u8 || b == 10u8 ||
+           b == 13u8 || b == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn normalize_bin(raw: str) -> str {
+    let last_slash: u64 = 0u64
+    let found_slash = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_slash = i + 1u64
+            found_slash = true
+        }
+        i += 1u64
+    }
+    let leaf = if found_slash { raw[last_slash..raw.len()].clone() } else { raw.clone() }
+    let low = std.text.ascii_lower_str(leaf)
+    for ext in [".exe", ".cmd", ".bat", ".ps1"] {
+        if low.ends_with(ext) {
+            return low[0u64..low.len() - ext.len()].clone()
+        }
+    }
+    low
+}
+
+priv fn unwrap_powershell_command(command: str) -> Option<str> {
+    let trimmed = command.trim()
+    let low = std.text.ascii_lower_str(trimmed)
+    if !low.starts_with("powershell") && !low.starts_with("pwsh") {
+        return .None
+    }
+    let idx = low.find("-command") catch { _ => return .None }
+    let after = trimmed[idx + 8u64..trimmed.len()].trim()
+    if after.len() >= 2u64 {
+        let first = after.byte(0u64)
+        let last = after.byte(after.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return .Some(after[1u64..after.len() - 1u64].clone())
+        }
+    }
+    .Some(after)
+}
+
+priv fn tokenize_simple(input: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let cur = ""
+    let quote: u8 = 0u8
+    let has_tok = false
+    let i: u64 = 0u64
+    let n = input.len()
+    while i < n {
+        let b = input.byte(i)
+        if quote != 0u8 {
+            if b == quote {
+                quote = 0u8
+            } else {
+                cur.push(input[i..i + 1u64].clone())
+            }
+        } else if b == 34u8 || b == 39u8 {
+            quote = b
+            has_tok = true
+        } else if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            if has_tok {
+                out.push(cur)
+                cur = ""
+                has_tok = false
+            }
+        } else {
+            let dec = std.text.decode_char(input, i)
+            cur.push(input[i..i + dec.len].clone())
+            has_tok = true
+            i += dec.len
+            continue
+        }
+        i += 1u64
+    }
+    if quote != 0u8 {
+        return .None
+    }
+    if has_tok {
+        out.push(cur)
+    }
+    .Some(move out)
+}
+
+priv fn is_disallowed_flag(tok: str) -> bool {
+    let low = std.text.ascii_lower_str(tok)
+    low == "--nocapture" || low == "--fresh" || low == "--watch" || low == "-w" ||
+    low == "--watchall" || low == "--fix" || low == "--write" || low == "--update" ||
+    low == "-u" || low == "--ui"
+}
+
+priv fn has_disallowed_flags(tokens: [str]) -> bool {
+    let before_dd = true
+    for tok in tokens {
+        if tok == "--" {
+            before_dd = false
+            continue
+        }
+        if before_dd && is_disallowed_flag(tok) {
+            return true
+        }
+        if !before_dd && std.text.eq_ignore_ascii_case(tok, "--nocapture") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_in_list(val: str, items: [str]) -> bool {
+    for it in items {
+        if val == it {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_positional_targets(args: [str], value_flags: [str], strip_node_id: bool) -> Vec<str> {
+    let targets: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let tok = args[i]
+        if tok == "--" {
+            break
+        }
+        if is_in_list(tok, value_flags) {
+            i += 2u64
+            continue
+        }
+        if !tok.starts_with("-") {
+            let clean = if strip_node_id {
+                let pos = tok.find("::") catch { _ => tok.len() }
+                tok[0u64..pos].clone()
+            } else {
+                tok.clone()
+            }
+            targets.push(clean.replace("\\", "/"))
+        }
+        i += 1u64
+    }
+    targets
+}
+
+priv fn resolve_rel(cwd: str, raw: str) -> str {
+    let flavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, raw) {
+        raw.clone()
+    } else {
+        std.path.join_in(flavor, cwd, raw)
+    }
+}
+
+priv fn parse_cargo_target(cwd: str, args: [str]) -> Option<ParsedCheckTarget> {
+    if args.is_empty() { return .None }
+    let sub = args[0u64]
+    if sub != "check" && sub != "test" && sub != "clippy" {
+        return .None
+    }
+    let pkg: Option<str> = .None
+    let manifest: Option<str> = .None
+    let target_paths: Vec<str> = []
+    let i: u64 = 1u64
+    while i < args.len() && args[i] != "--" {
+        let tok = args[i]
+        if tok == "-p" || tok == "--package" {
+            if i + 1u64 >= args.len() { return .None }
+            pkg = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if tok.starts_with("--package=") {
+            pkg = .Some(tok[10u64..tok.len()].clone())
+            i += 1u64
+        } else if tok == "--manifest-path" {
+            if i + 1u64 >= args.len() { return .None }
+            manifest = .Some(resolve_rel(cwd, args[i + 1u64]))
+            i += 2u64
+        } else if tok.starts_with("--manifest-path=") {
+            manifest = .Some(resolve_rel(cwd, tok[16u64..tok.len()].clone()))
+            i += 1u64
+        } else if tok == "--bin" || tok == "--features" || tok == "--target" ||
+                  tok == "--example" || tok == "--bench" || tok == "--test" {
+            if i + 1u64 >= args.len() { return .None }
+            if tok == "--bin" || tok == "--test" {
+                target_paths.push(args[i + 1u64].clone())
+            }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    let parts: Vec<str> = ["cargo"]
+    for a in args { parts.push(a.clone()) }
+    .Some(ParsedCheckTarget {
+        ecosystem: .RustCargo
+        canonical_command: std.text.join(parts, " ")
+        target_paths: move target_paths
+        package_filter: pkg
+        manifest_path: manifest
+    })
+}
+
+priv fn parse_vitest_target(args: [str]) -> Option<ParsedCheckTarget> {
+    if args.is_empty() || args[0u64] != "run" {
+        return .None
+    }
+    let val_flags: Vec<str> = ["-c", "--config", "-t", "--testNamePattern", "--reporter", "--environment"]
+    let target_paths = collect_positional_targets(args[1u64..args.len()], val_flags.view_of(), false)
+    let parts: Vec<str> = ["vitest", "run"]
+    let i: u64 = 1u64
+    while i < args.len() {
+        parts.push(args[i].clone())
+        i += 1u64
+    }
+    .Some(ParsedCheckTarget {
+        ecosystem: .Vitest
+        canonical_command: std.text.join(parts, " ")
+        target_paths: move target_paths
+        package_filter: .None
+        manifest_path: .None
+    })
+}
+
+priv fn parse_tsc_target(args: [str]) -> Option<ParsedCheckTarget> {
+    let has_noemit = false
+    for a in args {
+        if std.text.eq_ignore_ascii_case(a, "--noemit") {
+            has_noemit = true
+            break
+        }
+    }
+    if !has_noemit { return .None }
+    let target_paths: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let tok = args[i]
+        if tok == "-p" || tok == "--project" {
+            if i + 1u64 < args.len() {
+                target_paths.push(args[i + 1u64].replace("\\", "/"))
+            }
+            i += 2u64
+        } else if tok.starts_with("--project=") {
+            target_paths.push(tok[10u64..tok.len()].clone().replace("\\", "/"))
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    let parts: Vec<str> = ["tsc"]
+    for a in args { parts.push(a.clone()) }
+    .Some(ParsedCheckTarget {
+        ecosystem: .TypeScriptTsc
+        canonical_command: std.text.join(parts, " ")
+        target_paths: move target_paths
+        package_filter: .None
+        manifest_path: .None
+    })
+}
+
+priv fn parse_pytest_target(args: [str]) -> Option<ParsedCheckTarget> {
+    let val_flags: Vec<str> = ["-k", "-m", "-c", "-o", "--rootdir", "--maxfail"]
+    let target_paths = collect_positional_targets(args, val_flags.view_of(), true)
+    let parts: Vec<str> = ["pytest"]
+    for a in args { parts.push(a.clone()) }
+    .Some(ParsedCheckTarget {
+        ecosystem: .Pytest
+        canonical_command: std.text.join(parts, " ")
+        target_paths: move target_paths
+        package_filter: .None
+        manifest_path: .None
+    })
+}
+
+priv fn parse_go_test_target(args: [str]) -> Option<ParsedCheckTarget> {
+    let val_flags: Vec<str> = ["-run", "-bench", "-timeout", "-count", "-tags", "-parallel"]
+    let target_paths = collect_positional_targets(args, val_flags.view_of(), false)
+    let parts: Vec<str> = ["go", "test"]
+    for a in args { parts.push(a.clone()) }
+    .Some(ParsedCheckTarget {
+        ecosystem: .GoTest
+        canonical_command: std.text.join(parts, " ")
+        target_paths: move target_paths
+        package_filter: .None
+        manifest_path: .None
+    })
+}
+
+/// Parse a command into a hermetic read-only check target, or `.None` if unsafe/unknown.
+pub fn parse_hermetic_check_target(cwd: str, command: str) -> Option<ParsedCheckTarget> {
+    let effective = match unwrap_powershell_command(command) {
+        .Some(inner) => inner.trim()
+        .None => command.trim()
+    }
+    if effective.is_empty() || has_shell_metachar(effective) {
+        return .None
+    }
+    let .Some(tokens) = tokenize_simple(effective) else { return .None }
+    if tokens.is_empty() || has_disallowed_flags(tokens.view_of()) {
+        return .None
+    }
+    let bin = normalize_bin(tokens[0u64])
+    if bin == "cargo" {
+        return parse_cargo_target(cwd, tokens[1u64..tokens.len()])
+    }
+    if bin == "vitest" {
+        return parse_vitest_target(tokens[1u64..tokens.len()])
+    }
+    if bin == "tsc" {
+        return parse_tsc_target(tokens[1u64..tokens.len()])
+    }
+    if bin == "npx" || bin == "pnpm" || bin == "yarn" {
+        let start: u64 = if bin == "pnpm" && tokens.len() > 1u64 && tokens[1u64] == "exec" { 2u64 } else { 1u64 }
+        if start >= tokens.len() { return .None }
+        let sub = normalize_bin(tokens[start])
+        if sub == "vitest" { return parse_vitest_target(tokens[start + 1u64..tokens.len()]) }
+        if sub == "tsc" { return parse_tsc_target(tokens[start + 1u64..tokens.len()]) }
+        return .None
+    }
+    if bin == "pytest" {
+        return parse_pytest_target(tokens[1u64..tokens.len()])
+    }
+    if (bin == "python" || bin == "python3") && tokens.len() >= 3u64 &&
+       tokens[1u64] == "-m" && normalize_bin(tokens[2u64]) == "pytest" {
+        return parse_pytest_target(tokens[3u64..tokens.len()])
+    }
+    if bin == "uv" && tokens.len() >= 3u64 &&
+       tokens[1u64] == "run" && normalize_bin(tokens[2u64]) == "pytest" {
+        return parse_pytest_target(tokens[3u64..tokens.len()])
+    }
+    if bin == "go" && tokens.len() >= 2u64 && tokens[1u64] == "test" {
+        return parse_go_test_target(tokens[2u64..tokens.len()])
+    }
+    .None
+}
+
+/// Fast in-process workspace root resolution (walks upward for `.git`).
+pub fn fast_workspace_root(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(cwd) catch { _ => false }
+    if !exists {
+        return .None
+    }
+    let flavor = std.path.host_flavor()
+    let start = canonicalize_clean(cwd) catch { _ => cwd.clone() }
+    let cur = start.clone()
+    let guard: u64 = 0u64
+    while guard < 64u64 {
+        let git_path = std.path.join_in(flavor, cur, ".git")
+        let has_git = std.sys.Fs.exists(git_path) catch { _ => false }
+        if has_git {
+            return .Some(cur)
+        }
+        match std.path.parent_view_in(flavor, cur) {
+            .Some(p) => {
+                if p.len() == cur.len() || p.is_empty() {
+                    return .Some(start)
+                }
+                cur = p.to_owned()
+            }
+            .None => return .Some(start)
+        }
+        guard += 1u64
+    }
+    .Some(start)
+}
+
+priv fn push_u64_le(mut buf: std.bytes.Bytes, v: u64) {
+    buf.push_byte((v & 0xFFu64).to_u8())
+    buf.push_byte(((v >> 8u64) & 0xFFu64).to_u8())
+    buf.push_byte(((v >> 16u64) & 0xFFu64).to_u8())
+    buf.push_byte(((v >> 24u64) & 0xFFu64).to_u8())
+    buf.push_byte(((v >> 32u64) & 0xFFu64).to_u8())
+    buf.push_byte(((v >> 40u64) & 0xFFu64).to_u8())
+    buf.push_byte(((v >> 48u64) & 0xFFu64).to_u8())
+    buf.push_byte(((v >> 56u64) & 0xFFu64).to_u8())
+}
+
+/// Derive a deterministic `hermetic_v1:<blake3>` cache key over canonical command,
+/// relevant environment pairs, and sorted/deduplicated closure files.
+pub fn derive_hermetic_cache_key(
+    ws_root: str,
+    canonical_command: str,
+    closure_files: [str],
+    env_pairs: [(str, str)]
+) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let files: Vec<str> = []
+    for f in closure_files {
+        files.push(f.replace("\\", "/"))
+    }
+    files.sort()
+
+    let deduped: Vec<str> = []
+    for f in files {
+        if deduped.is_empty() || deduped[deduped.len() - 1u64] != f {
+            deduped.push(f.clone())
+        }
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(256u64 + deduped.len() * 64u64)
+    buf.push_str("hermetic_v1")
+    buf.push_byte(0u8)
+    buf.push_str(canonical_command)
+    buf.push_byte(0u8)
+    for pair in env_pairs {
+        buf.push_str(pair.0)
+        buf.push_byte(61u8)
+        buf.push_str(pair.1)
+        buf.push_byte(0u8)
+    }
+    for rel in deduped {
+        let full = std.path.join_in(flavor, ws_root, rel)
+        let bytes = std.sys.Fs.read(full) catch { _ => [] }
+        buf.push_str(rel)
+        buf.push_byte(0u8)
+        push_u64_le(mut buf, bytes.len())
+        let digest = std.hash.blake3(bytes.view_of())
+        buf.push_str(std.enc.hex_32(digest))
+    }
+    let final_hex = kite_ctx.core.blake3_hex(buf.view_of())
+    "hermetic_v1:$final_hex"
+}

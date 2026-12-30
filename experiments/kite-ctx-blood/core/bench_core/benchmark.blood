@@ -1,0 +1,2094 @@
+namespace kite_ctx.core.bench_core
+
+/// Options controlling offline transcript benchmarking.
+/// Mirrors Rust `kite_ctx::benchmark::BenchmarkOptions`.
+@derive(Eq, Show, std.Json)
+pub struct BenchmarkOptions {
+    pub recent: Option<u64> = .None
+    pub since_iso: Option<str> = .None
+    pub host: Option<str> = .None
+    pub effective: bool = false
+}
+
+pub fn BenchmarkOptions.default() -> BenchmarkOptions {
+    BenchmarkOptions {
+        recent: .None
+        since_iso: .None
+        host: .None
+        effective: false
+    }
+}
+
+/// Raw JSONL transcript input passed to the pure analyzer (no filesystem I/O).
+@derive(Eq, Show, std.Json)
+pub struct TranscriptInput {
+    pub session_id: str
+    pub host: str = "antigravity"
+    pub jsonl: str
+    pub modified_ms: Option<i64> = .None
+}
+
+/// Attribution breakdown of KV-cache misses across all seven buckets.
+/// Mirrors Rust `kite_ctx::benchmark::CacheMissBreakdown`.
+@derive(Eq, Show, std.Json)
+pub struct CacheMissBreakdown {
+    pub total_misses: u64 = 0u64
+    pub plan_mode_switch: u64 = 0u64
+    pub model_switch: u64 = 0u64
+    pub error_retry: u64 = 0u64
+    pub idle_gap_60s: u64 = 0u64
+    pub active_slow_gap_60s: u64 = 0u64
+    pub async_wakeup: u64 = 0u64
+    pub fast_other: u64 = 0u64
+    pub sustained_collapse_runs: u64 = 0u64
+    pub max_collapse_streak: u64 = 0u64
+}
+
+pub fn CacheMissBreakdown.default() -> CacheMissBreakdown {
+    CacheMissBreakdown {
+        total_misses: 0u64
+        plan_mode_switch: 0u64
+        model_switch: 0u64
+        error_retry: 0u64
+        idle_gap_60s: 0u64
+        active_slow_gap_60s: 0u64
+        async_wakeup: 0u64
+        fast_other: 0u64
+        sustained_collapse_runs: 0u64
+        max_collapse_streak: 0u64
+    }
+}
+
+/// Per-session summary row included in `BenchmarkSummary.session_rows`.
+/// Mirrors Rust `kite_ctx::benchmark::SessionBenchmarkRow`.
+@derive(Show, std.Json)
+pub struct SessionBenchmarkRow {
+    pub session_id: str
+    pub host: str
+    pub turns: u64
+    pub context_input_tokens: u64
+    pub cached_tokens: u64
+    pub output_tokens: u64
+    pub cache_hit_rate: f64
+    pub effective_tokens: f64
+    pub estimated_usd: f64
+    pub new_content_tokens: u64
+    pub comp_repay_tokens: u64
+    pub ttl_repay_tokens: u64
+}
+
+/// Cross-session distribution of effective tokens and estimated USD.
+/// Mirrors Rust `kite_ctx::benchmark::PerSessionDistribution`.
+@derive(Show, std.Json)
+pub struct PerSessionDistribution {
+    pub median_effective_tokens: f64 = 0.0
+    pub p90_effective_tokens: f64 = 0.0
+    pub min_effective_tokens: f64 = 0.0
+    pub max_effective_tokens: f64 = 0.0
+    pub total_effective_tokens: f64 = 0.0
+    pub median_usd: f64 = 0.0
+    pub total_usd: f64 = 0.0
+}
+
+pub fn PerSessionDistribution.default() -> PerSessionDistribution {
+    PerSessionDistribution {
+        median_effective_tokens: 0.0
+        p90_effective_tokens: 0.0
+        min_effective_tokens: 0.0
+        max_effective_tokens: 0.0
+        total_effective_tokens: 0.0
+        median_usd: 0.0
+        total_usd: 0.0
+    }
+}
+
+/// Single host count entry for `BenchmarkSummary.host_breakdown`.
+@derive(Eq, Show, std.Json)
+pub struct HostCount {
+    pub host: str
+    pub count: u64
+}
+
+/// Aggregate benchmark summary produced from offline transcript analysis.
+/// Mirrors Rust `kite_ctx::benchmark::BenchmarkSummary`.
+@derive(Show, std.Json)
+pub struct BenchmarkSummary {
+    pub sessions: u64
+    pub llm_turns: u64
+    pub tool_calls: u64
+    pub logical_ops: u64
+    pub turns_per_10_logical_ops: f64
+    pub avg_batch_packing: f64
+    pub active_time_sec: f64
+    pub llm_wait_decode_sec: f64
+    pub stream_buffer_wait_sec: f64
+    pub tool_exec_sec: f64
+    pub effective_tps: f64
+    pub avg_context_tokens: u64
+    pub turn1_median_tokens: u64
+    pub turns_ge_150k_pct: f64
+    pub multimodal_180k_turns: u64
+    pub avg_cache_hit_rate: f64
+    pub prefix_alignment_pct: f64
+    pub cache_misses: CacheMissBreakdown
+    pub top_cache_miss_cause: str
+    pub long_sse_60s_turns: u64
+    pub long_sse_120s_turns: u64
+    pub redundant_edit_ratio: f64
+    pub readonly_search_shell_ratio: f64
+    pub solo_ui_turns: u64
+    pub weighted_billable_quota_per_op: f64
+    pub effective_tokens: f64
+    pub fallback_priced_sessions: u64
+    pub host_breakdown: Vec<HostCount>
+    pub grand_ledger_new_content: u64
+    pub grand_ledger_comp_repay: u64
+    pub grand_ledger_ttl_repay: u64
+    pub grand_ledger_residual: i64
+    pub per_session: PerSessionDistribution
+    pub session_rows: Vec<SessionBenchmarkRow>
+}
+
+/// A/B comparison deltas between two `BenchmarkSummary` snapshots.
+/// Mirrors Rust `kite_ctx::benchmark::BenchmarkComparison`.
+@derive(Show, std.Json)
+pub struct BenchmarkComparison {
+    pub before: BenchmarkSummary
+    pub after: BenchmarkSummary
+    pub turns_per_10_ops_delta_pct: f64
+    pub quota_per_op_delta_pct: f64
+    pub cache_hit_delta_pp: f64
+    pub effective_tps_delta_pct: f64
+    pub multimodal_180k_delta_pct: f64
+    pub effective_tokens_delta_pct: f64
+    pub total_usd_saved: f64
+    pub median_session_usd_delta_pct: f64
+}
+
+/// Pure KV-cache sample matching Rust `kite_ctx::cache_ledger::CacheSample`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CacheSample {
+    pub at_ms: i64
+    pub input_tokens: u64
+    pub cached_tokens: u64
+    pub output_tokens: u64
+}
+
+/// Pure fold event boundary matching Rust `kite_ctx::cache_ledger::FoldEventSample`.
+@derive(Eq, Show, std.Json)
+pub struct FoldEventSample {
+    pub fold_seq: u64
+    pub block_id: str
+    pub at_ms: i64
+    pub removed_tokens: u64
+    pub summary_tokens: u64
+    pub divergence_start_tokens: u64
+    pub view_before: u64
+    pub view_after: u64
+}
+
+/// Exact additive decomposition of missed input tokens for a single sample.
+@derive(Eq, Show, std.Json)
+pub struct SampleDecomposition {
+    pub missed: u64
+    pub new_content: u64
+    pub comp_repay: u64
+    pub ttl_repay: u64
+    pub fold_seq: Option<u64> = .None
+}
+
+/// Relative pricing factors used to evaluate fold payback economics.
+@derive(Copy, Show, std.Json)
+pub struct PriceProfile {
+    pub write_factor: f64
+    pub read_factor: f64
+    pub output_factor: f64
+}
+
+pub fn PriceProfile.default() -> PriceProfile {
+    PriceProfile {
+        write_factor: 1.25
+        read_factor: 0.10
+        output_factor: 5.0
+    }
+}
+
+/// Per-fold payback and cadence economics.
+@derive(Show, std.Json)
+pub struct FoldEconomics {
+    pub fold_seq: u64
+    pub block_id: str
+    pub removed_tokens: u64
+    pub summary_tokens: u64
+    pub repay_tokens: u64
+    pub requests_after: u64
+    pub turns_to_next_fold: Option<u64> = .None
+    pub saved_so_far: i64
+    pub one_time_cost_units: f64
+    pub per_turn_saving_units: f64
+    pub breakeven_turns: Option<f64> = .None
+    pub paid_back: Option<bool> = .None
+    pub cadence_ok: Option<bool> = .None
+}
+
+/// Model pricing row matching Rust `kite_ctx::browser_cost::ModelPricingRow`.
+@derive(Show, std.Json)
+pub struct ModelPricingRow {
+    pub model_pattern: str
+    pub input_usd_per_1m: f64
+    pub cached_input_usd_per_1m: f64
+    pub output_usd_per_1m: f64
+    pub image_tokens_per_shot: u64
+    pub cache_write_5m_usd_per_1m: f64
+    pub cache_write_1h_usd_per_1m: f64
+}
+
+/// How a model's pricing profile was matched.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PricedBy {
+    Exact
+    Family
+    Fallback
+}
+
+/// Relative weights converting token categories into fresh-input-equivalent tokens.
+@derive(Copy, Show, std.Json)
+pub struct EffectiveTokenWeights {
+    pub input: f64
+    pub cache_read: f64
+    pub cache_write_5m: f64
+    pub cache_write_1h: f64
+    pub output: f64
+}
+
+pub fn EffectiveTokenWeights.default() -> EffectiveTokenWeights {
+    EffectiveTokenWeights {
+        input: 1.0
+        cache_read: 0.10
+        cache_write_5m: 1.0
+        cache_write_1h: 1.0
+        output: 5.0
+    }
+}
+
+/// Normalized token usage breakdown matching Rust `kite_ctx::trace::TokenUsageBreakdown`.
+@derive(Eq, Show, std.Json)
+pub struct TokenUsageBreakdown {
+    pub input_tokens: u64 = 0u64
+    pub cache_read_input_tokens: u64 = 0u64
+    pub cache_creation_5m_input_tokens: u64 = 0u64
+    pub cache_creation_1h_input_tokens: u64 = 0u64
+    pub output_tokens: u64 = 0u64
+    pub requests: u64 = 0u64
+    pub model: Option<str> = .None
+}
+
+// ============================================================================
+// Pure Numeric Helpers
+// ============================================================================
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+pub fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+pub fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+pub fn f64_abs(v: f64) -> f64 {
+    if v < 0.0 { 0.0 - v } else { v }
+}
+
+pub fn round2(v: f64) -> f64 {
+    std.f64.round(v * 100.0) / 100.0
+}
+
+pub fn round4(v: f64) -> f64 {
+    std.f64.round(v * 10000.0) / 10000.0
+}
+
+pub fn fmt_signed_fixed(v: f64, decimals: u64) -> str {
+    let s = std.text.fmt_f64_fixed(v, decimals)
+    if v >= 0.0 && !s.starts_with("-") {
+        "+${s}"
+    } else {
+        s
+    }
+}
+
+pub fn pct_delta(before: f64, after: f64) -> f64 {
+    if f64_abs(before) < 1e-12 {
+        if f64_abs(after) < 1e-12 {
+            0.0
+        } else {
+            100.0
+        }
+    } else {
+        round2(((after - before) / before) * 100.0)
+    }
+}
+
+// ============================================================================
+// Pure Cache Ledger Decomposition & Fold Economics
+// ============================================================================
+
+/// Decompose a sample's missed tokens into `new_content`, `comp_repay`, and `ttl_repay`
+/// with zero residual whenever `cur.cached_tokens <= cur.input_tokens`.
+pub fn decompose_sample(
+    prev: Option<CacheSample>,
+    cur: CacheSample,
+    pending_folds: [FoldEventSample],
+) -> SampleDecomposition {
+    let missed = sat_sub_u64(cur.input_tokens, cur.cached_tokens)
+    let growth: u64 = if prev is .Some(p) {
+        sat_sub_u64(cur.input_tokens, p.input_tokens)
+    } else {
+        0u64
+    }
+    let new_content = min_u64(missed, growth)
+    let remainder = missed - new_content
+
+    let comp_repay: u64 = 0u64
+    let fold_seq: Option<u64> = .None
+    if remainder > 0u64 && !pending_folds.is_empty() {
+        let best_div = pending_folds[0u64].divergence_start_tokens
+        let best_seq = pending_folds[0u64].fold_seq
+        let i: u64 = 1u64
+        while i < pending_folds.len() {
+            let f_div = pending_folds[i].divergence_start_tokens
+            let f_seq = pending_folds[i].fold_seq
+            if f_div < best_div || (f_div == best_div && f_seq < best_seq) {
+                best_div = f_div
+                best_seq = f_seq
+            }
+            i += 1u64
+        }
+        let structural_excess = sat_sub_u64(sat_sub_u64(cur.input_tokens, best_div), new_content)
+        let repay = min_u64(remainder, structural_excess)
+        comp_repay = repay
+        if repay > 0u64 {
+            fold_seq = .Some(best_seq)
+        }
+    }
+
+    let ttl_repay = remainder - comp_repay
+    SampleDecomposition {
+        missed: missed
+        new_content: new_content
+        comp_repay: comp_repay
+        ttl_repay: ttl_repay
+        fold_seq: fold_seq
+    }
+}
+
+/// Compute breakeven turns (`n*`), lifetime payback, and inter-fold cadence health.
+pub fn compute_fold_economics(
+    removed_tokens: u64,
+    summary_tokens: u64,
+    repay_tokens: u64,
+    requests_after: u64,
+    turns_to_next_fold: Option<u64>,
+    profile: PriceProfile,
+    fold_seq: u64,
+    move block_id: str,
+) -> FoldEconomics {
+    let w = profile.write_factor
+    let r = profile.read_factor
+    let q = profile.output_factor
+
+    let t = repay_tokens.to_f64()
+    let sigma = summary_tokens.to_f64()
+    let s = removed_tokens.to_f64()
+
+    let one_time_cost_units = (w - r) * t + q * sigma - r * s
+    let per_turn_saving_units = (s - sigma) * r
+
+    let breakeven_turns: Option<f64> = .None
+    let paid_back: Option<bool> = .None
+    let cadence_ok: Option<bool> = .None
+
+    if per_turn_saving_units > 0.0 {
+        let non_neg_cost = if one_time_cost_units > 0.0 { one_time_cost_units } else { 0.0 }
+        let n_star = non_neg_cost / per_turn_saving_units
+        breakeven_turns = .Some(n_star)
+        paid_back = .Some(requests_after.to_f64() >= n_star)
+        if turns_to_next_fold is .Some(k) {
+            cadence_ok = .Some(k.to_f64() >= n_star)
+        }
+    } else {
+        let already_paid = one_time_cost_units <= 0.0
+        paid_back = .Some(already_paid)
+        if turns_to_next_fold is .Some(_) {
+            cadence_ok = .Some(already_paid)
+        }
+    }
+
+    let net_per_req = removed_tokens.to_i64() - summary_tokens.to_i64()
+    let saved_so_far = requests_after.to_i64() * net_per_req - repay_tokens.to_i64()
+
+    FoldEconomics {
+        fold_seq: fold_seq
+        block_id: move block_id
+        removed_tokens: removed_tokens
+        summary_tokens: summary_tokens
+        repay_tokens: repay_tokens
+        requests_after: requests_after
+        turns_to_next_fold: turns_to_next_fold
+        saved_so_far: saved_so_far
+        one_time_cost_units: one_time_cost_units
+        per_turn_saving_units: per_turn_saving_units
+        breakeven_turns: breakeven_turns
+        paid_back: paid_back
+        cadence_ok: cadence_ok
+    }
+}
+
+// ============================================================================
+// Pure Pricing Resolution (matches `kite_ctx::pricing` / `browser_cost`)
+// ============================================================================
+
+priv fn mk_price(
+    move pat: str,
+    inp: f64,
+    cached: f64,
+    outp: f64,
+    w5m: f64,
+    w1h: f64,
+    img: u64,
+) -> ModelPricingRow {
+    ModelPricingRow {
+        model_pattern: move pat
+        input_usd_per_1m: inp
+        cached_input_usd_per_1m: cached
+        output_usd_per_1m: outp
+        image_tokens_per_shot: img
+        cache_write_5m_usd_per_1m: w5m
+        cache_write_1h_usd_per_1m: w1h
+    }
+}
+
+pub fn default_pricing_profiles() -> Vec<ModelPricingRow> {
+    [
+        mk_price("claude-fable-5", 5.0, 0.125, 25.0, 6.25, 10.0, 1300u64),
+        mk_price("claude-mythos-5", 15.0, 0.375, 75.0, 18.75, 30.0, 1600u64),
+        mk_price("claude-opus-5-5", 15.0, 0.75, 75.0, 18.75, 30.0, 1600u64),
+        mk_price("claude-sonnet-5-5", 3.0, 0.15, 15.0, 3.75, 6.0, 1300u64),
+        mk_price("claude-haiku-4.5", 1.0, 0.10, 5.0, 1.25, 2.0, 1000u64),
+        mk_price("opus", 15.0, 1.50, 75.0, 18.75, 30.0, 1600u64),
+        mk_price("sonnet", 3.0, 0.30, 15.0, 3.75, 6.0, 1300u64),
+        mk_price("haiku", 0.80, 0.08, 4.0, 1.0, 1.60, 1000u64),
+        mk_price("gemini-4-neon", 2.50, 0.25, 15.0, 0.0, 0.0, 1024u64),
+        mk_price("neon", 2.50, 0.25, 15.0, 0.0, 0.0, 1024u64),
+        mk_price("gemini-4-hydrogen", 1.25, 0.125, 7.50, 0.0, 0.0, 768u64),
+        mk_price("hydrogen", 1.25, 0.125, 7.50, 0.0, 0.0, 768u64),
+        mk_price("gemini-4-pro", 2.50, 0.125, 15.0, 0.0, 0.0, 1024u64),
+        mk_price("gemini-4-flash", 0.30, 0.015, 2.50, 0.0, 0.0, 768u64),
+        mk_price("gemini-4", 1.25, 0.0625, 7.50, 0.0, 0.0, 1024u64),
+        mk_price("gemini-pro", 1.25, 0.31, 10.0, 0.0, 0.0, 1024u64),
+        mk_price("pro", 1.25, 0.31, 10.0, 0.0, 0.0, 1024u64),
+        mk_price("flash", 0.30, 0.075, 2.50, 0.0, 0.0, 768u64),
+        mk_price("gpt-6.2", 3.0, 0.15, 18.0, 3.75, 0.0, 1100u64),
+        mk_price("gpt-6.1", 2.50, 0.125, 15.0, 3.125, 0.0, 1100u64),
+        mk_price("gpt-5.6", 2.50, 0.25, 15.0, 3.125, 0.0, 1100u64),
+        mk_price("gpt-5", 2.50, 0.625, 10.0, 0.0, 0.0, 1100u64),
+        mk_price("gpt-4o", 2.50, 0.625, 10.0, 0.0, 0.0, 1100u64),
+        mk_price("mini", 0.40, 0.10, 1.60, 0.0, 0.0, 768u64),
+        mk_price("grok", 3.0, 0.75, 15.0, 0.0, 0.0, 1100u64),
+        mk_price("default", 3.0, 0.30, 15.0, 0.0, 0.0, 1300u64),
+    ]
+}
+
+priv fn normalize_model_id(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let after_slash: view str = trimmed[0u64..trimmed.len()]
+    let i: u64 = trimmed.len()
+    while i > 0u64 {
+        if trimmed.byte(i - 1u64) == 47u8 {
+            after_slash = trimmed[i..trimmed.len()]
+            break
+        }
+        i -= 1u64
+    }
+    let base: view str = after_slash
+    let j: u64 = 0u64
+    while j < after_slash.len() {
+        if after_slash.byte(j) == 58u8 {
+            base = after_slash[0u64..j]
+            break
+        }
+        j += 1u64
+    }
+    std.text.ascii_lower_str(base.trim())
+}
+
+pub fn resolve_pricing_from_rows(rows: [ModelPricingRow], model: str) -> ModelPricingRow {
+    let norm = normalize_model_id(model)
+    for r in rows {
+        if r.model_pattern == norm {
+            return r.clone()
+        }
+    }
+    for r in rows {
+        if r.model_pattern != "default" && norm.contains(r.model_pattern) {
+            return r.clone()
+        }
+    }
+    for r in rows {
+        if r.model_pattern == "default" {
+            return r.clone()
+        }
+    }
+    mk_price("default", 3.0, 0.30, 15.0, 0.0, 0.0, 1300u64)
+}
+
+priv fn weights_from_row(row: ModelPricingRow) -> EffectiveTokenWeights {
+    let inp = row.input_usd_per_1m
+    if inp <= 0.0 {
+        return EffectiveTokenWeights.default()
+    }
+    let cache_read = std.f64.clamp(row.cached_input_usd_per_1m / inp, 0.0, 1.0)
+    let w5m = if row.cache_write_5m_usd_per_1m > 0.0 {
+        row.cache_write_5m_usd_per_1m / inp
+    } else {
+        1.0
+    }
+    let w1h = if row.cache_write_1h_usd_per_1m > 0.0 {
+        row.cache_write_1h_usd_per_1m / inp
+    } else if row.cache_write_5m_usd_per_1m > 0.0 {
+        row.cache_write_5m_usd_per_1m / inp
+    } else {
+        1.0
+    }
+    EffectiveTokenWeights {
+        input: 1.0
+        cache_read: cache_read
+        cache_write_5m: w5m
+        cache_write_1h: w1h
+        output: row.output_usd_per_1m / inp
+    }
+}
+
+pub fn resolve_effective_weights(model: Option<str>) -> (EffectiveTokenWeights, PricedBy) {
+    let profiles = default_pricing_profiles()
+    let raw = if model is .Some(m) { m } else { "" }
+    let norm = normalize_model_id(raw)
+    if norm.is_empty() {
+        return (EffectiveTokenWeights.default(), .Fallback)
+    }
+    for r in profiles {
+        if r.model_pattern != "default" && r.model_pattern == norm {
+            return (weights_from_row(r), .Exact)
+        }
+    }
+    for r in profiles {
+        if r.model_pattern != "default" && norm.contains(r.model_pattern) {
+            return (weights_from_row(r), .Family)
+        }
+    }
+    (EffectiveTokenWeights.default(), .Fallback)
+}
+
+pub fn effective_tokens(usage: TokenUsageBreakdown, weights: EffectiveTokenWeights) -> f64 {
+    usage.input_tokens.to_f64() * weights.input
+        + usage.cache_read_input_tokens.to_f64() * weights.cache_read
+        + usage.cache_creation_5m_input_tokens.to_f64() * weights.cache_write_5m
+        + usage.cache_creation_1h_input_tokens.to_f64() * weights.cache_write_1h
+        + usage.output_tokens.to_f64() * weights.output
+}
+
+pub fn estimate_usage_usd(usage: TokenUsageBreakdown, model: Option<str>) -> f64 {
+    let profiles = default_pricing_profiles()
+    let m = if model is .Some(s) { s } else { "default" }
+    let row = resolve_pricing_from_rows(profiles, m)
+    let w5m = if row.cache_write_5m_usd_per_1m > 0.0 {
+        row.cache_write_5m_usd_per_1m
+    } else {
+        row.input_usd_per_1m
+    }
+    let w1h = if row.cache_write_1h_usd_per_1m > 0.0 {
+        row.cache_write_1h_usd_per_1m
+    } else {
+        w5m
+    }
+    (usage.input_tokens.to_f64() * row.input_usd_per_1m
+        + usage.cache_read_input_tokens.to_f64() * row.cached_input_usd_per_1m
+        + usage.cache_creation_5m_input_tokens.to_f64() * w5m
+        + usage.cache_creation_1h_input_tokens.to_f64() * w1h
+        + usage.output_tokens.to_f64() * row.output_usd_per_1m)
+        / 1000000.0
+}
+
+// ============================================================================
+// Pure ISO-8601 Date Parser
+// ============================================================================
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn parse_u64_digits(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn parse_i64_slice(s: str, start: u64, end: u64) -> Option<i64> {
+    if end <= start || end > s.len() {
+        return .None
+    }
+    let sub: view str = s[start..end]
+    if parse_u64_digits(sub) is .Some(v) {
+        .Some(v.to_i64())
+    } else {
+        .None
+    }
+}
+
+priv fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = y_in - if m <= 2i64 { 1i64 } else { 0i64 }
+    let era = if y >= 0i64 { y } else { y - 399i64 } / 400i64
+    let yoe = y - era * 400i64
+    let m_adj = m + if m > 2i64 { -3i64 } else { 9i64 }
+    let doy = (153i64 * m_adj + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+/// Pure ISO-8601 parser (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS[.fff][Z|+HH:MM|-HH:MM]`).
+pub fn parse_iso8601_to_unix_ms(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.len() < 10u64 {
+        return .None
+    }
+    if s.byte(4u64) != 45u8 || s.byte(7u64) != 45u8 {
+        return .None
+    }
+    let .Some(year) = parse_i64_slice(s, 0u64, 4u64) else { return .None }
+    let .Some(month) = parse_i64_slice(s, 5u64, 7u64) else { return .None }
+    let .Some(day) = parse_i64_slice(s, 8u64, 10u64) else { return .None }
+    if month < 1i64 || month > 12i64 || day < 1i64 || day > 31i64 {
+        return .None
+    }
+    let days = days_from_civil(year, month, day)
+    if s.len() == 10u64 {
+        return .Some(days * 86400000i64)
+    }
+    let sep = s.byte(10u64)
+    if sep != 84u8 && sep != 116u8 && sep != 32u8 {
+        return .None
+    }
+    if s.len() < 19u64 {
+        return .None
+    }
+    if s.byte(13u64) != 58u8 || s.byte(16u64) != 58u8 {
+        return .None
+    }
+    let .Some(hour) = parse_i64_slice(s, 11u64, 13u64) else { return .None }
+    let .Some(min) = parse_i64_slice(s, 14u64, 16u64) else { return .None }
+    let .Some(sec) = parse_i64_slice(s, 17u64, 19u64) else { return .None }
+
+    let idx: u64 = 19u64
+    let millis: i64 = 0i64
+    if idx < s.len() && s.byte(idx) == 46u8 {
+        idx += 1u64
+        let frac_start = idx
+        while idx < s.len() && is_ascii_digit(s.byte(idx)) {
+            idx += 1u64
+        }
+        let frac_len = idx - frac_start
+        if frac_len > 0u64 {
+            let take = min_u64(frac_len, 3u64)
+            let p_val: i64 = 0i64
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let d: i64 = if k < take {
+                    (s.byte(frac_start + k) - 48u8).to_i64()
+                } else {
+                    0i64
+                }
+                p_val = p_val * 10i64 + d
+                k += 1u64
+            }
+            millis = p_val
+        }
+    }
+
+    let offset_sec: i64 = 0i64
+    if idx < s.len() {
+        let tz_first = s.byte(idx)
+        if tz_first == 90u8 || tz_first == 122u8 {
+            offset_sec = 0i64
+        } else if (tz_first == 43u8 || tz_first == 45u8) && (s.len() - idx) >= 5u64 {
+            let sign: i64 = if tz_first == 45u8 { -1i64 } else { 1i64 }
+            let digits = std.bytes.Bytes.with_capacity(6u64)
+            let k = idx + 1u64
+            while k < s.len() {
+                let ch = s.byte(k)
+                if is_ascii_digit(ch) {
+                    digits.push_byte(ch)
+                }
+                k += 1u64
+            }
+            let clean = std.bytes.Bytes.into_str(move digits) catch { Malformed => "" }
+            if clean.len() >= 4u64 {
+                let .Some(oh) = parse_i64_slice(clean, 0u64, 2u64) else { return .None }
+                let .Some(om) = parse_i64_slice(clean, 2u64, 4u64) else { return .None }
+                offset_sec = sign * (oh * 3600i64 + om * 60i64)
+            }
+        }
+    }
+
+    let total_sec = days * 86400i64 + hour * 3600i64 + min * 60i64 + sec - offset_sec
+    .Some(total_sec * 1000i64 + millis)
+}
+
+/// Extract a session identifier from a transcript path string (pure string helper).
+pub fn extract_session_id_from_path(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let parts = norm.split("/")
+    let n = parts.len()
+    if n >= 4u64 && parts[n - 2u64] == "logs" {
+        return parts[n - 4u64].clone()
+    }
+    if n == 0u64 {
+        return "unknown"
+    }
+    let last = parts[n - 1u64]
+    let dot: u64 = last.len()
+    let i: u64 = last.len()
+    while i > 0u64 {
+        if last.byte(i - 1u64) == 46u8 {
+            dot = i - 1u64
+            break
+        }
+        i -= 1u64
+    }
+    if dot == 0u64 {
+        last.clone()
+    } else {
+        last[0u64..dot].clone()
+    }
+}
+
+// ============================================================================
+// Pure JSON Inspection Helpers
+// ============================================================================
+
+priv struct TurnUsage {
+    present: bool
+    uncached_in: u64
+    cached_in: u64
+    output: u64
+}
+
+priv fn read_u64_keys(obj: std.json.Value, keys: [str]) -> Option<u64> {
+    for k in keys {
+        if obj.get_view(k) is .Some(v) {
+            if v.as_u64() is .Some(n) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+priv fn get_nested_view(val: std.json.Value, k1: str, k2: str) -> Option<view std.json.Value> {
+    if val.get_view(k1) is .Some(inner) {
+        return inner.get_view(k2)
+    }
+    .None
+}
+
+priv fn extract_timestamp_ms(val: std.json.Value) -> Option<i64> {
+    let raw: Option<view std.json.Value> = val.get_view("created_at")
+    if raw is .None { raw = val.get_view("timestamp") }
+    if raw is .None { raw = val.get_view("ts") }
+    let .Some(rv) = raw else { return .None }
+    if rv.as_i64() is .Some(n) {
+        let abs_n = if n < 0i64 { 0i64 - n } else { n }
+        return .Some(if abs_n < 100000000000i64 { n * 1000i64 } else { n })
+    }
+    if rv.as_str_view() is .Some(s) {
+        return parse_iso8601_to_unix_ms(s)
+    }
+    .None
+}
+
+priv fn extract_turn_usage(val: std.json.Value) -> Option<TurnUsage> {
+    let usage_obj: Option<view std.json.Value> = val.get_view("usage")
+    if usage_obj is .None { usage_obj = get_nested_view(val, "message", "usage") }
+    if usage_obj is .None { usage_obj = val.get_view("token_usage") }
+
+    let uncached: u64 = 0u64
+    let cached: u64 = 0u64
+    let out: u64 = 0u64
+    let found = false
+
+    if usage_obj is .Some(u) {
+        let c_opt = read_u64_keys(u, ["cache_read_input_tokens", "cache_read_tokens", "cached_tokens"])
+        if c_opt is .None {
+            if get_nested_view(u, "prompt_tokens_details", "cached_tokens") is .Some(cv) {
+                c_opt = cv.as_u64()
+            }
+        }
+        cached = if c_opt is .Some(c) { c } else { 0u64 }
+        let cc_opt = read_u64_keys(u, ["cache_creation_input_tokens", "cache_creation_tokens"])
+        let cache_create: u64 = if cc_opt is .Some(cc) { cc } else { 0u64 }
+        let out_opt = read_u64_keys(u, ["output_tokens", "completion_tokens"])
+        out = if out_opt is .Some(o) { o } else { 0u64 }
+
+        if read_u64_keys(u, ["input_tokens"]) is .Some(inp) {
+            uncached = sat_add_u64(inp, cache_create)
+            found = true
+        } else if read_u64_keys(u, ["prompt_tokens"]) is .Some(prompt_tok) {
+            uncached = sat_sub_u64(prompt_tok, cached)
+            found = true
+        } else {
+            uncached = 0u64
+            found = cached > 0u64 || out > 0u64
+        }
+    } else {
+        let inp_opt = read_u64_keys(val, ["input_tokens"])
+        let c_opt = read_u64_keys(val, ["cache_read_tokens", "cache_read_input_tokens", "cached_tokens"])
+        let cc_opt = read_u64_keys(val, ["cache_creation_tokens", "cache_creation_input_tokens"])
+        let out_opt = read_u64_keys(val, ["output_tokens", "completion_tokens"])
+        if (inp_opt is .Some(_)) || (c_opt is .Some(_)) || (out_opt is .Some(_)) {
+            let inp = if inp_opt is .Some(v) { v } else { 0u64 }
+            let cc = if cc_opt is .Some(v) { v } else { 0u64 }
+            uncached = sat_add_u64(inp, cc)
+            cached = if c_opt is .Some(v) { v } else { 0u64 }
+            out = if out_opt is .Some(v) { v } else { 0u64 }
+            found = true
+        }
+    }
+
+    if !found {
+        return .None
+    }
+    .Some(TurnUsage {
+        present: true
+        uncached_in: uncached
+        cached_in: cached
+        output: out
+    })
+}
+
+priv fn extract_explicit_stream_wait_sec(val: std.json.Value) -> f64 {
+    let keys = ["stream_buffer_wait_ms", "ttft_ms", "first_token_latency_ms"]
+    for k in keys {
+        if val.get_view(k) is .Some(v) {
+            if v.as_f64() is .Some(ms) {
+                if ms > 0.0 {
+                    return ms / 1000.0
+                }
+            }
+        }
+    }
+    if val.get_view("stream_buffer_wait_sec") is .Some(v) {
+        if v.as_f64() is .Some(s) {
+            if s > 0.0 {
+                return s
+            }
+        }
+    }
+    0.0
+}
+
+priv fn extract_tool_args_view(tc: std.json.Value) -> Option<view std.json.Value> {
+    let a = tc.get_view("args")
+    if a is .Some(_) { return a }
+    let b = tc.get_view("arguments")
+    if b is .Some(_) { return b }
+    let c = tc.get_view("parameters")
+    if c is .Some(_) { return c }
+    tc.get_view("input")
+}
+
+priv fn parse_array_len(v: std.json.Value) -> Option<u64> {
+    if v.is_array() {
+        return .Some(v.len())
+    }
+    if v.as_str_view() is .Some(s) {
+        let parsed = std.json.Value.parse(s) catch { std.json.Bad => return .None }
+        if parsed.is_array() {
+            return .Some(parsed.len())
+        }
+    }
+    .None
+}
+
+priv fn count_logical_ops(norm_name: str, args_opt: Option<view std.json.Value>) -> u64 {
+    let .Some(args) = args_opt else { return 1u64 }
+    if norm_name == "edit_file" {
+        let e = args.get_view("Edits")
+        if e is .None { e = args.get_view("edits") }
+        if e is .Some(ev) {
+            if parse_array_len(ev) is .Some(n) {
+                return max_u64(n, 1u64)
+            }
+        }
+        return 1u64
+    }
+    if norm_name == "kite_batch_search" || norm_name == "batch_search" {
+        if args.get_view("queries") is .Some(qv) {
+            if parse_array_len(qv) is .Some(n) {
+                return max_u64(n, 1u64)
+            }
+        }
+        return 1u64
+    }
+    if norm_name == "kite_outline" || norm_name == "outline" {
+        if args.get_view("paths") is .Some(pv) {
+            if parse_array_len(pv) is .Some(n) {
+                return max_u64(n, 1u64)
+            }
+        }
+        return 1u64
+    }
+    if norm_name == "kite_read_slices" || norm_name == "read_slices" {
+        let total: u64 = 0u64
+        if args.get_view("outlines") is .Some(ov) {
+            if parse_array_len(ov) is .Some(n) { total += n }
+        }
+        if args.get_view("slices") is .Some(sv) {
+            if parse_array_len(sv) is .Some(n) { total += n }
+        }
+        if args.get_view("line_ranges") is .Some(rv) {
+            if parse_array_len(rv) is .Some(n) { total += n }
+        }
+        return max_u64(total, 1u64)
+    }
+    if norm_name == "kite_run_checks" || norm_name == "run_checks" {
+        if args.get_view("commands") is .Some(cv) {
+            if parse_array_len(cv) is .Some(n) {
+                return max_u64(n, 1u64)
+            }
+        }
+        return 1u64
+    }
+    1u64
+}
+
+priv fn unquote_json_string(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() >= 2u64 && trimmed.starts_with("\"") && trimmed.ends_with("\"") {
+        let inner = std.json.Value.parse(trimmed) catch { std.json.Bad => return trimmed[1u64..(trimmed.len() - 1u64)].clone() }
+        if inner.as_str_view() is .Some(s) {
+            return s.to_owned()
+        }
+        return trimmed[1u64..(trimmed.len() - 1u64)].clone()
+    }
+    trimmed
+}
+
+priv fn extract_edit_path(args_opt: Option<view std.json.Value>) -> Option<str> {
+    let .Some(args) = args_opt else { return .None }
+    let rv: Option<view std.json.Value> = args.get_view("Path")
+    if rv is .None { rv = args.get_view("path") }
+    if rv is .None { rv = args.get_view("file_path") }
+    if rv is .None { rv = args.get_view("TargetFile") }
+    let .Some(v) = rv else { return .None }
+    let .Some(raw) = v.as_str_view() else { return .None }
+    let cleaned = std.text.ascii_lower_str(unquote_json_string(raw).replace("\\", "/"))
+    if cleaned.is_empty() {
+        .None
+    } else {
+        .Some(cleaned)
+    }
+}
+
+priv fn extract_basename_stem(word: str) -> str {
+    let norm = word.replace("\\", "/")
+    let last: view str = norm[0u64..norm.len()]
+    let i: u64 = norm.len()
+    while i > 0u64 {
+        if norm.byte(i - 1u64) == 47u8 {
+            last = norm[i..norm.len()]
+            break
+        }
+        i -= 1u64
+    }
+    let dot: u64 = last.len()
+    let j: u64 = 0u64
+    while j < last.len() {
+        if last.byte(j) == 46u8 {
+            dot = j
+            break
+        }
+        j += 1u64
+    }
+    last[0u64..dot].clone()
+}
+
+priv fn is_readonly_search_shell(norm_name: str, args_opt: Option<view std.json.Value>) -> bool {
+    if norm_name != "run_command"
+        && norm_name != "bash"
+        && norm_name != "shell"
+        && norm_name != "powershell"
+        && norm_name != "run_shell_command"
+    {
+        return false
+    }
+    let .Some(args) = args_opt else { return false }
+    let rv = args.get_view("CommandLine")
+    if rv is .None { rv = args.get_view("command") }
+    if rv is .None { rv = args.get_view("cmd") }
+    let .Some(v) = rv else { return false }
+    let .Some(raw_cmd) = v.as_str_view() else { return false }
+    let cmd = unquote_json_string(raw_cmd)
+    let trimmed = cmd.trim()
+    if trimmed.is_empty()
+        || trimmed.contains("kite ctx exec")
+        || trimmed.contains(">")
+        || trimmed.contains("sed -i")
+    {
+        return false
+    }
+    let seg1 = trimmed.split("&&")[0u64]
+    let first_seg = seg1.split(";")[0u64].trim()
+    let lower = std.text.ascii_lower_str(first_seg)
+    let first_word = lower.split(" ")[0u64].trim()
+    let bin = extract_basename_stem(first_word)
+    if bin == "rg"
+        || bin == "grep"
+        || bin == "egrep"
+        || bin == "fgrep"
+        || bin == "find"
+        || bin == "fd"
+        || bin == "ag"
+        || bin == "ack"
+        || bin == "select-string"
+        || bin == "get-childitem"
+        || bin == "gci"
+        || bin == "dir"
+        || bin == "ls"
+        || bin == "tree"
+        || bin == "get-content"
+    {
+        return true
+    }
+    if (bin == "git" && lower.contains(" git grep")) || lower.starts_with("git grep") {
+        return true
+    }
+    false
+}
+
+priv fn is_media_tool(norm_name: str, args_opt: Option<view std.json.Value>) -> bool {
+    if norm_name == "view_image"
+        || norm_name == "capture_screenshot"
+        || norm_name == "screenshot"
+        || norm_name == "generate_image"
+    {
+        return true
+    }
+    if norm_name == "kite_browser" {
+        if args_opt is .Some(args) {
+            if args.get_view("action") is .Some(av) {
+                if av.as_str_view() is .Some(act) {
+                    let lower = std.text.ascii_lower_str(act.to_owned())
+                    return lower.contains("screenshot") || lower.contains("snapshot_image")
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn step_has_media_payload(val: std.json.Value) -> bool {
+    let serialized = std.text.ascii_lower_str(val.encode())
+    serialized.contains("inline_data")
+        || serialized.contains("image_url")
+        || serialized.contains("data:image/")
+        || serialized.contains("image/png")
+        || serialized.contains("image/jpeg")
+        || serialized.contains("image/webp")
+        || serialized.contains("\"type\":\"image\"")
+        || serialized.contains("\"images\":[")
+}
+
+priv fn detect_plan_mode(val: std.json.Value) -> Option<bool> {
+    if val.get_view("plan_mode") is .Some(pv) {
+        if pv.as_bool() is .Some(b) {
+            return .Some(b)
+        }
+    }
+    let mv = val.get_view("mode")
+    if mv is .None { mv = val.get_view("planner_mode") }
+    if mv is .Some(v) {
+        if v.as_str_view() is .Some(mode) {
+            let m = std.text.ascii_lower_str(mode.trim())
+            if m == "plan" || m == "planning" {
+                return .Some(true)
+            }
+            if m == "exec" || m == "build" || m == "default" || m == "fast" || m == "code" {
+                return .Some(false)
+            }
+        }
+    }
+    if val.get_view("content") is .Some(cv) {
+        if cv.as_str_view() is .Some(content) {
+            let lower = std.text.ascii_lower_str(content.to_owned())
+            if lower.contains("entered plan mode") || lower.contains("planning mode enabled") {
+                return .Some(true)
+            }
+            if lower.contains("exited plan mode") || lower.contains("plan mode disabled") {
+                return .Some(false)
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_error_step(val: std.json.Value) -> bool {
+    if val.get_view("error") is .Some(ev) {
+        if !(ev is .Null) {
+            return true
+        }
+    }
+    if val.get_view("status") is .Some(sv) {
+        if sv.as_str_view() is .Some(st) {
+            let s = std.text.ascii_lower_str(st.trim())
+            if s == "error" || s == "failed" {
+                return true
+            }
+        }
+    }
+    if val.get_view("content") is .Some(cv) {
+        if cv.as_str_view() is .Some(content) {
+            let lower = std.text.ascii_lower_str(content.to_owned())
+            if lower.contains("rate limit")
+                || lower.contains("http 429")
+                || lower.contains("429")
+                || lower.contains("http 500")
+                || lower.contains("http 502")
+                || lower.contains("http 503")
+                || lower.contains("retrying")
+                || lower.starts_with("error:")
+                || lower.contains("\nerror:")
+            {
+                return true
+            }
+            let needle = "command exited with code "
+            let pos = lower.find(needle) catch { NotFound => lower.len() }
+            if pos < lower.len() {
+                let start = pos + needle.len()
+                let end = start
+                while end < lower.len() && is_ascii_digit(lower.byte(end)) {
+                    end += 1u64
+                }
+                if end > start {
+                    if parse_i64_slice(lower, start, end) is .Some(code) {
+                        if code != 0i64 {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_async_wakeup_step(val: std.json.Value) -> bool {
+    let source = ""
+    if val.get_view("source") is .Some(sv) {
+        if sv.as_str_view() is .Some(s) {
+            source = std.text.ascii_lower_str(s.to_owned())
+        }
+    }
+    if source != "system_sdk" && source != "background_task" && source != "subagent" {
+        return false
+    }
+    let content = ""
+    if val.get_view("content") is .Some(cv) {
+        if cv.as_str_view() is .Some(c) {
+            content = std.text.ascii_lower_str(c.to_owned())
+        }
+    }
+    content.contains("[message]")
+        || content.contains("task id")
+        || content.contains("background task")
+        || content.contains("subagent")
+        || content.contains("timer")
+        || content.contains("cron")
+}
+
+// ============================================================================
+// Aggregation & Analysis Engine
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum LastStepKind {
+    None
+    UserInput
+    SystemMessage
+    PlannerResponse { had_tools: bool }
+    ToolResult
+}
+
+priv struct AggregateStats {
+    sessions: u64
+    llm_turns: u64
+    tool_calls: u64
+    logical_ops: u64
+    llm_wait_decode_sec: f64
+    stream_buffer_wait_sec: f64
+    tool_exec_sec: f64
+    total_uncached_input: u64
+    total_cached_input: u64
+    total_output_tokens: u64
+    total_context_tokens: u64
+    turns_with_usage: u64
+    turns_ge_150k: u64
+    multimodal_180k_turns: u64
+    turn1_tokens: Vec<u64>
+    warm_prefix_cached_sum: u64
+    warm_prefix_expected_sum: u64
+    cache_misses: CacheMissBreakdown
+    long_sse_60s_turns: u64
+    long_sse_120s_turns: u64
+    total_edit_calls: u64
+    redundant_edit_calls: u64
+    readonly_search_shell_calls: u64
+    solo_ui_turns: u64
+    effective_tokens: f64
+    fallback_priced_sessions: u64
+    host_breakdown: Vec<HostCount>
+    use_effective_quota: bool
+    grand_ledger_missed: u64
+    grand_ledger_new_content: u64
+    grand_ledger_comp_repay: u64
+    grand_ledger_ttl_repay: u64
+    session_rows: Vec<SessionBenchmarkRow>
+}
+
+priv fn AggregateStats.new(use_effective_quota: bool) -> AggregateStats {
+    AggregateStats {
+        sessions: 0u64
+        llm_turns: 0u64
+        tool_calls: 0u64
+        logical_ops: 0u64
+        llm_wait_decode_sec: 0.0
+        stream_buffer_wait_sec: 0.0
+        tool_exec_sec: 0.0
+        total_uncached_input: 0u64
+        total_cached_input: 0u64
+        total_output_tokens: 0u64
+        total_context_tokens: 0u64
+        turns_with_usage: 0u64
+        turns_ge_150k: 0u64
+        multimodal_180k_turns: 0u64
+        turn1_tokens: []
+        warm_prefix_cached_sum: 0u64
+        warm_prefix_expected_sum: 0u64
+        cache_misses: CacheMissBreakdown.default()
+        long_sse_60s_turns: 0u64
+        long_sse_120s_turns: 0u64
+        total_edit_calls: 0u64
+        redundant_edit_calls: 0u64
+        readonly_search_shell_calls: 0u64
+        solo_ui_turns: 0u64
+        effective_tokens: 0.0
+        fallback_priced_sessions: 0u64
+        host_breakdown: []
+        use_effective_quota: use_effective_quota
+        grand_ledger_missed: 0u64
+        grand_ledger_new_content: 0u64
+        grand_ledger_comp_repay: 0u64
+        grand_ledger_ttl_repay: 0u64
+        session_rows: []
+    }
+}
+
+priv fn inc_host_count(mut counts: Vec<HostCount>, host: str) {
+    let i: u64 = 0u64
+    while i < counts.len() {
+        if counts[i].host == host {
+            counts[i].count += 1u64
+            return
+        }
+        i += 1u64
+    }
+    counts.push(HostCount { host: host.clone(), count: 1u64 })
+}
+
+priv fn analyze_single_jsonl(
+    input: TranscriptInput,
+    since_ms: Option<i64>,
+    mut agg: AggregateStats,
+) {
+    let steps: Vec<std.json.Value> = []
+    let max_ts_ms: Option<i64> = .None
+
+    let at: u64 = 0u64
+    let src = input.jsonl
+    while at < src.len() {
+        let start = at
+        let end = std.bytes.next_line(src, mut at)
+        let line_v: view str = src[start..end]
+        let trimmed = line_v.trim_view()
+        if trimmed.is_empty() || !trimmed.starts_with("{") {
+            continue
+        }
+        let val = std.json.Value.parse(trimmed) catch { std.json.Bad => continue }
+        if extract_timestamp_ms(val) is .Some(ts) {
+            if max_ts_ms is .Some(m) {
+                if ts > m { max_ts_ms = .Some(ts) }
+            } else {
+                max_ts_ms = .Some(ts)
+            }
+        }
+        steps.push(move val)
+    }
+
+    if since_ms is .Some(cutoff) {
+        let session_ts: Option<i64> = if max_ts_ms is .Some(t) { .Some(t) } else { input.modified_ms }
+        if session_ts is .Some(ts) {
+            if ts < cutoff {
+                return
+            }
+        }
+    }
+
+    let session_turns: u64 = 0u64
+    let session_uncached_in: u64 = 0u64
+    let session_cached_in: u64 = 0u64
+    let session_output_tok: u64 = 0u64
+    let session_new_content: u64 = 0u64
+    let session_comp_repay: u64 = 0u64
+    let session_ttl_repay: u64 = 0u64
+    let prev_cache_sample: Option<CacheSample> = .None
+    let prev_model: Option<str> = .None
+    let prev_plan_mode: Option<bool> = .None
+    let current_plan_mode: Option<bool> = .None
+    let prev_ctx: u64 = 0u64
+    let prev_planner_ts: Option<i64> = .None
+    let prev_planner_had_tools = false
+    let last_step_kind = LastStepKind.None
+    let last_step_ts: Option<i64> = .None
+    let saw_user_input_since_planner = false
+    let saw_error_since_planner = false
+    let saw_async_wakeup_since_planner = false
+    let saw_plan_switch_since_planner = false
+    let saw_media_since_planner = false
+    let prev_turn_edit_only_path: Option<str> = .None
+    let miss_streak: u64 = 0u64
+
+    for val in steps {
+        let step_type = ""
+        if val.get_view("type") is .Some(tv) {
+            if tv.as_str_view() is .Some(ts) {
+                step_type = std.text.ascii_lower_str(ts.to_owned())
+            }
+        }
+        let ts_ms = extract_timestamp_ms(val)
+
+        if detect_plan_mode(val) is .Some(pm) {
+            if current_plan_mode is .Some(prev_pm) {
+                if prev_pm != pm {
+                    saw_plan_switch_since_planner = true
+                }
+            }
+            current_plan_mode = .Some(pm)
+        }
+
+        if step_has_media_payload(val) {
+            saw_media_since_planner = true
+        }
+
+        if step_type == "user_input" {
+            saw_user_input_since_planner = true
+            last_step_kind = .UserInput
+            if ts_ms is .Some(_) { last_step_ts = ts_ms }
+            continue
+        }
+
+        if step_type == "system_message" {
+            if is_async_wakeup_step(val) {
+                saw_async_wakeup_since_planner = true
+            }
+            if is_error_step(val) {
+                saw_error_since_planner = true
+            }
+            let is_after_planner = last_step_kind is .PlannerResponse { had_tools: _ }
+            let is_after_user = last_step_kind is .UserInput
+            if is_after_planner {
+                last_step_kind = .SystemMessage
+                if ts_ms is .Some(_) { last_step_ts = ts_ms }
+            } else if !is_after_user {
+                last_step_kind = .SystemMessage
+                if ts_ms is .Some(_) { last_step_ts = ts_ms }
+            }
+            continue
+        }
+
+        if step_type == "generic" || step_type == "tool_result" {
+            if is_error_step(val) {
+                saw_error_since_planner = true
+            }
+            if (last_step_ts is .Some(prev_ts)) && (ts_ms is .Some(cur_ts)) {
+                let is_active_prev = (last_step_kind is .PlannerResponse { had_tools: _ }) || (last_step_kind is .ToolResult)
+                if is_active_prev {
+                    let diff_ms = if cur_ts > prev_ts { cur_ts - prev_ts } else { 0i64 }
+                    let delta = diff_ms.to_f64() / 1000.0
+                    if delta <= 600.0 {
+                        agg.tool_exec_sec += delta
+                    }
+                }
+            }
+            last_step_kind = .ToolResult
+            if ts_ms is .Some(_) { last_step_ts = ts_ms }
+            continue
+        }
+
+        let usage_opt = extract_turn_usage(val)
+        let has_usage = usage_opt is .Some(_)
+        let is_planner = step_type == "planner_response" || (step_type.is_empty() && has_usage)
+        if !is_planner {
+            continue
+        }
+
+        session_turns += 1u64
+        agg.llm_turns += 1u64
+
+        let explicit_wait_sec = extract_explicit_stream_wait_sec(val)
+        if (last_step_ts is .Some(prev_ts)) && (ts_ms is .Some(cur_ts)) {
+            let diff_ms = if cur_ts > prev_ts { cur_ts - prev_ts } else { 0i64 }
+            let delta = diff_ms.to_f64() / 1000.0
+            let count_as_active = match last_step_kind {
+                .UserInput => delta <= 600.0
+                .ToolResult => delta <= 600.0
+                .SystemMessage => delta <= 600.0
+                .PlannerResponse { had_tools } => (had_tools || delta < 60.0) && delta <= 600.0
+                .None => false
+            }
+            if count_as_active {
+                let buf_wait = std.f64.min(explicit_wait_sec, delta)
+                let decode_wait = std.f64.max(delta - buf_wait, 0.0)
+                agg.stream_buffer_wait_sec += buf_wait
+                agg.llm_wait_decode_sec += decode_wait
+                if delta >= 60.0 {
+                    agg.long_sse_60s_turns += 1u64
+                }
+                if delta >= 120.0 {
+                    agg.long_sse_120s_turns += 1u64
+                }
+            }
+        } else if explicit_wait_sec > 0.0 {
+            agg.stream_buffer_wait_sec += explicit_wait_sec
+        }
+
+        let usage = if usage_opt is .Some(u) {
+            u
+        } else {
+            TurnUsage { present: false, uncached_in: 0u64, cached_in: 0u64, output: 0u64 }
+        }
+        let total_ctx = sat_add_u64(usage.uncached_in, usage.cached_in)
+        if usage.present {
+            agg.turns_with_usage += 1u64
+            agg.total_uncached_input = sat_add_u64(agg.total_uncached_input, usage.uncached_in)
+            agg.total_cached_input = sat_add_u64(agg.total_cached_input, usage.cached_in)
+            agg.total_output_tokens = sat_add_u64(agg.total_output_tokens, usage.output)
+            agg.total_context_tokens = sat_add_u64(agg.total_context_tokens, total_ctx)
+
+            session_uncached_in = sat_add_u64(session_uncached_in, usage.uncached_in)
+            session_cached_in = sat_add_u64(session_cached_in, usage.cached_in)
+            session_output_tok = sat_add_u64(session_output_tok, usage.output)
+
+            let sample_ts = if ts_ms is .Some(t) { t } else { 0i64 }
+            let cur_sample = CacheSample {
+                at_ms: sample_ts
+                input_tokens: total_ctx
+                cached_tokens: usage.cached_in
+                output_tokens: usage.output
+            }
+            let empty_folds: Vec<FoldEventSample> = []
+            let decomp = decompose_sample(prev_cache_sample, cur_sample, empty_folds)
+            session_new_content = sat_add_u64(session_new_content, decomp.new_content)
+            session_comp_repay = sat_add_u64(session_comp_repay, decomp.comp_repay)
+            session_ttl_repay = sat_add_u64(session_ttl_repay, decomp.ttl_repay)
+            agg.grand_ledger_missed = sat_add_u64(agg.grand_ledger_missed, decomp.missed)
+            agg.grand_ledger_new_content = sat_add_u64(agg.grand_ledger_new_content, decomp.new_content)
+            agg.grand_ledger_comp_repay = sat_add_u64(agg.grand_ledger_comp_repay, decomp.comp_repay)
+            agg.grand_ledger_ttl_repay = sat_add_u64(agg.grand_ledger_ttl_repay, decomp.ttl_repay)
+            prev_cache_sample = .Some(cur_sample)
+
+            if session_turns == 1u64 && total_ctx > 0u64 {
+                agg.turn1_tokens.push(total_ctx)
+            }
+            if total_ctx >= 150000u64 {
+                agg.turns_ge_150k += 1u64
+            }
+        }
+
+        let model_opt: Option<str> = .None
+        let mv = val.get_view("model")
+        if mv is .None { mv = get_nested_view(val, "message", "model") }
+        if mv is .Some(mval) {
+            if mval.as_str_view() is .Some(ms) {
+                let norm_m = std.text.ascii_lower_str(ms.to_owned().trim())
+                if !norm_m.is_empty() {
+                    model_opt = .Some(norm_m)
+                }
+            }
+        }
+
+        let tc_count: u64 = 0u64
+        let turn_has_media_tool = false
+        let turn_edit_paths: Set<str> = Set.new<str>()
+        let turn_single_edit_path: Option<str> = .None
+        let turn_non_edit_non_ui_tools: u64 = 0u64
+        let turn_ui_tools: u64 = 0u64
+
+        if val.get_view("tool_calls") is .Some(tcs) {
+            if tcs.is_array() {
+                tc_count = tcs.len()
+                let ti: u64 = 0u64
+                while ti < tc_count {
+                    if tcs.at_view(ti) is .Some(tc) {
+                        agg.tool_calls += 1u64
+                        let nv = tc.get_view("name")
+                        if nv is .None { nv = tc.get_view("tool_name") }
+                        let raw_name = ""
+                        if nv is .Some(nval) {
+                            if nval.as_str_view() is .Some(ns) {
+                                raw_name = ns.to_owned()
+                            }
+                        }
+                        let norm_name = std.text.ascii_lower_str(raw_name.trim())
+                        let args = extract_tool_args_view(tc)
+
+                        let ops = count_logical_ops(norm_name, args)
+                        agg.logical_ops += ops
+
+                        if is_media_tool(norm_name, args) {
+                            turn_has_media_tool = true
+                        }
+                        if norm_name == "enter_plan_mode" || norm_name == "exit_plan_mode" {
+                            saw_plan_switch_since_planner = true
+                        }
+
+                        if norm_name == "update_steps" || norm_name == "update_focus" {
+                            turn_ui_tools += 1u64
+                        } else if norm_name == "edit_file" || norm_name == "replace_file_content" {
+                            agg.total_edit_calls += 1u64
+                            if extract_edit_path(args) is .Some(edit_path) {
+                                let inserted = turn_edit_paths.insert(edit_path.clone())
+                                if !inserted {
+                                    agg.redundant_edit_calls += 1u64
+                                } else if turn_edit_paths.len() == 1u64 && tc_count == 1u64 {
+                                    turn_single_edit_path = .Some(edit_path)
+                                }
+                            }
+                        } else {
+                            turn_non_edit_non_ui_tools += 1u64
+                            if is_readonly_search_shell(norm_name, args) {
+                                agg.readonly_search_shell_calls += 1u64
+                            }
+                        }
+                    }
+                    ti += 1u64
+                }
+            }
+        }
+
+        if (prev_turn_edit_only_path is .Some(prev_p)) && (turn_single_edit_path is .Some(cur_p)) {
+            if prev_p == cur_p && !saw_error_since_planner && !saw_user_input_since_planner {
+                agg.redundant_edit_calls += 1u64
+            }
+        }
+        if turn_non_edit_non_ui_tools == 0u64 && turn_edit_paths.len() == 1u64 {
+            prev_turn_edit_only_path = turn_single_edit_path
+        } else {
+            prev_turn_edit_only_path = .None
+        }
+
+        if tc_count > 0u64 && turn_ui_tools == tc_count {
+            agg.solo_ui_turns += 1u64
+        }
+        if total_ctx >= 180000u64 && (saw_media_since_planner || turn_has_media_tool) {
+            agg.multimodal_180k_turns += 1u64
+        }
+
+        // KV-cache hit/miss & prefix alignment analysis for turns >= 2.
+        if session_turns >= 2u64 && prev_ctx > 0u64 && total_ctx > 0u64 && usage.present {
+            let is_compaction = total_ctx.to_f64() < prev_ctx.to_f64() * 0.78
+            let expected_prefix = min_u64(prev_ctx, total_ctx)
+            if !is_compaction {
+                agg.warm_prefix_expected_sum = sat_add_u64(agg.warm_prefix_expected_sum, expected_prefix)
+                agg.warm_prefix_cached_sum = sat_add_u64(agg.warm_prefix_cached_sum, min_u64(usage.cached_in, expected_prefix))
+            }
+
+            let is_miss = usage.cached_in == 0u64 || usage.cached_in.to_f64() < expected_prefix.to_f64() * 0.5
+            if is_miss {
+                agg.cache_misses.total_misses += 1u64
+                miss_streak += 1u64
+                if miss_streak > agg.cache_misses.max_collapse_streak {
+                    agg.cache_misses.max_collapse_streak = miss_streak
+                }
+                if miss_streak == 3u64 {
+                    agg.cache_misses.sustained_collapse_runs += 1u64
+                }
+
+                let model_switched = if (prev_model is .Some(a)) && (model_opt is .Some(b)) {
+                    a != b
+                } else {
+                    false
+                }
+                let plan_switched = saw_plan_switch_since_planner
+                    || if (prev_plan_mode is .Some(pa)) && (current_plan_mode is .Some(pb)) {
+                        pa != pb
+                    } else {
+                        false
+                    }
+                let gap_sec = if (prev_planner_ts is .Some(pt)) && (ts_ms is .Some(ct)) {
+                    let diff_ms = if ct > pt { ct - pt } else { 0i64 }
+                    diff_ms.to_f64() / 1000.0
+                } else {
+                    0.0
+                }
+
+                if model_switched {
+                    agg.cache_misses.model_switch += 1u64
+                } else if plan_switched {
+                    agg.cache_misses.plan_mode_switch += 1u64
+                } else if saw_error_since_planner || is_error_step(val) {
+                    agg.cache_misses.error_retry += 1u64
+                } else if saw_async_wakeup_since_planner {
+                    agg.cache_misses.async_wakeup += 1u64
+                } else if gap_sec >= 60.0 {
+                    if saw_user_input_since_planner || !prev_planner_had_tools {
+                        agg.cache_misses.idle_gap_60s += 1u64
+                    } else {
+                        agg.cache_misses.active_slow_gap_60s += 1u64
+                    }
+                } else {
+                    agg.cache_misses.fast_other += 1u64
+                }
+            } else {
+                miss_streak = 0u64
+            }
+        } else if usage.cached_in > 0u64 {
+            miss_streak = 0u64
+        }
+
+        if usage.present {
+            prev_ctx = total_ctx
+        }
+        if model_opt is .Some(_) {
+            prev_model = model_opt
+        }
+        prev_plan_mode = current_plan_mode
+        if ts_ms is .Some(_) {
+            prev_planner_ts = ts_ms
+            last_step_ts = ts_ms
+        }
+        prev_planner_had_tools = tc_count > 0u64
+        last_step_kind = .PlannerResponse { had_tools: tc_count > 0u64 }
+
+        saw_user_input_since_planner = false
+        saw_error_since_planner = false
+        saw_async_wakeup_since_planner = false
+        saw_plan_switch_since_planner = false
+        saw_media_since_planner = false
+    }
+
+    if session_turns > 0u64 {
+        agg.sessions += 1u64
+        inc_host_count(mut agg.host_breakdown, input.host)
+        let session_ctx = sat_add_u64(session_uncached_in, session_cached_in)
+        let usage_breakdown = TokenUsageBreakdown {
+            input_tokens: session_uncached_in
+            cache_read_input_tokens: session_cached_in
+            cache_creation_5m_input_tokens: 0u64
+            cache_creation_1h_input_tokens: 0u64
+            output_tokens: session_output_tok
+            requests: session_turns
+            model: prev_model.clone()
+        }
+        let (weights, priced_by) = resolve_effective_weights(prev_model)
+        if priced_by is .Fallback {
+            agg.fallback_priced_sessions += 1u64
+        }
+        let session_eff = effective_tokens(usage_breakdown, weights)
+        let session_usd = estimate_usage_usd(usage_breakdown, prev_model)
+        agg.effective_tokens += session_eff
+        let hit_rate = if session_ctx > 0u64 {
+            round2((session_cached_in.to_f64() / session_ctx.to_f64()) * 100.0)
+        } else {
+            0.0
+        }
+        agg.session_rows.push(SessionBenchmarkRow {
+            session_id: input.session_id.clone()
+            host: input.host.clone()
+            turns: session_turns
+            context_input_tokens: session_ctx
+            cached_tokens: session_cached_in
+            output_tokens: session_output_tok
+            cache_hit_rate: hit_rate
+            effective_tokens: round2(session_eff)
+            estimated_usd: round4(session_usd)
+            new_content_tokens: session_new_content
+            comp_repay_tokens: session_comp_repay
+            ttl_repay_tokens: session_ttl_repay
+        })
+    }
+}
+
+priv fn cmp_f64(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn median_f64(sorted: [f64]) -> f64 {
+    let n = sorted.len()
+    if n == 0u64 {
+        0.0
+    } else if (n % 2u64) == 1u64 {
+        sorted[n / 2u64]
+    } else {
+        (sorted[n / 2u64 - 1u64] + sorted[n / 2u64]) / 2.0
+    }
+}
+
+priv fn compute_per_session_distribution(rows: [SessionBenchmarkRow]) -> PerSessionDistribution {
+    if rows.is_empty() {
+        return PerSessionDistribution.default()
+    }
+    let effs: Vec<f64> = []
+    let usds: Vec<f64> = []
+    let total_eff: f64 = 0.0
+    let total_usd: f64 = 0.0
+    for r in rows {
+        effs.push(r.effective_tokens)
+        usds.push(r.estimated_usd)
+        total_eff += r.effective_tokens
+        total_usd += r.estimated_usd
+    }
+    effs.sort_by { a, b => cmp_f64(a, b) }
+    usds.sort_by { a, b => cmp_f64(a, b) }
+
+    let n = effs.len()
+    let p90_raw = std.f64.ceil(n.to_f64() * 0.9).to_u64()
+    let p90_idx = min_u64(sat_sub_u64(p90_raw, 1u64), n - 1u64)
+
+    PerSessionDistribution {
+        median_effective_tokens: round2(median_f64(effs))
+        p90_effective_tokens: round2(effs[p90_idx])
+        min_effective_tokens: round2(effs[0u64])
+        max_effective_tokens: round2(effs[n - 1u64])
+        total_effective_tokens: round2(total_eff)
+        median_usd: round4(median_f64(usds))
+        total_usd: round4(total_usd)
+    }
+}
+
+priv fn pick_top_miss_cause(m: CacheMissBreakdown) -> str {
+    if m.total_misses == 0u64 {
+        return "none"
+    }
+    let best_name = "none"
+    let best_count: u64 = 0u64
+    if m.model_switch > best_count { best_count = m.model_switch; best_name = "model_switch" }
+    if m.plan_mode_switch > best_count { best_count = m.plan_mode_switch; best_name = "plan_mode_switch" }
+    if m.error_retry > best_count { best_count = m.error_retry; best_name = "error_retry" }
+    if m.idle_gap_60s > best_count { best_count = m.idle_gap_60s; best_name = "idle_gap_60s" }
+    if m.active_slow_gap_60s > best_count { best_count = m.active_slow_gap_60s; best_name = "active_slow_gap_60s" }
+    if m.async_wakeup > best_count { best_count = m.async_wakeup; best_name = "async_wakeup" }
+    if m.fast_other > best_count { best_count = m.fast_other; best_name = "fast_other" }
+    best_name
+}
+
+priv fn finalize_summary(move agg: AggregateStats) -> BenchmarkSummary {
+    let active_time_sec = round2(agg.llm_wait_decode_sec + agg.stream_buffer_wait_sec + agg.tool_exec_sec)
+    let turns_per_10_logical_ops = if agg.logical_ops > 0u64 {
+        round2((agg.llm_turns.to_f64() / agg.logical_ops.to_f64()) * 10.0)
+    } else {
+        0.0
+    }
+    let avg_batch_packing = if agg.llm_turns > 0u64 {
+        round2(agg.logical_ops.to_f64() / agg.llm_turns.to_f64())
+    } else {
+        0.0
+    }
+    let effective_tps = if active_time_sec > 0.0 {
+        round2(agg.total_output_tokens.to_f64() / active_time_sec)
+    } else {
+        0.0
+    }
+    let avg_context_tokens: u64 = if agg.turns_with_usage > 0u64 {
+        agg.total_context_tokens / agg.turns_with_usage
+    } else {
+        0u64
+    }
+
+    agg.turn1_tokens.sort()
+    let turn1_median_tokens: u64 = if agg.turn1_tokens.is_empty() {
+        0u64
+    } else {
+        let n = agg.turn1_tokens.len()
+        if (n % 2u64) == 1u64 {
+            agg.turn1_tokens[n / 2u64]
+        } else {
+            (agg.turn1_tokens[n / 2u64 - 1u64] + agg.turn1_tokens[n / 2u64]) / 2u64
+        }
+    }
+
+    let turns_ge_150k_pct = if agg.turns_with_usage > 0u64 {
+        round2((agg.turns_ge_150k.to_f64() / agg.turns_with_usage.to_f64()) * 100.0)
+    } else {
+        0.0
+    }
+    let avg_cache_hit_rate = if agg.total_context_tokens > 0u64 {
+        round2((agg.total_cached_input.to_f64() / agg.total_context_tokens.to_f64()) * 100.0)
+    } else {
+        0.0
+    }
+    let prefix_alignment_pct = if agg.warm_prefix_expected_sum > 0u64 {
+        round2(std.f64.clamp((agg.warm_prefix_cached_sum.to_f64() / agg.warm_prefix_expected_sum.to_f64()) * 100.0, 0.0, 100.0))
+    } else {
+        0.0
+    }
+    let top_cache_miss_cause = pick_top_miss_cause(agg.cache_misses)
+
+    let redundant_edit_ratio = if agg.total_edit_calls > 0u64 {
+        round4(agg.redundant_edit_calls.to_f64() / agg.total_edit_calls.to_f64())
+    } else {
+        0.0
+    }
+    let readonly_search_shell_ratio = if agg.tool_calls > 0u64 {
+        round4(agg.readonly_search_shell_calls.to_f64() / agg.tool_calls.to_f64())
+    } else {
+        0.0
+    }
+
+    let weighted_billable_quota_per_op = if agg.logical_ops > 0u64 {
+        if agg.use_effective_quota {
+            round2(agg.effective_tokens / agg.logical_ops.to_f64())
+        } else {
+            let weighted = agg.total_uncached_input.to_f64()
+                + 0.1 * agg.total_cached_input.to_f64()
+                + 5.0 * agg.total_output_tokens.to_f64()
+            round2(weighted / agg.logical_ops.to_f64())
+        }
+    } else {
+        0.0
+    }
+
+    let accounted = sat_add_u64(
+        sat_add_u64(agg.grand_ledger_new_content, agg.grand_ledger_comp_repay),
+        agg.grand_ledger_ttl_repay,
+    )
+    let grand_ledger_residual = agg.grand_ledger_missed.to_i64() - accounted.to_i64()
+    let per_session = compute_per_session_distribution(agg.session_rows)
+    if agg.session_rows.len() > 50u64 {
+        agg.session_rows.truncate(50u64)
+    }
+
+    BenchmarkSummary {
+        sessions: agg.sessions
+        llm_turns: agg.llm_turns
+        tool_calls: agg.tool_calls
+        logical_ops: agg.logical_ops
+        turns_per_10_logical_ops: turns_per_10_logical_ops
+        avg_batch_packing: avg_batch_packing
+        active_time_sec: active_time_sec
+        llm_wait_decode_sec: round2(agg.llm_wait_decode_sec)
+        stream_buffer_wait_sec: round2(agg.stream_buffer_wait_sec)
+        tool_exec_sec: round2(agg.tool_exec_sec)
+        effective_tps: effective_tps
+        avg_context_tokens: avg_context_tokens
+        turn1_median_tokens: turn1_median_tokens
+        turns_ge_150k_pct: turns_ge_150k_pct
+        multimodal_180k_turns: agg.multimodal_180k_turns
+        avg_cache_hit_rate: avg_cache_hit_rate
+        prefix_alignment_pct: prefix_alignment_pct
+        cache_misses: agg.cache_misses
+        top_cache_miss_cause: top_cache_miss_cause
+        long_sse_60s_turns: agg.long_sse_60s_turns
+        long_sse_120s_turns: agg.long_sse_120s_turns
+        redundant_edit_ratio: redundant_edit_ratio
+        readonly_search_shell_ratio: readonly_search_shell_ratio
+        solo_ui_turns: agg.solo_ui_turns
+        weighted_billable_quota_per_op: weighted_billable_quota_per_op
+        effective_tokens: round2(agg.effective_tokens)
+        fallback_priced_sessions: agg.fallback_priced_sessions
+        host_breakdown: agg.host_breakdown
+        grand_ledger_new_content: agg.grand_ledger_new_content
+        grand_ledger_comp_repay: agg.grand_ledger_comp_repay
+        grand_ledger_ttl_repay: agg.grand_ledger_ttl_repay
+        grand_ledger_residual: grand_ledger_residual
+        per_session: per_session
+        session_rows: agg.session_rows
+    }
+}
+
+/// Analyze a slice of raw JSONL transcript payloads and produce an aggregate `BenchmarkSummary`.
+pub fn analyze_transcript_inputs(
+    inputs: [TranscriptInput],
+    opts: BenchmarkOptions,
+) -> BenchmarkSummary {
+    let since_ms: Option<i64> = if opts.since_iso is .Some(iso) {
+        parse_iso8601_to_unix_ms(iso)
+    } else {
+        .None
+    }
+    let agg = AggregateStats.new(opts.effective)
+    let limit = if opts.recent is .Some(r) { min_u64(r, inputs.len()) } else { inputs.len() }
+    let i: u64 = 0u64
+    while i < limit {
+        analyze_single_jsonl(inputs[i], since_ms, mut agg)
+        i += 1u64
+    }
+    finalize_summary(move agg)
+}
+
+/// Analyze a single raw JSONL transcript payload.
+pub fn analyze_transcript_jsonl(
+    move session_id: str,
+    move jsonl: str,
+    opts: BenchmarkOptions,
+) -> BenchmarkSummary {
+    let inputs: Vec<TranscriptInput> = [
+        TranscriptInput {
+            session_id: move session_id
+            host: "antigravity"
+            jsonl: move jsonl
+            modified_ms: .None
+        }
+    ]
+    analyze_transcript_inputs(inputs, opts)
+}
+
+/// Compute A/B percentage and percentage-point deltas between two `BenchmarkSummary` snapshots.
+/// Mirrors Rust `kite_ctx::benchmark::compare_benchmarks`.
+pub fn compare_benchmarks(
+    before: BenchmarkSummary,
+    after: BenchmarkSummary,
+) -> BenchmarkComparison {
+    let before_eff = if before.per_session.total_effective_tokens > 0.0 {
+        before.per_session.total_effective_tokens
+    } else {
+        before.effective_tokens
+    }
+    let after_eff = if after.per_session.total_effective_tokens > 0.0 {
+        after.per_session.total_effective_tokens
+    } else {
+        after.effective_tokens
+    }
+    BenchmarkComparison {
+        turns_per_10_ops_delta_pct: pct_delta(before.turns_per_10_logical_ops, after.turns_per_10_logical_ops)
+        quota_per_op_delta_pct: pct_delta(before.weighted_billable_quota_per_op, after.weighted_billable_quota_per_op)
+        cache_hit_delta_pp: round2(after.avg_cache_hit_rate - before.avg_cache_hit_rate)
+        effective_tps_delta_pct: pct_delta(before.effective_tps, after.effective_tps)
+        multimodal_180k_delta_pct: pct_delta(before.multimodal_180k_turns.to_f64(), after.multimodal_180k_turns.to_f64())
+        effective_tokens_delta_pct: pct_delta(before_eff, after_eff)
+        total_usd_saved: round4(before.per_session.total_usd - after.per_session.total_usd)
+        median_session_usd_delta_pct: pct_delta(before.per_session.median_usd, after.per_session.median_usd)
+        before: before.clone()
+        after: after.clone()
+    }
+}
+
+/// Render a human-readable Markdown report for a single `BenchmarkSummary`.
+/// Mirrors Rust `kite_ctx::benchmark::format_benchmark_markdown`.
+pub fn format_benchmark_markdown(summary: BenchmarkSummary) -> str {
+    let m = summary.cache_misses
+    let p = summary.per_session
+    let md = std.bytes.Bytes.with_capacity(1536u64)
+    md.push_str("## Kite Context Benchmark\n\n")
+    md.push_str("| Metric | Value |\n")
+    md.push_str("| :--- | :--- |\n")
+    md.push_str("| Sessions | ${summary.sessions} |\n")
+    md.push_str("| LLM Turns | ${summary.llm_turns} |\n")
+    md.push_str("| Tool Calls / Logical Ops | ${summary.tool_calls} / ${summary.logical_ops} |\n")
+    md.push_str("| Turns / 10 Logical Ops | ${std.text.fmt_f64_fixed(summary.turns_per_10_logical_ops, 2u64)} |\n")
+    md.push_str("| Avg Batch Packing | ${std.text.fmt_f64_fixed(summary.avg_batch_packing, 2u64)} ops/turn |\n")
+    md.push_str("| Active Time (LLM / Stream / Tools) | ${std.text.fmt_f64_fixed(summary.active_time_sec, 1u64)}s (${std.text.fmt_f64_fixed(summary.llm_wait_decode_sec, 1u64)}s / ${std.text.fmt_f64_fixed(summary.stream_buffer_wait_sec, 1u64)}s / ${std.text.fmt_f64_fixed(summary.tool_exec_sec, 1u64)}s) |\n")
+    md.push_str("| Effective Throughput | ${std.text.fmt_f64_fixed(summary.effective_tps, 1u64)} tok/s |\n")
+    md.push_str("| Avg Context / Turn-1 Median | ${summary.avg_context_tokens} / ${summary.turn1_median_tokens} tok |\n")
+    md.push_str("| Turns >= 150k / Multimodal >= 180k | ${std.text.fmt_f64_fixed(summary.turns_ge_150k_pct, 1u64)}% / ${summary.multimodal_180k_turns} |\n")
+    md.push_str("| Cache Hit Rate / Prefix Alignment | ${std.text.fmt_f64_fixed(summary.avg_cache_hit_rate, 1u64)}% / ${std.text.fmt_f64_fixed(summary.prefix_alignment_pct, 1u64)}% |\n")
+    md.push_str("| Cache Misses (Total / Collapses / Max Streak) | ${m.total_misses} / ${m.sustained_collapse_runs} / ${m.max_collapse_streak} |\n")
+    md.push_str("| Top Cache Miss Cause | ${summary.top_cache_miss_cause} |\n")
+    md.push_str("| Long SSE (>=60s / >=120s) | ${summary.long_sse_60s_turns} / ${summary.long_sse_120s_turns} |\n")
+    md.push_str("| Redundant Edit Ratio | ${std.text.fmt_f64_fixed(summary.redundant_edit_ratio * 100.0, 1u64)}% |\n")
+    md.push_str("| Read-Only Search Shell Ratio | ${std.text.fmt_f64_fixed(summary.readonly_search_shell_ratio * 100.0, 1u64)}% |\n")
+    md.push_str("| Solo UI Turns | ${summary.solo_ui_turns} |\n")
+    md.push_str("| Weighted Billable Quota / Op | ${std.text.fmt_f64_fixed(summary.weighted_billable_quota_per_op, 1u64)} |\n")
+    md.push_str("| Effective Tokens | ${std.text.fmt_f64_fixed(summary.effective_tokens, 1u64)} |\n")
+    md.push_str("| Fallback-Priced Sessions | ${summary.fallback_priced_sessions} |\n")
+    md.push_str("| Per-Session Effective Tokens (Median / P90 / Min–Max / Total) | ${std.text.fmt_f64_fixed(p.median_effective_tokens, 1u64)} / ${std.text.fmt_f64_fixed(p.p90_effective_tokens, 1u64)} / ${std.text.fmt_f64_fixed(p.min_effective_tokens, 1u64)}–${std.text.fmt_f64_fixed(p.max_effective_tokens, 1u64)} / ${std.text.fmt_f64_fixed(p.total_effective_tokens, 1u64)} |\n")
+    md.push_str("| Per-Session USD (Median / Total) | $${std.text.fmt_f64_fixed(p.median_usd, 4u64)} / $${std.text.fmt_f64_fixed(p.total_usd, 4u64)} |\n")
+    md.push_str("| Grand Ledger (New / Comp Repay / TTL Repay / Residual) | ${summary.grand_ledger_new_content} / ${summary.grand_ledger_comp_repay} / ${summary.grand_ledger_ttl_repay} / ${summary.grand_ledger_residual} |\n")
+    md.push_str("\n### Cache Miss Attribution\n")
+    md.push_str("- model_switch: ${m.model_switch}\n")
+    md.push_str("- plan_mode_switch: ${m.plan_mode_switch}\n")
+    md.push_str("- error_retry: ${m.error_retry}\n")
+    md.push_str("- idle_gap_60s: ${m.idle_gap_60s}\n")
+    md.push_str("- active_slow_gap_60s: ${m.active_slow_gap_60s}\n")
+    md.push_str("- async_wakeup: ${m.async_wakeup}\n")
+    md.push_str("- fast_other: ${m.fast_other}\n")
+
+    if !summary.host_breakdown.is_empty() {
+        md.push_str("\n### Host Breakdown\n")
+        for hc in summary.host_breakdown {
+            md.push_str("- ${hc.host}: ${hc.count}\n")
+        }
+    }
+    std.bytes.Bytes.into_str(move md) catch { Malformed => "" }
+}
+
+/// Render a Markdown Before/After comparison table for `BenchmarkComparison`.
+/// Mirrors Rust `kite_ctx::benchmark::format_comparison_markdown`.
+pub fn format_comparison_markdown(cmp: BenchmarkComparison) -> str {
+    let med_delta = pct_delta(
+        cmp.before.per_session.median_effective_tokens,
+        cmp.after.per_session.median_effective_tokens,
+    )
+    let p90_delta = pct_delta(
+        cmp.before.per_session.p90_effective_tokens,
+        cmp.after.per_session.p90_effective_tokens,
+    )
+    let md = std.bytes.Bytes.with_capacity(1024u64)
+    md.push_str("## Kite Context Benchmark Comparison (Before vs After)\n\n")
+    md.push_str("| Metric | Before | After | Delta |\n")
+    md.push_str("| :--- | :--- | :--- | :--- |\n")
+    md.push_str("| Turns / 10 Logical Ops | ${std.text.fmt_f64_fixed(cmp.before.turns_per_10_logical_ops, 2u64)} | ${std.text.fmt_f64_fixed(cmp.after.turns_per_10_logical_ops, 2u64)} | ${fmt_signed_fixed(cmp.turns_per_10_ops_delta_pct, 1u64)}% |\n")
+    md.push_str("| Weighted Billable Quota / Op | ${std.text.fmt_f64_fixed(cmp.before.weighted_billable_quota_per_op, 1u64)} | ${std.text.fmt_f64_fixed(cmp.after.weighted_billable_quota_per_op, 1u64)} | ${fmt_signed_fixed(cmp.quota_per_op_delta_pct, 1u64)}% |\n")
+    md.push_str("| Avg Cache Hit Rate | ${std.text.fmt_f64_fixed(cmp.before.avg_cache_hit_rate, 1u64)}% | ${std.text.fmt_f64_fixed(cmp.after.avg_cache_hit_rate, 1u64)}% | ${fmt_signed_fixed(cmp.cache_hit_delta_pp, 1u64)} pp |\n")
+    md.push_str("| Effective TPS | ${std.text.fmt_f64_fixed(cmp.before.effective_tps, 1u64)} | ${std.text.fmt_f64_fixed(cmp.after.effective_tps, 1u64)} | ${fmt_signed_fixed(cmp.effective_tps_delta_pct, 1u64)}% |\n")
+    md.push_str("| Multimodal >= 180k Turns | ${cmp.before.multimodal_180k_turns} | ${cmp.after.multimodal_180k_turns} | ${fmt_signed_fixed(cmp.multimodal_180k_delta_pct, 1u64)}% |\n")
+    md.push_str("| Total Effective Tokens | ${std.text.fmt_f64_fixed(cmp.before.per_session.total_effective_tokens, 1u64)} | ${std.text.fmt_f64_fixed(cmp.after.per_session.total_effective_tokens, 1u64)} | ${fmt_signed_fixed(cmp.effective_tokens_delta_pct, 1u64)}% |\n")
+    md.push_str("| Median Session Effective Tokens | ${std.text.fmt_f64_fixed(cmp.before.per_session.median_effective_tokens, 1u64)} | ${std.text.fmt_f64_fixed(cmp.after.per_session.median_effective_tokens, 1u64)} | ${fmt_signed_fixed(med_delta, 1u64)}% |\n")
+    md.push_str("| P90 Session Effective Tokens | ${std.text.fmt_f64_fixed(cmp.before.per_session.p90_effective_tokens, 1u64)} | ${std.text.fmt_f64_fixed(cmp.after.per_session.p90_effective_tokens, 1u64)} | ${fmt_signed_fixed(p90_delta, 1u64)}% |\n")
+    md.push_str("| Total Estimated USD | $${std.text.fmt_f64_fixed(cmp.before.per_session.total_usd, 4u64)} | $${std.text.fmt_f64_fixed(cmp.after.per_session.total_usd, 4u64)} | saved $${std.text.fmt_f64_fixed(cmp.total_usd_saved, 4u64)} |\n")
+    md.push_str("| Median Session USD | $${std.text.fmt_f64_fixed(cmp.before.per_session.median_usd, 4u64)} | $${std.text.fmt_f64_fixed(cmp.after.per_session.median_usd, 4u64)} | ${fmt_signed_fixed(cmp.median_session_usd_delta_pct, 1u64)}% |\n")
+    md.push_str("| Grand Ledger Residual | ${cmp.before.grand_ledger_residual} | ${cmp.after.grand_ledger_residual} | 0 |\n")
+    std.bytes.Bytes.into_str(move md) catch { Malformed => "" }
+}

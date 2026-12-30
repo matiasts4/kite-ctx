@@ -1,0 +1,157 @@
+namespace kite_ctx.core
+
+test "oracle json_tabular_crush exact parity" {
+    let input = "[{\"id\":1,\"status\":\"error\",\"service\":\"kite-ctx\",\"latency_ms\":10,\"region\":\"us-east\"},{\"id\":2,\"status\":\"ok\",\"service\":\"kite-ctx\",\"latency_ms\":12,\"region\":\"us-east\"},{\"id\":3,\"status\":\"ok\",\"service\":\"kite-ctx\",\"latency_ms\":14,\"region\":\"us-east\"},{\"id\":4,\"status\":\"error\",\"service\":\"kite-ctx\",\"latency_ms\":16,\"region\":\"us-east\"},{\"id\":5,\"status\":\"ok\",\"service\":\"kite-ctx\",\"latency_ms\":18,\"region\":\"us-east\"},{\"id\":6,\"status\":\"ok\",\"service\":\"kite-ctx\",\"latency_ms\":20,\"region\":\"us-east\"},{\"id\":7,\"status\":\"error\",\"service\":\"kite-ctx\",\"latency_ms\":22,\"region\":\"us-east\"},{\"id\":8,\"status\":\"ok\",\"service\":\"kite-ctx\",\"latency_ms\":24,\"region\":\"us-east\"},{\"id\":9,\"status\":\"ok\",\"service\":\"kite-ctx\",\"latency_ms\":26,\"region\":\"us-east\"},{\"id\":10,\"status\":\"error\",\"service\":\"kite-ctx\",\"latency_ms\":28,\"region\":\"us-east\"},{\"id\":11,\"status\":\"ok\",\"service\":\"kite-ctx\",\"latency_ms\":30,\"region\":\"us-east\"},{\"id\":12,\"status\":\"ok\",\"service\":\"kite-ctx\",\"latency_ms\":32,\"region\":\"us-east\"}]"
+    let expected = "[12]{id:int,latency_ms:int,region:str,service:str,status:str}\n@region=[\"us-east\"]\n@service=[\"kite-ctx\"]\n1,10,0,0,error\n2,12,0,0,ok\n3,14,0,0,ok\n4,16,0,0,error\n5,18,0,0,ok\n6,20,0,0,ok\n7,22,0,0,error\n8,24,0,0,ok\n9,26,0,0,ok\n10,28,0,0,error\n11,30,0,0,ok\n12,32,0,0,ok"
+
+    let crusher = SmartCrusher.default()
+    let res = crusher.crush_pure(input)?
+    assert res.stage == "tabular_lossless"
+    assert res.output == expected
+    assert res.compressed_tokens < res.raw_tokens
+    assert res.ccr_hash is .None
+}
+
+test "tabular lossless dictionary factoring and nested object flattening" {
+    let items: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let path = if i % 2u64 == 0u64 {
+            "src/crates/kite-ctx/src/lossless.rs"
+        } else {
+            "src/crates/kite-ctx/src/crusher.rs"
+        }
+        items.push("{\"id\":${i},\"meta\":{\"env\":\"prod\"},\"path\":\"${path}\",\"status\":\"ok\"}")
+        i += 1u64
+    }
+    let joined = std.text.join(items, ",")
+    let raw = "[${joined}]"
+    let crusher = SmartCrusher.default()
+    let res = crusher.crush_pure(raw)?
+    assert res.stage == "tabular_lossless"
+    assert res.output.starts_with("[10]{id:int,meta.env:str,path:str,status:str}")
+    assert res.output.contains("@path=[")
+    assert res.output.contains("@meta.env=[\"prod\"]")
+    assert res.compressed_tokens < res.raw_tokens
+}
+
+test "tabular lossless supports optional keys with empty cells" {
+    let items: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 10u64 {
+        if i < 2u64 {
+            items.push("{\"id\":${i},\"service\":\"kite-ctx-worker-daemon\",\"status\":\"ok\",\"note\":\"slow_${i}\"}")
+        } else {
+            items.push("{\"id\":${i},\"service\":\"kite-ctx-worker-daemon\",\"status\":\"ok\"}")
+        }
+        i += 1u64
+    }
+    let joined = std.text.join(items, ",")
+    let raw = "[${joined}]"
+    let crusher = SmartCrusher.default()
+    let res = crusher.crush_pure(raw)?
+    assert res.stage == "tabular_lossless"
+    assert res.output.contains("note:str?")
+    assert res.output.contains("slow_0")
+    assert res.output.contains("\n2,,")
+}
+
+test "stage 2 anchor crushing preserves anomalies with PureHashCcrSink" {
+    let items: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 80u64 {
+        if i == 37u64 {
+            items.push("{\"seq\":${i},\"level\":\"error\",\"service\":\"worker\",\"message\":\"fatal panic in scheduler loop\"}")
+        } else {
+            items.push("{\"seq\":${i},\"level\":\"info\",\"service\":\"worker\",\"message\":\"heartbeat ok\"}")
+        }
+        i += 1u64
+    }
+    let joined = std.text.join(items, ",")
+    let raw = "[${joined}]"
+    let crusher = SmartCrusher.default()
+    let res = provide { PureHashCcrSink } {
+        crusher.crush(raw)?
+    }
+    assert res.stage == "statistical_anchors_ccr"
+    assert res.output.contains("fatal panic in scheduler loop")
+    assert res.output.contains("<<ccr:")
+    let .Some(hash) = res.ccr_hash else {
+        assert false
+        return
+    }
+    assert hash == short_hash(raw)
+    assert res.output.contains("<<ccr:${hash} omitted=")
+    assert res.output.contains("total=80>>")
+}
+
+test "voice config tight ratios and fit_budget CCR spillover" {
+    let cfg = CrusherConfig.voice()
+    assert cfg.max_tokens == 220u64
+    assert cfg.head_ratio == 0.70
+    assert cfg.tail_ratio == 0.25
+
+    let parts: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 120u64 {
+        parts.push("detail: intermediate status line")
+        i += 1u64
+    }
+    let body = std.text.join(parts, "\n")
+    let long_text = "HEAD_STATUS: 3 files modified\n${body}\nTAIL_RESULT: build green"
+
+    let crusher = SmartCrusher.new(cfg)
+    let (packed, hash_opt) = provide { PureHashCcrSink } {
+        crusher.fit_budget(long_text, .None, long_text)
+    }
+    assert estimate_tokens(packed) <= 220u64
+    assert packed.contains("HEAD_STATUS: 3 files modified")
+    assert packed.contains("TAIL_RESULT: build green")
+    assert hash_opt is .Some(_)
+    assert packed.contains("<<ccr:${short_hash(long_text)}>>")
+}
+
+test "fit_budget never truncates trailing ccr directive" {
+    let crusher = SmartCrusher.new(CrusherConfig.voice())
+    let directive = "<<ccr:0123456789abcdef omitted=40 total=60>>"
+    let parts: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 40u64 {
+        parts.push("row: intermediate padded tabular line")
+        i += 1u64
+    }
+    let mid = std.text.join(parts, "\n")
+    let compacted = "HEAD_ROW: item_1\n${mid}\nTAIL_ROW: item_20\n${directive}"
+    let (packed, hash_opt) = crusher.fit_budget_pure(compacted, .Some(22u64), compacted)
+    assert packed.ends_with(directive)
+    assert estimate_tokens(packed) <= 22u64
+    assert hash_opt is .None
+}
+
+test "non-json input passes through unchanged" {
+    let raw = "not json at all: plain text"
+    let crusher = SmartCrusher.default()
+    let res = crusher.crush_pure(raw)?
+    assert res.stage == "passthrough"
+    assert res.output == raw
+    assert res.raw_tokens == res.compressed_tokens
+    assert res.ccr_hash is .None
+}
+
+test "object envelope crushes largest inner array" {
+    let items: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 10u64 {
+        items.push("{\"id\":${i},\"service\":\"kite-ctx-daemon\",\"status\":\"ok\"}")
+        i += 1u64
+    }
+    let joined = std.text.join(items, ",")
+    let arr = "[${joined}]"
+    let raw = "{\"meta\":\"info\",\"rows\":${arr}}"
+    let crusher = SmartCrusher.default()
+    let res = crusher.crush_pure(raw)?
+    assert res.stage == "tabular_lossless"
+    assert res.output.contains("meta: \"info\"")
+    assert res.output.contains("rows:\n[10]{id:int,service:str,status:str}")
+    assert res.compressed_tokens < res.raw_tokens
+}

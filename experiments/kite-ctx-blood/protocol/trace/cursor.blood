@@ -1,0 +1,224 @@
+namespace kite_ctx.protocol.trace
+
+// Cursor JSONL and hook-recorded event trace reader (pure).
+
+/// Parse a Cursor `.jsonl` or hook-recorded event log text into a SessionTrace.
+pub fn parse_cursor_session_text(session_id: str, text: str) -> SessionTrace {
+    let trace = SessionTrace.empty(.Cursor, session_id)
+    let current_cwd: Option<str> = .None
+
+    let at: u64 = 0u64
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line: view str = text[start..end]
+        let .Some(val) = parse_json_object_line(line) else {
+            continue
+        }
+
+        let sid: Option<str> = match get_non_empty_str(val, "conversation_id") {
+            .Some(s) => .Some(s)
+            .None => match get_non_empty_str(val, "session_id") {
+                .Some(s) => .Some(s)
+                .None => get_non_empty_str(val, "sessionId")
+            }
+        }
+        if sid is .Some(s) {
+            trace.session_id = s
+        }
+
+        if get_str_view(val, "cwd") is .Some(cwd) {
+            record_cwd(mut trace, mut current_cwd, cwd)
+        } else if val.get_view("workspace_roots") is .Some(roots) {
+            if roots.is_array() {
+                if roots.at_view(0u64) is .Some(first) {
+                    if first.as_str_view() is .Some(s) {
+                        record_cwd(mut trace, mut current_cwd, s)
+                    }
+                }
+            }
+        }
+
+        if get_non_empty_str(val, "model") is .Some(model) {
+            if trace.model is .None {
+                trace.model = .Some(model)
+            }
+        }
+
+        let event = match get_str_view(val, "hook_event_name") {
+            .Some(s) => std.text.ascii_lower_str(s.to_owned())
+            .None => match get_str_view(val, "event") {
+                .Some(s) => std.text.ascii_lower_str(s.to_owned())
+                .None => match get_str_view(val, "type") {
+                    .Some(s) => std.text.ascii_lower_str(s.to_owned())
+                    .None => ""
+                }
+            }
+        }
+
+        if event == "sessionstart" || event == "session_start" {
+            continue
+        }
+
+        if event == "beforesubmitprompt"
+            || event == "userpromptsubmit"
+            || event == "user_prompt_submit"
+            || event == "prompt"
+        {
+            trace.prompts = sat_add_u64(trace.prompts, 1u64)
+            continue
+        }
+
+        if event == "posttooluse" || event == "post_tool_use" || event == "tool_use" {
+            let name = match get_non_empty_str(val, "tool_name") {
+                .Some(s) => s
+                .None => get_non_empty_str(val, "name") ?? ""
+            }
+            if name.is_empty() {
+                continue
+            }
+            let input = if val.get_view("tool_input") is .Some(a) {
+                a.to_owned()
+            } else if val.get_view("input") is .Some(a) {
+                a.to_owned()
+            } else {
+                get_value_or_null(val, "args")
+            }
+            let output_text: Option<str> = if val.get_view("tool_output") is .Some(v) {
+                value_to_output_str(v)
+            } else if val.get_view("output") is .Some(v) {
+                value_to_output_str(v)
+            } else {
+                .None
+            }
+            let explicit_exit: Option<i64> = match val.get_view("exit_code") {
+                .Some(v) => v.as_i64()
+                .None => match val.get_view("exitCode") {
+                    .Some(v) => v.as_i64()
+                    .None => .None
+                }
+            }
+            let exit_code: Option<i64> = match explicit_exit {
+                .Some(c) => .Some(c)
+                .None => match output_text {
+                    .Some(t) => extract_exit_code_from_text(t)
+                    .None => .None
+                }
+            }
+            let is_err_flag = match val.get_view("is_error") {
+                .Some(v) => v.as_bool() ?? false
+                .None => false
+            }
+            let has_err = match val.get_view("error") {
+                .Some(e) => !e.is_null()
+                .None => false
+            }
+            let nonzero = match exit_code {
+                .Some(c) => c != 0i64
+                .None => false
+            }
+
+            trace.tool_calls.push(NormalizedToolCall {
+                name: name.clone()
+                canonical_kind: canonicalize_tool_name(name)
+                args_summary: summarize_args(input, 240u64)
+                command: extract_command_from_args(input)
+                file_paths: extract_file_paths_from_args(input)
+                output_text
+                exit_code
+                is_error: is_err_flag || has_err || nonzero
+                cwd: current_cwd.clone()
+            })
+            continue
+        }
+
+        if event == "aftershellexecution" || event == "after_shell_execution" || event == "shell" {
+            let command = get_non_empty_str(val, "command")
+            let output_text: Option<str> = if val.get_view("output") is .Some(v) {
+                value_to_output_str(v)
+            } else if val.get_view("stdout") is .Some(v) {
+                value_to_output_str(v)
+            } else {
+                .None
+            }
+            let explicit_exit: Option<i64> = match val.get_view("exit_code") {
+                .Some(v) => v.as_i64()
+                .None => match val.get_view("exitCode") {
+                    .Some(v) => v.as_i64()
+                    .None => .None
+                }
+            }
+            let exit_code: Option<i64> = match explicit_exit {
+                .Some(c) => .Some(c)
+                .None => match output_text {
+                    .Some(t) => extract_exit_code_from_text(t)
+                    .None => .None
+                }
+            }
+            let nonzero = match exit_code {
+                .Some(c) => c != 0i64
+                .None => false
+            }
+            let summary = match command {
+                .Some(c) => c.clone()
+                .None => ""
+            }
+
+            trace.tool_calls.push(NormalizedToolCall {
+                name: "afterShellExecution"
+                canonical_kind: .Shell
+                args_summary: summary
+                command
+                file_paths: Vec.new()
+                output_text
+                exit_code
+                is_error: nonzero
+                cwd: current_cwd.clone()
+            })
+            continue
+        }
+
+        // Fallback for Cursor agent-transcripts role-based lines.
+        let role = match get_str_view(val, "role") {
+            .Some(s) => std.text.ascii_lower_str(s.to_owned())
+            .None => ""
+        }
+        if role == "user" {
+            trace.prompts = sat_add_u64(trace.prompts, 1u64)
+        } else if role == "assistant" {
+            let blocks_opt = match val.get_view("message") {
+                .Some(m) => m.get_view("content")
+                .None => val.get_view("content")
+            }
+            if blocks_opt is .Some(blocks) {
+                if blocks.is_array() {
+                    let bi: u64 = 0u64
+                    while bi < blocks.len() {
+                        if blocks.at_view(bi) is .Some(block) {
+                            let btype = get_str_view(block, "type") ?? ""
+                            if btype == "tool_use" {
+                                if get_non_empty_str(block, "name") is .Some(name) {
+                                    let input = get_value_or_null(block, "input")
+                                    trace.tool_calls.push(NormalizedToolCall {
+                                        name: name.clone()
+                                        canonical_kind: canonicalize_tool_name(name)
+                                        args_summary: summarize_args(input, 240u64)
+                                        command: extract_command_from_args(input)
+                                        file_paths: extract_file_paths_from_args(input)
+                                        output_text: .None
+                                        exit_code: .None
+                                        is_error: false
+                                        cwd: current_cwd.clone()
+                                    })
+                                }
+                            }
+                        }
+                        bi += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    trace
+}

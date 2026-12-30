@@ -1,0 +1,425 @@
+namespace kite_ctx.store.ledger
+
+priv fn assert_approx(label: str, got: f64, want: f64, tol: f64) needs { std.test.Asserts } {
+    let diff = if got > want { got - want } else { want - got }
+    if diff > tol {
+        std.r#test.fail_msg("${label}: got ${got}, want ${want} (diff ${diff} > ${tol})")
+    }
+}
+
+test "pricing normalizes model ids and computes weighted input rates" {
+    std.r#test.assert_eq("strip provider+variant", normalize_model_id("anthropic/claude-haiku-4.5:nitro"), "claude-haiku-4.5")
+    std.r#test.assert_eq("nested provider+variant", normalize_model_id("  openrouter/google/gemini-4-pro:floor  "), "gemini-4-pro")
+    std.r#test.assert_eq("uppercase", normalize_model_id("GPT-6.1"), "gpt-6.1")
+    std.r#test.assert_eq("blank", normalize_model_id("   "), "")
+
+    let profiles = default_pricing_profiles()
+    let neon = resolve_pricing_from_rows(profiles.view_of(), "gemini-4-neon")
+    let uncached = neon.input_usd_per_1m / 1_000_000.0
+    let weighted = weighted_input_usd_per_token(neon, DEFAULT_CACHED_CONTEXT_SHARE)
+    assert weighted > 0.0
+    assert weighted < uncached
+    assert_approx("neon weighted $/1M", weighted * 1_000_000.0, 0.70, 0.000001)
+}
+
+test "resolve_input_usd_rates_with_db honors sqlite overrides and size tiers" {
+    provide { std.sys.Host } {
+    let db = kite_ctx.store.open_memory_ctx_db()?
+    defer bsqlite.Database.close(move db)
+
+    let rates = resolve_input_usd_rates_with_db(mut db, "gemini-4-neon")?
+    assert_approx("neon uncached", rates.0 * 1_000_000.0, 2.50, 0.000001)
+    assert_approx("neon weighted", rates.1 * 1_000_000.0, 0.70, 0.000001)
+
+    // Size-tier modifier "mini" overrides bare "gpt-4o"
+    let mini_rates = resolve_input_usd_rates_with_db(mut db, "openai/gpt-4o-mini")?
+    assert_approx("gpt-4o-mini uncached", mini_rates.0 * 1_000_000.0, 0.40, 0.000001)
+
+    // SQLite override takes precedence over built-in defaults
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text("custom-llm"),
+        bsqlite.OwnedVal.Real(10.0),
+        bsqlite.OwnedVal.Real(1.0),
+        bsqlite.OwnedVal.Real(20.0),
+        bsqlite.OwnedVal.Int(1000i64),
+        bsqlite.OwnedVal.Int(42i64),
+    ]
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO model_pricing (model_pattern, input_usd_per_1m, cached_input_usd_per_1m, output_usd_per_1m, image_tokens_per_shot, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params.view_of()
+    )?
+    let custom = resolve_input_usd_rates_with_db(mut db, "custom-llm")?
+    assert_approx("custom uncached", custom.0 * 1_000_000.0, 10.0, 0.000001)
+    assert_approx("custom weighted", custom.1 * 1_000_000.0, 2.80, 0.000001)
+    }
+}
+
+test "savings ledger records and aggregates lifetime and session breakdowns" {
+    provide { std.sys.Host } {
+    let db = kite_ctx.store.open_memory_ctx_db()?
+    defer bsqlite.Database.close(move db)
+
+    record_ledger_event(mut db, LedgerEventInput {
+        session_id: "s-alpha"
+        agent: "Orion"
+        provider: "anthropic"
+        model: "claude-sonnet-4-5"
+        category: "cmd"
+        command_or_tool: "cargo test"
+        raw_tokens: 10_000u64
+        compressed_tokens: 500u64
+        cache_hit: false
+        overhead_ms: 4u64
+    })?
+
+    record_ledger_event(mut db, LedgerEventInput {
+        session_id: "s-beta"
+        agent: "Nova"
+        provider: "google"
+        model: "gemini-2.5-pro"
+        category: "read"
+        command_or_tool: "kite ctx read"
+        raw_tokens: 4_000u64
+        compressed_tokens: 20u64
+        cache_hit: true
+        overhead_ms: 1u64
+    })?
+
+    let snap = query_monitor_snapshot(mut db, .Some("s-beta"), .Some("/tmp/ctx.db"))?
+    assert snap.ok
+    std.r#test.assert_eq("lifetime requests", snap.lifetime.requests, 2u64)
+    std.r#test.assert_eq("lifetime saved", snap.lifetime.tokens_saved, 13_480u64)
+    std.r#test.assert_eq("lifetime cache hits", snap.lifetime.cache_hits, 1u64)
+    std.r#test.assert_eq("session requests", snap.session.requests, 1u64)
+    std.r#test.assert_eq("session saved", snap.session.tokens_saved, 3_980u64)
+    std.r#test.assert_eq("agents count", snap.agents.len(), 1u64)
+    std.r#test.assert_eq("agent name", snap.agents[0u64].agent, "Nova")
+    std.r#test.assert_eq("models count", snap.models.len(), 2u64)
+
+    let found_cargo = false
+    for f in snap.features.view_of() {
+        if f.feature == "exec:cargo test" && f.tokens_saved == 9_500u64 {
+            found_cargo = true
+        }
+    }
+    assert found_cargo
+    }
+}
+
+test "savings ledger computes honest net savings and excludes ccr from cache hits" {
+    provide { std.sys.Host } {
+    let db = kite_ctx.store.open_memory_ctx_db()?
+    defer bsqlite.Database.close(move db)
+
+    record_ledger_event(mut db, LedgerEventInput {
+        session_id: "s-net"
+        agent: "Orion"
+        provider: "google"
+        model: "gemini-4"
+        category: "exec"
+        command_or_tool: "git grep"
+        raw_tokens: 10_000u64
+        compressed_tokens: 1_000u64
+        cache_hit: false
+        overhead_ms: 2u64
+    })?
+
+    record_ledger_event(mut db, LedgerEventInput {
+        session_id: "s-net"
+        agent: "Orion"
+        provider: "google"
+        model: "gemini-4"
+        category: "ccr"
+        command_or_tool: "ccr:retrieve"
+        raw_tokens: 10_000u64
+        compressed_tokens: 500u64
+        cache_hit: true
+        overhead_ms: 1u64
+    })?
+
+    record_ledger_event(mut db, LedgerEventInput {
+        session_id: "s-net"
+        agent: "Orion"
+        provider: "google"
+        model: "gemini-4"
+        category: "read"
+        command_or_tool: "read:stub"
+        raw_tokens: 2_000u64
+        compressed_tokens: 20u64
+        cache_hit: true
+        overhead_ms: 1u64
+    })?
+
+    let snap = query_monitor_snapshot(mut db, .Some("s-net"), .None)?
+    std.r#test.assert_eq("gross saved", snap.lifetime.gross_tokens_saved, 10_980u64)
+    std.r#test.assert_eq("ccr calls", snap.lifetime.ccr_retrieve_calls, 1u64)
+    std.r#test.assert_eq("ccr tokens", snap.lifetime.ccr_retrieved_tokens, 500u64)
+    std.r#test.assert_eq("net saved", snap.lifetime.tokens_saved, 10_480u64)
+    std.r#test.assert_eq("cache hits", snap.lifetime.cache_hits, 1u64)
+    assert_approx("cache hit rate", snap.lifetime.cache_hit_rate, 50.0, 0.01)
+    std.r#test.assert_eq("sparkline len", snap.recent_sparkline.len(), 3u64)
+    std.r#test.assert_eq("sparkline 0", snap.recent_sparkline[0u64], 9_000u64)
+    std.r#test.assert_eq("sparkline 1", snap.recent_sparkline[1u64], 0u64)
+    std.r#test.assert_eq("sparkline 2", snap.recent_sparkline[2u64], 1_980u64)
+
+    let ccr_ok = false
+    for f in snap.features.view_of() {
+        if f.feature == "ccr:retrieve" && f.tokens_saved == 0u64 && f.cache_hits == 0u64 {
+            ccr_ok = true
+        }
+    }
+    assert ccr_ok
+    }
+}
+
+test "savings ledger normalizes browser features and tracks mechanism overhead" {
+    provide { std.sys.Host } {
+    std.r#test.assert_eq("browser bare", normalize_feature_name("browser", "ax_diff"), "browser:ax_diff")
+    std.r#test.assert_eq("browser prefixed", normalize_feature_name("browser", "browser:ax_diff"), "browser:ax_diff")
+    std.r#test.assert_eq("read stub", normalize_feature_name("read", "read:stub"), "read:dedup")
+    std.r#test.assert_eq("read lines", normalize_feature_name("read", "read:lines:1-50"), "read:lines")
+
+    let db = kite_ctx.store.open_memory_ctx_db()?
+    defer bsqlite.Database.close(move db)
+
+    record_ledger_event(mut db, LedgerEventInput {
+        session_id: "s-oh"
+        agent: "Orion"
+        provider: "anthropic"
+        model: "claude-sonnet-5-5"
+        category: "exec"
+        command_or_tool: "cargo test"
+        raw_tokens: 10_000u64
+        compressed_tokens: 1_000u64
+        cache_hit: false
+        overhead_ms: 2u64
+    })?
+
+    record_ledger_event(mut db, LedgerEventInput {
+        session_id: "s-oh"
+        agent: "Orion"
+        provider: "anthropic"
+        model: "claude-sonnet-5-5"
+        category: "ccr"
+        command_or_tool: "ccr:retrieve"
+        raw_tokens: 10_000u64
+        compressed_tokens: 500u64
+        cache_hit: false
+        overhead_ms: 1u64
+    })?
+
+    record_mechanism_overhead(mut db, "s-oh", "Orion", "anthropic", "claude-haiku-4.5", .Proposer, 1_200.0, 2_000u64, 15u64)?
+    record_mechanism_overhead(mut db, "s-oh", "Orion", "anthropic", "claude-haiku-4.5", .LoopJudge, 300.0, 500u64, 8u64)?
+    record_mechanism_overhead(mut db, "s-oh", "Orion", "anthropic", "claude-haiku-4.5", .NudgeWriter, 150.0, 200u64, 5u64)?
+
+    let empty: Vec<bsqlite.OwnedVal> = []
+    let _ = db.exec_params(
+        "INSERT INTO folded_sessions (session_id, host, repo_key, status, effective_tokens, priced_by, folded_at) VALUES ('s-oh', 'claude', 'repo-1', 'folded', 5000.0, 'fallback', 100)",
+        empty.view_of()
+    )?
+
+    let snap = query_monitor_snapshot(mut db, .Some("s-oh"), .None)?
+    std.r#test.assert_eq("gross", snap.session.gross_tokens_saved, 9_000u64)
+    std.r#test.assert_eq("ccr cost", snap.session.ccr_retrieved_tokens, 500u64)
+    std.r#test.assert_eq("mech overhead", snap.session.mechanism_overhead_tokens, 1_650u64)
+    std.r#test.assert_eq("net saved", snap.session.tokens_saved, 6_850u64)
+    std.r#test.assert_eq("fallback sessions", snap.session.fallback_priced_sessions, 1u64)
+    assert_approx("effective tokens", snap.session.effective_tokens, 6_650.0, 0.000001)
+    assert_approx("overhead frac", snap.session.mechanism_overhead_frac, 1_650.0 / 9_000.0, 0.000001)
+    std.r#test.assert_eq("quota saved 30d", snap.quota_preservation.saved_tokens_30d, 6_850u64)
+
+    reset_ledger(mut db)?
+    let after = query_monitor_snapshot(mut db, .None, .None)?
+    std.r#test.assert_eq("after reset requests", after.lifetime.requests, 0u64)
+    }
+}
+
+test "cache ledger additive conservation zero residual across multi-fold stream" {
+    std.r#test.assert_eq("anthropic input", normalize_anthropic_input(500u64, 12_000u64, 3_000u64), 15_500u64)
+
+    let folds: Vec<FoldEventSample> = [
+        FoldEventSample {
+            fold_seq: 1u64
+            block_id: "b001"
+            at_ms: 1000i64
+            removed_tokens: 12_000u64
+            summary_tokens: 1_200u64
+            divergence_start_tokens: 4_000u64
+            view_before: 20_000u64
+            view_after: 9_200u64
+        },
+        FoldEventSample {
+            fold_seq: 2u64
+            block_id: "b002"
+            at_ms: 2000i64
+            removed_tokens: 8_000u64
+            summary_tokens: 800u64
+            divergence_start_tokens: 8_000u64
+            view_before: 25_000u64
+            view_after: 17_800u64
+        },
+    ]
+
+    let samples: Vec<CacheSample> = [
+        CacheSample { at_ms: 500i64, input_tokens: 10_000u64, cached_tokens: 8_000u64, output_tokens: 300u64 },
+        CacheSample { at_ms: 1500i64, input_tokens: 12_000u64, cached_tokens: 4_000u64, output_tokens: 250u64 },
+        CacheSample { at_ms: 2500i64, input_tokens: 13_500u64, cached_tokens: 12_000u64, output_tokens: 200u64 },
+        CacheSample { at_ms: 3500i64, input_tokens: 14_000u64, cached_tokens: 0u64, output_tokens: 180u64 },
+    ]
+
+    let empty_folds: Vec<FoldEventSample> = []
+    let i: u64 = 0u64
+    while i < samples.len() {
+        let prev: Option<CacheSample> = if i == 0u64 { .None } else { .Some(samples[i - 1u64]) }
+        let cur = samples[i]
+        let active_folds = if i == 0u64 { empty_folds.view_of() } else { folds.view_of() }
+        let dec = decompose_sample(prev, cur, active_folds)
+        std.r#test.assert_eq(
+            "zero residual",
+            cur.cached_tokens + dec.new_content + dec.comp_repay + dec.ttl_repay,
+            cur.input_tokens
+        )
+        i += 1u64
+    }
+
+    let dec1 = decompose_sample(.Some(samples[0u64]), samples[1u64], folds.view_of())
+    std.r#test.assert_eq("dec1 new_content", dec1.new_content, 2_000u64)
+    std.r#test.assert_eq("dec1 comp_repay", dec1.comp_repay, 6_000u64)
+    std.r#test.assert_eq("dec1 ttl_repay", dec1.ttl_repay, 0u64)
+    std.r#test.assert_eq("dec1 fold_seq", dec1.fold_seq ?? 0u64, 1u64)
+}
+
+test "cache ledger fold economics computes breakeven paid_back and cadence" {
+    let profile = PriceProfile.default()
+    let econ = compute_fold_economics(20_000u64, 1_000u64, 6_000u64, 6u64, .Some(4u64), profile, 1u64, "b001")
+    let n_star = econ.breakeven_turns ?? 0.0
+    assert_approx("n_star", n_star, 9900.0 / 1900.0, 0.000001)
+    assert econ.paid_back == .Some(true)
+    assert econ.cadence_ok == .Some(false)
+    std.r#test.assert_eq("saved_so_far", econ.saved_so_far, 6i64 * 19_000i64 - 6_000i64)
+}
+
+test "cache ledger attribution distinguishes prompt projection key effort and ttl" {
+    let cred1 = credential_fingerprint("sk-ant-secret-1")
+    assert cred1.starts_with("sha256:")
+    std.r#test.assert_eq("cred fp len", cred1.len(), 19u64)
+    assert !cred1.contains("sk-ant")
+
+    let base = SampleMeta {
+        model: .Some("claude-sonnet")
+        provider: .Some("anthropic")
+        cred_fp: .Some(cred1)
+        effort_fp: .Some("medium")
+        sys_fp: .Some(text_fingerprint("sys v1"))
+        canon_sys_fp: .Some(text_fingerprint("canon v1"))
+        body_digest: .Some("body1")
+        divergence_offset: .None
+        divergence_class: .None
+        message_count: .None
+        idle_ms: .None
+        provider_ttl_ms: 300_000i64
+    }
+    let sample = CacheSample { at_ms: 1000i64, input_tokens: 10_000u64, cached_tokens: 1_000u64, output_tokens: 100u64 }
+    let empty_folds: Vec<FoldEventSample> = []
+    let decomp = decompose_sample(.None, sample, empty_folds.view_of())
+
+    let prompt_meta = base.clone()
+    prompt_meta.sys_fp = .Some(text_fingerprint("sys v2"))
+    prompt_meta.canon_sys_fp = .Some(text_fingerprint("canon v2"))
+    assert classify_attribution(.Some(base.clone()), prompt_meta, sample, decomp) == .Some(.Prompt)
+
+    let proj_meta = base.clone()
+    proj_meta.sys_fp = .Some(text_fingerprint("sys v2-projected"))
+    assert classify_attribution(.Some(base.clone()), proj_meta, sample, decomp) == .Some(.Projection)
+
+    let key_meta = base.clone()
+    key_meta.cred_fp = .Some(credential_fingerprint("sk-ant-secret-2"))
+    assert classify_attribution(.Some(base.clone()), key_meta, sample, decomp) == .Some(.Key)
+
+    let effort_meta = base.clone()
+    effort_meta.effort_fp = .Some("high")
+    assert classify_attribution(.Some(base.clone()), effort_meta, sample, decomp) == .Some(.Effort)
+
+    let ttl_meta = base.clone()
+    ttl_meta.idle_ms = .Some(305_000i64)
+    assert classify_attribution(.Some(base.clone()), ttl_meta, sample, decomp) == .Some(.ProviderTtl)
+}
+
+test "cache ledger sqlite records samples folds cold_tail and formats report" {
+    provide { std.sys.Host } {
+    let db = kite_ctx.store.open_memory_ctx_db()?
+    defer bsqlite.Database.close(move db)
+    let sid = "sess-ledger-1"
+
+    let m1 = SampleMeta {
+        model: .Some("claude-sonnet")
+        provider: .Some("anthropic")
+        cred_fp: .Some(credential_fingerprint("secret-a"))
+        effort_fp: .Some("medium")
+        sys_fp: .Some(text_fingerprint("sys1"))
+        canon_sys_fp: .Some(text_fingerprint("canon1"))
+        body_digest: .None
+        divergence_offset: .None
+        divergence_class: .None
+        message_count: .None
+        idle_ms: .None
+        provider_ttl_ms: 300_000i64
+    }
+
+    let _ = record_cache_line(
+        mut db,
+        sid,
+        CacheSample { at_ms: 100i64, input_tokens: 10_000u64, cached_tokens: 9_000u64, output_tokens: 100u64 },
+        m1.clone()
+    )?
+
+    record_fold_event(
+        mut db,
+        sid,
+        FoldEventSample {
+            fold_seq: 1u64
+            block_id: "b001"
+            at_ms: 200i64
+            removed_tokens: 6_000u64
+            summary_tokens: 600u64
+            divergence_start_tokens: 4_000u64
+            view_before: 10_000u64
+            view_after: 4_600u64
+        }
+    )?
+
+    let line2 = record_cache_line(
+        mut db,
+        sid,
+        CacheSample { at_ms: 300i64, input_tokens: 6_000u64, cached_tokens: 4_000u64, output_tokens: 120u64 },
+        m1.clone()
+    )?
+    std.r#test.assert_eq("line2 comp_repay", line2.comp_repay, 2_000u64)
+    std.r#test.assert_eq("line2 fold_seq", line2.fold_seq ?? 0u64, 1u64)
+
+    let line3 = record_cache_line(
+        mut db,
+        sid,
+        CacheSample { at_ms: 400i64, input_tokens: 7_000u64, cached_tokens: 6_500u64, output_tokens: 80u64 },
+        m1.clone()
+    )?
+    assert line3.primary_cause == .None
+
+    let report = build_cache_report(mut db, sid, PriceProfile.default())?
+    std.r#test.assert_eq("total samples", report.total_samples, 3u64)
+    std.r#test.assert_eq("total comp repay", report.total_comp_repay, 2_000u64)
+    std.r#test.assert_eq("folds len", report.folds.len(), 1u64)
+    std.r#test.assert_eq("fold repay", report.folds[0u64].repay_tokens, 2_000u64)
+    std.r#test.assert_eq("fold requests_after", report.folds[0u64].requests_after, 2u64)
+
+    let summary = build_global_cache_summary(mut db)?
+    std.r#test.assert_eq("summary sessions", summary.session_count, 1u64)
+    std.r#test.assert_eq("summary folds", summary.total_folds, 1u64)
+
+    let text = format_cache_report_text(report, true)
+    assert text.contains("GRAND LEDGER")
+    assert text.contains("FOLD ECONOMICS")
+    assert text.contains("ATTRIBUTION")
+    assert text.contains("ANOMALY LINES")
+    }
+}

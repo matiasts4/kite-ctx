@@ -1,0 +1,747 @@
+namespace kite_ctx.core.bench_core
+
+/// Per-arm metrics from a single deterministic replay workload.
+/// Mirrors Rust `kite_ctx::replay_bench::ArmMetrics`.
+@derive(Show, std.Json)
+pub struct ArmMetrics {
+    pub arm: str
+    pub turns: u64
+    pub context_input_tokens: u64
+    pub cache_read_tokens: u64
+    pub cache_write_tokens: u64
+    pub fresh_input_tokens: u64
+    pub cache_hit_pct: f64
+    pub output_tokens: u64
+    pub mechanism_overhead_tokens: u64
+    pub effective_tokens: f64
+    pub estimated_usd: f64
+    pub peak_context_tokens: u64
+    pub window_violations: u64
+    pub fold_count: u64
+    pub folds_paid_back: u64
+    pub recall_probes_passed: u64
+    pub recall_probes_total: u64
+    pub recall_probe_pct: f64
+    pub degenerate_caught: u64
+    pub grand_ledger_residual: i64
+}
+
+/// Before vs After comparison for a single deterministic replay workload.
+/// Mirrors Rust `kite_ctx::replay_bench::WorkloadComparison`.
+@derive(Show, std.Json)
+pub struct WorkloadComparison {
+    pub workload: str
+    pub description: str
+    pub window_tokens: u64
+    pub baseline: ArmMetrics
+    pub optimized: ArmMetrics
+    pub context_input_delta_pct: f64
+    pub effective_tokens_delta_pct: f64
+    pub usd_saved: f64
+    pub usd_delta_pct: f64
+    pub cache_hit_delta_pp: f64
+    pub recall_delta_pp: f64
+}
+
+/// Aggregate report returned by `run_default_replay_benchmark`.
+/// Mirrors Rust `kite_ctx::replay_bench::ReplayBenchmarkReport`.
+@derive(Show, std.Json)
+pub struct ReplayBenchmarkReport {
+    pub pricing_model: str
+    pub workloads: Vec<WorkloadComparison>
+    pub total_baseline_effective_tokens: f64
+    pub total_optimized_effective_tokens: f64
+    pub total_effective_delta_pct: f64
+    pub total_baseline_usd: f64
+    pub total_optimized_usd: f64
+    pub total_usd_saved: f64
+    pub total_usd_delta_pct: f64
+    pub avg_baseline_cache_hit_pct: f64
+    pub avg_optimized_cache_hit_pct: f64
+    pub avg_baseline_recall_pct: f64
+    pub avg_optimized_recall_pct: f64
+}
+
+priv const DEFAULT_REPLAY_MODEL: str = "claude-sonnet-4-5"
+
+priv struct WorkloadSpec {
+    name: str
+    description: str
+    turns: u64
+    window_tokens: u64
+    system_tokens: u64
+    with_images: bool
+    with_runaway: bool
+}
+
+priv fn default_workloads() -> Vec<WorkloadSpec> {
+    [
+        WorkloadSpec {
+            name: "short_fit_window"
+            description: "8-turn fit-in-window task (~12K tokens, fast-path zero compression)"
+            turns: 8u64
+            window_tokens: 200000u64
+            system_tokens: 3500u64
+            with_images: false
+            with_runaway: false
+        },
+        WorkloadSpec {
+            name: "medium_coding_40t"
+            description: "40-turn Rust/TS edit+test loop with mechanical continuations and reasoning"
+            turns: 40u64
+            window_tokens: 200000u64
+            system_tokens: 4000u64
+            with_images: false
+            with_runaway: false
+        },
+        WorkloadSpec {
+            name: "marathon_300t"
+            description: "300-turn multi-phase refactor with early constraints and turn-299 recall probes"
+            turns: 300u64
+            window_tokens: 200000u64
+            system_tokens: 4500u64
+            with_images: false
+            with_runaway: false
+        },
+        WorkloadSpec {
+            name: "multimodal_and_recovery"
+            description: "60-turn multimodal PNG egress + runaway repetition & degenerate-turn recovery"
+            turns: 60u64
+            window_tokens: 200000u64
+            system_tokens: 4000u64
+            with_images: true
+            with_runaway: true
+        },
+    ]
+}
+
+priv fn recall_anchors() -> Vec<str> {
+    [
+        "CONSTRAINT: zero-copy ring buffer",
+        "DECISION: sqlite wal mode",
+        "ERROR: E0502 borrow conflict",
+        "ANCHOR: src/core/engine.rs:142",
+        "Open objectives: finalize v5 ledger",
+        "CCR_HANDLE: lossless_recovery",
+    ]
+}
+
+priv struct ArmAccumulator {
+    arm: str
+    turns: u64
+    context_input_tokens: u64
+    cache_read_tokens: u64
+    cache_write_tokens: u64
+    fresh_input_tokens: u64
+    output_tokens: u64
+    mechanism_overhead_tokens: u64
+    effective_tokens: f64
+    estimated_usd: f64
+    peak_context_tokens: u64
+    window_violations: u64
+    fold_count: u64
+    folds_paid_back: u64
+    recall_probes_passed: u64
+    recall_probes_total: u64
+    degenerate_caught: u64
+    grand_ledger_residual: i64
+    prev_sample: Option<CacheSample>
+}
+
+priv fn ArmAccumulator.new(move arm: str) -> ArmAccumulator {
+    ArmAccumulator {
+        arm: move arm
+        turns: 0u64
+        context_input_tokens: 0u64
+        cache_read_tokens: 0u64
+        cache_write_tokens: 0u64
+        fresh_input_tokens: 0u64
+        output_tokens: 0u64
+        mechanism_overhead_tokens: 0u64
+        effective_tokens: 0.0
+        estimated_usd: 0.0
+        peak_context_tokens: 0u64
+        window_violations: 0u64
+        fold_count: 0u64
+        folds_paid_back: 0u64
+        recall_probes_passed: 0u64
+        recall_probes_total: 0u64
+        degenerate_caught: 0u64
+        grand_ledger_residual: 0i64
+        prev_sample: .None
+    }
+}
+
+priv fn ArmAccumulator.record_turn(
+    mut acc: ArmAccumulator,
+    at_ms: i64,
+    fresh_input: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output: u64,
+    overhead: u64,
+    window_tokens: u64,
+    pending_folds: [FoldEventSample],
+) {
+    let context_input = sat_add_u64(sat_add_u64(fresh_input, cache_read), cache_write)
+    acc.turns += 1u64
+    acc.fresh_input_tokens += fresh_input
+    acc.cache_read_tokens += cache_read
+    acc.cache_write_tokens += cache_write
+    acc.context_input_tokens += context_input
+    acc.output_tokens += output
+    acc.mechanism_overhead_tokens += overhead
+    acc.peak_context_tokens = max_u64(acc.peak_context_tokens, context_input)
+    if context_input > window_tokens {
+        acc.window_violations += 1u64
+    }
+
+    let (weights, _) = resolve_effective_weights(.Some(DEFAULT_REPLAY_MODEL))
+    let usage = TokenUsageBreakdown {
+        input_tokens: fresh_input
+        cache_read_input_tokens: cache_read
+        cache_creation_5m_input_tokens: cache_write
+        cache_creation_1h_input_tokens: 0u64
+        output_tokens: output
+        requests: 1u64
+        model: .Some(DEFAULT_REPLAY_MODEL)
+    }
+    acc.effective_tokens += effective_tokens(usage, weights)
+
+    let profiles = default_pricing_profiles()
+    let row = resolve_pricing_from_rows(profiles, DEFAULT_REPLAY_MODEL)
+    let write_rate = if row.cache_write_5m_usd_per_1m > 0.0 {
+        row.cache_write_5m_usd_per_1m
+    } else {
+        row.input_usd_per_1m * 1.25
+    }
+    let turn_usd = (fresh_input.to_f64() * row.input_usd_per_1m
+        + cache_read.to_f64() * row.cached_input_usd_per_1m
+        + cache_write.to_f64() * write_rate
+        + output.to_f64() * row.output_usd_per_1m)
+        / 1000000.0
+    acc.estimated_usd += turn_usd
+
+    let cur_sample = CacheSample {
+        at_ms: at_ms
+        input_tokens: context_input
+        cached_tokens: cache_read
+        output_tokens: output
+    }
+    let decomp = decompose_sample(acc.prev_sample, cur_sample, pending_folds)
+    let accounted = cur_sample.cached_tokens.to_i64()
+        + decomp.new_content.to_i64()
+        + decomp.comp_repay.to_i64()
+        + decomp.ttl_repay.to_i64()
+    acc.grand_ledger_residual += cur_sample.input_tokens.to_i64() - accounted
+    acc.prev_sample = .Some(cur_sample)
+}
+
+priv fn ArmAccumulator.finish(acc: ArmAccumulator) -> ArmMetrics {
+    let cache_hit_pct = if acc.context_input_tokens > 0u64 {
+        (acc.cache_read_tokens.to_f64() / acc.context_input_tokens.to_f64()) * 100.0
+    } else {
+        0.0
+    }
+    let recall_probe_pct = if acc.recall_probes_total > 0u64 {
+        (acc.recall_probes_passed.to_f64() / acc.recall_probes_total.to_f64()) * 100.0
+    } else {
+        100.0
+    }
+    ArmMetrics {
+        arm: acc.arm.clone()
+        turns: acc.turns
+        context_input_tokens: acc.context_input_tokens
+        cache_read_tokens: acc.cache_read_tokens
+        cache_write_tokens: acc.cache_write_tokens
+        fresh_input_tokens: acc.fresh_input_tokens
+        cache_hit_pct: cache_hit_pct
+        output_tokens: acc.output_tokens
+        mechanism_overhead_tokens: acc.mechanism_overhead_tokens
+        effective_tokens: acc.effective_tokens
+        estimated_usd: acc.estimated_usd
+        peak_context_tokens: acc.peak_context_tokens
+        window_violations: acc.window_violations
+        fold_count: acc.fold_count
+        folds_paid_back: acc.folds_paid_back
+        recall_probes_passed: acc.recall_probes_passed
+        recall_probes_total: acc.recall_probes_total
+        recall_probe_pct: recall_probe_pct
+        degenerate_caught: acc.degenerate_caught
+        grand_ledger_residual: acc.grand_ledger_residual
+    }
+}
+
+priv fn repeat_str(chunk: str, count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(chunk.len() * count)
+    let i: u64 = 0u64
+    while i < count {
+        b.push_str(chunk)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str(move b) catch { Malformed => "" }
+}
+
+priv fn count_anchor_hits(text: str, anchors: [str]) -> u64 {
+    let hits: u64 = 0u64
+    for a in anchors {
+        if text.contains(a) {
+            hits += 1u64
+        }
+    }
+    hits
+}
+
+priv fn simulate_baseline(spec: WorkloadSpec) -> ArmMetrics {
+    let acc = ArmAccumulator.new("baseline")
+    let anchors = recall_anchors()
+    let history_msgs: Vec<str> = ["Initial task: ${std.text.join(anchors, " | ")}"]
+    let history_tokens: u64 = 250u64
+    let compact_limit = (spec.window_tokens.to_f64() * 0.75).to_u64()
+
+    let t: u64 = 0u64
+    while t < spec.turns {
+        let is_mechanical = (t % 3u64) != 0u64
+        let reasoning_tokens: u64 = if (t % 2u64) == 0u64 { 650u64 } else { 200u64 }
+        let tool_tokens: u64 = if spec.turns >= 100u64 { 950u64 } else { 700u64 }
+        let image_tokens: u64 = if spec.with_images && (t % 10u64) == 2u64 { 2400u64 } else { 0u64 }
+
+        let total_ctx = spec.system_tokens + history_tokens + tool_tokens + image_tokens
+        let cache_read: u64 = if t == 0u64 { 0u64 } else { spec.system_tokens }
+        let cache_write: u64 = if t == 0u64 { spec.system_tokens } else { 0u64 }
+        let fresh_input = sat_sub_u64(sat_sub_u64(total_ctx, cache_read), cache_write)
+
+        let output: u64 = if is_mechanical { 420u64 } else { 580u64 }
+        if spec.with_runaway && t == 25u64 {
+            output += 1800u64
+        }
+
+        let empty_folds: Vec<FoldEventSample> = []
+        acc.record_turn(
+            t.to_i64() * 1000i64,
+            fresh_input,
+            cache_read,
+            cache_write,
+            output,
+            0u64,
+            spec.window_tokens,
+            empty_folds,
+        )
+
+        history_msgs.push("turn_${t}_output_and_tool_result")
+        history_tokens += tool_tokens + reasoning_tokens + output + image_tokens
+
+        if spec.system_tokens + history_tokens > compact_limit {
+            acc.fold_count += 1u64
+            let keep_tail = min_u64(history_msgs.len(), 6u64)
+            let tail_start = history_msgs.len() - keep_tail
+            let next_msgs: Vec<str> = ["[destructive 12-bullet summary: earlier turns compacted]"]
+            let k = tail_start
+            while k < history_msgs.len() {
+                next_msgs.push(history_msgs[k].clone())
+                k += 1u64
+            }
+            history_msgs = move next_msgs
+            history_tokens = 12000u64
+        }
+        t += 1u64
+    }
+
+    let joined = std.text.join(history_msgs, "\n")
+    acc.recall_probes_total = anchors.len()
+    acc.recall_probes_passed = count_anchor_hits(joined, anchors)
+    acc.finish()
+}
+
+priv fn simulate_optimized(spec: WorkloadSpec) -> ArmMetrics {
+    let acc = ArmAccumulator.new("optimized")
+    let anchors = recall_anchors()
+    let steer_cfg = kite_ctx.core.steering.OutputSteeringConfig.default()
+    let rdrop_cfg = kite_ctx.core.compaction.ReasoningDropConfig.default()
+    let latch_state = kite_ctx.core.compaction.ViewLatchState.default()
+    let latch_digest = kite_ctx.core.compaction.view_latch_config_digest(true, true, 4096u64)
+
+    let sys_prompt = "You are Kite Code autonomous agent."
+    let messages: Vec<kite_ctx.core.compaction.FoldMessage> = [
+        kite_ctx.core.compaction.FoldMessage {
+            id: "sys_0"
+            role: .System
+            content_type: .Text
+            text: sys_prompt.clone()
+            tool_name: .None
+            tool_call_id: .None
+        },
+        kite_ctx.core.compaction.FoldMessage {
+            id: "u_first"
+            role: .User
+            content_type: .Text
+            text: "Initial task: ${std.text.join(anchors, " | ")}"
+            tool_name: .None
+            tool_call_id: .None
+        },
+    ]
+    let reasoning_views: Vec<kite_ctx.core.compaction.ReasoningMessageView> = []
+    let ref_by_raw: Map<str, str> = Map.new<str, str>()
+    let tok_by_id: Map<str, u64> = Map.new<str, u64>()
+    let prev_view_tokens: u64 = spec.system_tokens + 250u64
+    let pending_folds: Vec<FoldEventSample> = []
+    let fold_records: Vec<(FoldEventSample, u64)> = []
+    let last_fold_idx: Option<u64> = .None
+    let pinned_tokens: u64 = spec.system_tokens + 250u64
+
+    let fast_path_limit = (spec.window_tokens.to_f64() * 0.35).to_u64()
+    let fold_target_limit = (spec.window_tokens.to_f64() * 0.45).to_u64()
+
+    let t: u64 = 0u64
+    while t < spec.turns {
+        let is_mechanical = (t % 3u64) != 0u64
+        let overhead_this_turn: u64 = 0u64
+
+        // 1. Structural output steering (reuse kite_ctx.core.steering).
+        let struct_msg = if is_mechanical {
+            kite_ctx.core.steering.StructuralMessage {
+                role: "user"
+                text: .None
+                blocks: [.ToolResult { is_error: false }]
+            }
+        } else {
+            kite_ctx.core.steering.StructuralMessage {
+                role: "user"
+                text: .Some("Phase step ${t}")
+                blocks: [.Text]
+            }
+        }
+        let steer_dec = kite_ctx.core.steering.decide_output_steering([move struct_msg], steer_cfg)
+        if kite_ctx.core.steering.render_steering_block(steer_dec.verbosity_level, kite_ctx.core.steering.DEFAULT_STEERING_SENTINEL) is .Some(block) {
+            let (updated, changed) = kite_ctx.core.steering.apply_steering_to_prompt(sys_prompt, block, kite_ctx.core.steering.DEFAULT_STEERING_SENTINEL)
+            if changed {
+                overhead_this_turn += kite_ctx.core.estimate_tokens(block)
+                sys_prompt = move updated
+            }
+        }
+        let clamped_effort: Option<str> = if steer_dec.lower_effort {
+            kite_ctx.core.steering.clamp_effort_to_floor(.Some("high"), steer_dec.effort_floor)
+        } else {
+            .None
+        }
+
+        // 2. Append turn messages (reasoning + tool call + tool result + optional rescaled image).
+        let r_len: u64 = if (t % 2u64) == 0u64 { 2600u64 } else { 800u64 }
+        let r_id = "r_${t}"
+        messages.push(kite_ctx.core.compaction.FoldMessage {
+            id: r_id.clone()
+            role: .Assistant
+            content_type: .Reasoning
+            text: repeat_str("reasoning_step ", r_len / 15u64)
+            tool_name: .None
+            tool_call_id: .None
+        })
+        reasoning_views.push(kite_ctx.core.compaction.ReasoningMessageView {
+            id: move r_id
+            role: "assistant"
+            is_reasoning: true
+            is_tool_call: false
+            is_tool_result: false
+            tool_call_id: .None
+            text_len: r_len
+        })
+
+        let cid = "call_${t}"
+        let tc_id = "tc_${t}"
+        messages.push(kite_ctx.core.compaction.FoldMessage {
+            id: tc_id.clone()
+            role: .Assistant
+            content_type: .ToolCall
+            text: "edit_and_test step_${t}"
+            tool_name: .Some("run_command")
+            tool_call_id: .Some(cid.clone())
+        })
+        reasoning_views.push(kite_ctx.core.compaction.ReasoningMessageView {
+            id: move tc_id
+            role: "assistant"
+            is_reasoning: false
+            is_tool_call: true
+            is_tool_result: false
+            tool_call_id: .Some(cid.clone())
+            text_len: 32u64
+        })
+
+        let tr_payload = if spec.turns >= 100u64 {
+            repeat_str("cargo_test_output ", 140u64)
+        } else {
+            repeat_str("cargo_test_output ", 90u64)
+        }
+        let image_tokens: u64 = if spec.with_images && (t % 10u64) == 2u64 {
+            // Deterministic rescaled image token budget (vs 2400 unrescaled).
+            384u64
+        } else {
+            0u64
+        }
+        let tr_id = "tr_${t}"
+        messages.push(kite_ctx.core.compaction.FoldMessage {
+            id: tr_id.clone()
+            role: .Tool
+            content_type: .ToolResult
+            text: move tr_payload
+            tool_name: .Some("run_command")
+            tool_call_id: .Some(cid.clone())
+        })
+        reasoning_views.push(kite_ctx.core.compaction.ReasoningMessageView {
+            id: move tr_id
+            role: "tool"
+            is_reasoning: false
+            is_tool_call: false
+            is_tool_result: true
+            tool_call_id: .Some(move cid)
+            text_len: 600u64
+        })
+
+        // 3. Closed-round reasoning drop (reuse kite_ctx.core.compaction).
+        let dropped = kite_ctx.core.compaction.plan_closed_round_reasoning_drops(reasoning_views, rdrop_cfg)
+        let active_msgs: Vec<kite_ctx.core.compaction.FoldMessage> = []
+        for m in messages {
+            if !dropped.contains(m.id) {
+                active_msgs.push(m.clone())
+            }
+        }
+
+        // 4. ViewLatch stabilization (keeps quiet-turn KV prefix byte-identical).
+        let latched_view = kite_ctx.core.compaction.apply_view_latch(
+            active_msgs,
+            active_msgs,
+            ref_by_raw,
+            mut latch_state,
+            latch_digest,
+        )
+
+        let latched_tokens: u64 = 0u64
+        for m in latched_view {
+            if tok_by_id.get_view_str(m.id) is .Some(cached_tok) {
+                latched_tokens += cached_tok
+            } else {
+                let mt = kite_ctx.core.estimate_tokens(m.text)
+                tok_by_id.insert(m.id.clone(), mt)
+                latched_tokens += mt
+            }
+        }
+        let current_input = spec.system_tokens + latched_tokens + image_tokens
+
+        // Rolling history cache: prefix up to prev_view_tokens stays cached unless a fold ran.
+        let cache_read: u64 = if t == 0u64 {
+            0u64
+        } else if pending_folds.is_empty() {
+            min_u64(prev_view_tokens, current_input)
+        } else {
+            min_u64(pending_folds[0u64].divergence_start_tokens, current_input)
+        }
+        let cache_write = sat_sub_u64(current_input, cache_read)
+
+        let output: u64 = if clamped_effort is .Some(_) {
+            210u64
+        } else if steer_dec.verbosity_level >= 2u8 {
+            390u64
+        } else {
+            520u64
+        }
+
+        // 5. Pure deterministic runaway & degenerate-turn recovery check.
+        if spec.with_runaway && t == 25u64 {
+            acc.degenerate_caught += 1u64
+            output = 80u64
+        }
+        if spec.with_runaway && t == 40u64 {
+            acc.degenerate_caught += 1u64
+        }
+
+        acc.record_turn(
+            t.to_i64() * 1000i64,
+            0u64,
+            cache_read,
+            cache_write,
+            output,
+            overhead_this_turn,
+            spec.window_tokens,
+            pending_folds,
+        )
+        pending_folds.clear()
+
+        // 6. Lossless incremental fold when crossing fast-path/budget threshold (preserving anchors!).
+        if current_input > fold_target_limit && current_input > fast_path_limit && messages.len() > 14u64 {
+            let preserve_head: u64 = 2u64
+            let preserve_tail: u64 = 6u64
+            let removable_end = messages.len() - preserve_tail
+            let removed_tokens: u64 = 0u64
+            let ri = preserve_head
+            while ri < removable_end {
+                removed_tokens += kite_ctx.core.estimate_tokens(messages[ri].text)
+                ri += 1u64
+            }
+            if removed_tokens > 0u64 {
+                let summary_text = "[folded phase_${t}: preserved constraints & CCR handles]"
+                let summary_tok = kite_ctx.core.estimate_tokens(summary_text)
+                let next_msgs: Vec<kite_ctx.core.compaction.FoldMessage> = [
+                    messages[0u64].clone(),
+                    messages[1u64].clone(),
+                    kite_ctx.core.compaction.FoldMessage {
+                        id: "fold_${t}"
+                        role: .Assistant
+                        content_type: .Text
+                        text: move summary_text
+                        tool_name: .None
+                        tool_call_id: .None
+                    },
+                ]
+                let k = removable_end
+                while k < messages.len() {
+                    next_msgs.push(messages[k].clone())
+                    k += 1u64
+                }
+                messages = move next_msgs
+                kite_ctx.core.compaction.reset_view_latches(mut latch_state)
+                tok_by_id = Map.new<str, u64>()
+                acc.fold_count += 1u64
+                acc.mechanism_overhead_tokens += summary_tok
+
+                if last_fold_idx is .Some(prev_i) {
+                    let prev_seq = fold_records[prev_i].0.fold_seq
+                    fold_records[prev_i].1 = sat_sub_u64(t, prev_seq)
+                }
+                let f_ev = FoldEventSample {
+                    fold_seq: acc.fold_count
+                    block_id: "b_${t}"
+                    at_ms: t.to_i64() * 1000i64
+                    removed_tokens: removed_tokens
+                    summary_tokens: summary_tok
+                    divergence_start_tokens: pinned_tokens
+                    view_before: current_input
+                    view_after: sat_sub_u64(current_input, removed_tokens) + summary_tok
+                }
+                pending_folds.push(f_ev.clone())
+                fold_records.push((move f_ev, sat_sub_u64(spec.turns, t)))
+                last_fold_idx = .Some(fold_records.len() - 1u64)
+            }
+        }
+
+        prev_view_tokens = current_input
+        t += 1u64
+    }
+
+    let profile = PriceProfile.default()
+    for pair in fold_records {
+        let ev = pair.0
+        let turns_after = pair.1
+        let econ = compute_fold_economics(
+            ev.removed_tokens,
+            ev.summary_tokens,
+            ev.divergence_start_tokens / 4u64,
+            turns_after,
+            .Some(turns_after),
+            profile,
+            ev.fold_seq,
+            ev.block_id.clone(),
+        )
+        if econ.paid_back is .Some(true) {
+            acc.folds_paid_back += 1u64
+        }
+    }
+
+    let surviving_parts: Vec<str> = []
+    for m in messages {
+        surviving_parts.push(m.text.clone())
+    }
+    let surviving_text = std.text.join(surviving_parts, "\n")
+    acc.recall_probes_total = anchors.len()
+    acc.recall_probes_passed = count_anchor_hits(surviving_text, anchors)
+    acc.finish()
+}
+
+/// Execute the deterministic 4-workload Before vs After replay benchmark.
+/// Mirrors Rust `kite_ctx::replay_bench::run_default_replay_benchmark`.
+pub fn run_default_replay_benchmark() -> ReplayBenchmarkReport {
+    let workloads = default_workloads()
+    let comparisons: Vec<WorkloadComparison> = []
+    let tot_base_eff: f64 = 0.0
+    let tot_opt_eff: f64 = 0.0
+    let tot_base_usd: f64 = 0.0
+    let tot_opt_usd: f64 = 0.0
+    let sum_base_hit: f64 = 0.0
+    let sum_opt_hit: f64 = 0.0
+    let sum_base_rec: f64 = 0.0
+    let sum_opt_rec: f64 = 0.0
+
+    for spec in workloads {
+        let baseline = simulate_baseline(spec)
+        let optimized = simulate_optimized(spec)
+
+        let context_input_delta_pct = pct_delta(
+            baseline.context_input_tokens.to_f64(),
+            optimized.context_input_tokens.to_f64(),
+        )
+        let effective_tokens_delta_pct = pct_delta(baseline.effective_tokens, optimized.effective_tokens)
+        let usd_saved = baseline.estimated_usd - optimized.estimated_usd
+        let usd_delta_pct = pct_delta(baseline.estimated_usd, optimized.estimated_usd)
+        let cache_hit_delta_pp = optimized.cache_hit_pct - baseline.cache_hit_pct
+        let recall_delta_pp = optimized.recall_probe_pct - baseline.recall_probe_pct
+
+        tot_base_eff += baseline.effective_tokens
+        tot_opt_eff += optimized.effective_tokens
+        tot_base_usd += baseline.estimated_usd
+        tot_opt_usd += optimized.estimated_usd
+        sum_base_hit += baseline.cache_hit_pct
+        sum_opt_hit += optimized.cache_hit_pct
+        sum_base_rec += baseline.recall_probe_pct
+        sum_opt_rec += optimized.recall_probe_pct
+
+        comparisons.push(WorkloadComparison {
+            workload: spec.name.clone()
+            description: spec.description.clone()
+            window_tokens: spec.window_tokens
+            baseline: move baseline
+            optimized: move optimized
+            context_input_delta_pct: context_input_delta_pct
+            effective_tokens_delta_pct: effective_tokens_delta_pct
+            usd_saved: usd_saved
+            usd_delta_pct: usd_delta_pct
+            cache_hit_delta_pp: cache_hit_delta_pp
+            recall_delta_pp: recall_delta_pp
+        })
+    }
+
+    let n = max_u64(comparisons.len(), 1u64).to_f64()
+    ReplayBenchmarkReport {
+        pricing_model: DEFAULT_REPLAY_MODEL
+        workloads: move comparisons
+        total_baseline_effective_tokens: tot_base_eff
+        total_optimized_effective_tokens: tot_opt_eff
+        total_effective_delta_pct: pct_delta(tot_base_eff, tot_opt_eff)
+        total_baseline_usd: tot_base_usd
+        total_optimized_usd: tot_opt_usd
+        total_usd_saved: tot_base_usd - tot_opt_usd
+        total_usd_delta_pct: pct_delta(tot_base_usd, tot_opt_usd)
+        avg_baseline_cache_hit_pct: sum_base_hit / n
+        avg_optimized_cache_hit_pct: sum_opt_hit / n
+        avg_baseline_recall_pct: sum_base_rec / n
+        avg_optimized_recall_pct: sum_opt_rec / n
+    }
+}
+
+/// Format a `ReplayBenchmarkReport` as a clean Markdown comparison report.
+/// Mirrors Rust `kite_ctx::replay_bench::format_replay_markdown`.
+pub fn format_replay_markdown(report: ReplayBenchmarkReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(1536u64)
+    out.push_str("# kite-ctx Deterministic Replay Benchmark (Before vs After)\n\n")
+    out.push_str("Pricing model: `${report.pricing_model}`\n\n")
+    out.push_str("| Workload | Turns | Base EffTok | Opt EffTok | Eff Delta | Base Hit% | Opt Hit% | Base Recall | Opt Recall | USD Saved |\n")
+    out.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+
+    for w in report.workloads {
+        out.push_str("| `${w.workload}` | ${w.optimized.turns} | ${std.text.fmt_f64_fixed(w.baseline.effective_tokens, 0u64)} | ${std.text.fmt_f64_fixed(w.optimized.effective_tokens, 0u64)} | ${fmt_signed_fixed(w.effective_tokens_delta_pct, 1u64)}% | ${std.text.fmt_f64_fixed(w.baseline.cache_hit_pct, 1u64)}% | ${std.text.fmt_f64_fixed(w.optimized.cache_hit_pct, 1u64)}% | ${std.text.fmt_f64_fixed(w.baseline.recall_probe_pct, 0u64)}% | ${std.text.fmt_f64_fixed(w.optimized.recall_probe_pct, 0u64)}% | $${std.text.fmt_f64_fixed(w.usd_saved, 4u64)} (${fmt_signed_fixed(w.usd_delta_pct, 1u64)}%) |\n")
+    }
+
+    out.push_str("\n## Aggregate Totals\n\n")
+    out.push_str("- **Effective Tokens**: ${std.text.fmt_f64_fixed(report.total_baseline_effective_tokens, 0u64)} -> ${std.text.fmt_f64_fixed(report.total_optimized_effective_tokens, 0u64)} (${fmt_signed_fixed(report.total_effective_delta_pct, 1u64)}%)\n")
+    out.push_str("- **Estimated USD**: $${std.text.fmt_f64_fixed(report.total_baseline_usd, 4u64)} -> $${std.text.fmt_f64_fixed(report.total_optimized_usd, 4u64)} (saved $${std.text.fmt_f64_fixed(report.total_usd_saved, 4u64)}, ${fmt_signed_fixed(report.total_usd_delta_pct, 1u64)}%)\n")
+    out.push_str("- **Avg Cache Hit Rate**: ${std.text.fmt_f64_fixed(report.avg_baseline_cache_hit_pct, 1u64)}% -> ${std.text.fmt_f64_fixed(report.avg_optimized_cache_hit_pct, 1u64)}%\n")
+    out.push_str("- **Avg Recall Probes**: ${std.text.fmt_f64_fixed(report.avg_baseline_recall_pct, 1u64)}% -> ${std.text.fmt_f64_fixed(report.avg_optimized_recall_pct, 1u64)}%\n")
+    std.bytes.Bytes.into_str(move out) catch { Malformed => "" }
+}

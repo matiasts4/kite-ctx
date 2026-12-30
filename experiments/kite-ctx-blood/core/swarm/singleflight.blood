@@ -1,0 +1,327 @@
+namespace kite_ctx.core.swarm
+
+/// Error message broadcast to waiting followers when a leader aborts or panics.
+/// Mirrors Rust `kite_ctx::singleflight::LEADER_PANICKED_MSG`.
+pub const LEADER_PANICKED_MSG: str = "singleflight leader panicked"
+
+/// Snapshot of telemetry counters for a single `SingleflightGroup`.
+/// Mirrors Rust `kite_ctx::singleflight::SingleflightStats`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SingleflightStats {
+    pub executions: u64
+    pub coalesced_followers: u64
+    pub in_flight: u64
+    pub errors: u64
+    pub wait_ms_saved: u64
+}
+
+/// Combined telemetry snapshot across all groups in a `SingleflightHub`.
+/// Mirrors Rust `kite_ctx::singleflight::SingleflightHubStats`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SingleflightHubStats {
+    pub checks: SingleflightStats
+    pub searches: SingleflightStats
+    pub total_coalesced_followers: u64
+    pub total_wait_ms_saved: u64
+}
+
+/// Completed value returned when an in-flight slot resolves.
+/// Mirrors Rust `kite_ctx::singleflight::SingleflightOutcome<String>`.
+@derive(Eq, Show, std.Json)
+pub struct SingleflightOutcome {
+    pub value: str
+    pub shared: bool
+    pub waited_ms: u64
+}
+
+/// Disposition returned by `SingleflightGroup.begin`.
+/// Tracks leader election and per-slot waiter deduplication.
+@derive(Copy, Eq, Show, std.Json)
+pub enum WaiterDisposition {
+    Leader { slot_id: u64 }
+    Follower { slot_id: u64, started_at_ms: u64 }
+    AlreadyWaiter { slot_id: u64, started_at_ms: u64 }
+}
+
+/// Active in-flight slot inside `SingleflightGroup`.
+@derive(Eq, Show, std.Json)
+pub struct InFlightSlot {
+    pub key: str
+    pub slot_id: u64
+    pub leader_id: str
+    pub started_at_ms: u64
+    pub waiters: Vec<str>
+}
+
+/// Pure, deterministic in-flight request coalescer keyed by canonical strings.
+///
+/// Mirrors the state-machine and telemetry contract of Rust
+/// `kite_ctx::singleflight::SingleflightGroup` without OS threads or locks.
+/// Callers pass `now_ms: u64` explicitly so timing and wait savings stay pure
+/// and reproducible under `caps: []`.
+pub struct SingleflightGroup {
+    pub in_flight: Map<str, InFlightSlot>
+    pub next_slot_id: u64
+    pub executions: u64
+    pub coalesced_followers: u64
+    pub errors: u64
+    pub wait_ms_saved: u64
+}
+
+/// Create an empty `SingleflightGroup`.
+pub fn SingleflightGroup.new() -> SingleflightGroup {
+    SingleflightGroup {
+        in_flight: Map.new<str, InFlightSlot>()
+        next_slot_id: 1u64
+        executions: 0u64
+        coalesced_followers: 0u64
+        errors: 0u64
+        wait_ms_saved: 0u64
+    }
+}
+
+/// Register `caller_id` against `key` at logical timestamp `now_ms`.
+///
+/// - If no slot is active for `key`, `caller_id` becomes the leader and a new
+///   slot is inserted.
+/// - If a slot is active and `caller_id` is neither the leader nor already
+///   registered as a waiter on that slot, it is appended as a coalesced waiter.
+/// - If `caller_id` is already the leader or an existing waiter on `key`,
+///   `.AlreadyWaiter` is returned without duplicating the waiter entry.
+pub fn SingleflightGroup.begin(mut g: SingleflightGroup, key: str, caller_id: str, now_ms: u64) -> WaiterDisposition {
+    if g.in_flight.get_view_str(key) is .Some(existing) {
+        let slot_id = existing.slot_id
+        let started_at_ms = existing.started_at_ms
+        if existing.leader_id == caller_id || contains_str(existing.waiters, caller_id) {
+            return .AlreadyWaiter { slot_id: slot_id, started_at_ms: started_at_ms }
+        }
+        let updated = existing.to_owned()
+        updated.waiters.push(caller_id.clone())
+        g.in_flight.insert(key.clone(), move updated)
+        return .Follower { slot_id: slot_id, started_at_ms: started_at_ms }
+    }
+
+    let slot_id = g.next_slot_id
+    g.next_slot_id += 1u64
+    g.executions += 1u64
+    let slot = InFlightSlot {
+        key: key.clone()
+        slot_id: slot_id
+        leader_id: caller_id.clone()
+        started_at_ms: now_ms
+        waiters: Vec.new<str>()
+    }
+    g.in_flight.insert(key.clone(), move slot)
+    .Leader { slot_id: slot_id }
+}
+
+/// Complete an active slot for `key` at `now_ms` and remove it before waking callers.
+///
+/// Returns one `SingleflightOutcome` for the leader (`shared: false, waited_ms: 0`)
+/// followed by one outcome for each deduplicated follower (`shared: true, waited_ms`).
+/// Returns an empty `Vec` if `key` is not currently in flight.
+pub fn SingleflightGroup.complete(mut g: SingleflightGroup, key: str, value: str, is_error: bool, now_ms: u64) -> Vec<SingleflightOutcome> {
+    let removed = g.in_flight.remove(key)
+    let .Some(slot) = removed else {
+        return Vec.new<SingleflightOutcome>()
+    }
+
+    if is_error {
+        g.errors += 1u64
+    }
+
+    let waited_ms = if now_ms >= slot.started_at_ms {
+        now_ms - slot.started_at_ms
+    } else {
+        0u64
+    }
+
+    let n_followers = slot.waiters.len()
+    g.coalesced_followers += n_followers
+    g.wait_ms_saved += waited_ms * n_followers
+
+    let outcomes = Vec.with_capacity<SingleflightOutcome>(1u64 + n_followers)
+    outcomes.push(SingleflightOutcome {
+        value: value.clone()
+        shared: false
+        waited_ms: 0u64
+    })
+    let i: u64 = 0u64
+    while i < n_followers {
+        outcomes.push(SingleflightOutcome {
+            value: value.clone()
+            shared: true
+            waited_ms: waited_ms
+        })
+        i += 1u64
+    }
+    outcomes
+}
+
+/// Complete an active slot as a leader panic, cleaning up the table and returning
+/// the panic error message alongside outcomes for the leader and all waiters.
+pub fn SingleflightGroup.fail_leader_panic(mut g: SingleflightGroup, key: str, now_ms: u64) -> (str, Vec<SingleflightOutcome>) {
+    let outcomes = g.complete(key, LEADER_PANICKED_MSG.clone(), true, now_ms)
+    (LEADER_PANICKED_MSG.clone(), outcomes)
+}
+
+/// Number of keys currently executing in flight.
+pub fn SingleflightGroup.in_flight_count(g: SingleflightGroup) -> u64 {
+    g.in_flight.len()
+}
+
+/// Number of deduplicated followers currently waiting on `key`.
+pub fn SingleflightGroup.waiter_count(g: SingleflightGroup, key: str) -> u64 {
+    let .Some(slot) = g.in_flight.get_view_str(key) else {
+        return 0u64
+    }
+    slot.waiters.len()
+}
+
+/// Return `true` when `caller_id` is currently the leader or a waiter on `key`.
+pub fn SingleflightGroup.has_waiter(g: SingleflightGroup, key: str, caller_id: str) -> bool {
+    let .Some(slot) = g.in_flight.get_view_str(key) else {
+        return false
+    }
+    slot.leader_id == caller_id || contains_str(slot.waiters, caller_id)
+}
+
+/// Return a point-in-time telemetry snapshot for this group.
+pub fn SingleflightGroup.stats(g: SingleflightGroup) -> SingleflightStats {
+    SingleflightStats {
+        executions: g.executions
+        coalesced_followers: g.coalesced_followers
+        in_flight: g.in_flight.len()
+        errors: g.errors
+        wait_ms_saved: g.wait_ms_saved
+    }
+}
+
+/// Encode the current `SingleflightStats` snapshot as JSON.
+pub fn SingleflightGroup.stats_json(g: SingleflightGroup) -> str {
+    std.json.encode(g.stats())
+}
+
+/// Shared coordinator housing separate singleflight tables for checks and searches.
+/// Mirrors Rust `kite_ctx::singleflight::SingleflightHub`.
+pub struct SingleflightHub {
+    pub checks: SingleflightGroup
+    pub searches: SingleflightGroup
+}
+
+/// Create an empty `SingleflightHub`.
+pub fn SingleflightHub.new() -> SingleflightHub {
+    SingleflightHub {
+        checks: SingleflightGroup.new()
+        searches: SingleflightGroup.new()
+    }
+}
+
+/// Combined telemetry snapshot across checks and searches.
+pub fn SingleflightHub.combined_stats(h: SingleflightHub) -> SingleflightHubStats {
+    let checks = h.checks.stats()
+    let searches = h.searches.stats()
+    SingleflightHubStats {
+        checks: checks
+        searches: searches
+        total_coalesced_followers: checks.coalesced_followers + searches.coalesced_followers
+        total_wait_ms_saved: checks.wait_ms_saved + searches.wait_ms_saved
+    }
+}
+
+/// Encode combined hub telemetry as JSON.
+pub fn SingleflightHub.combined_stats_json(h: SingleflightHub) -> str {
+    std.json.encode(h.combined_stats())
+}
+
+/// Deterministic `blake3` key for coalescing identical check executions.
+/// Byte-identical to Rust `kite_ctx::singleflight::check_singleflight_key`.
+pub fn check_singleflight_key(workspace_root: str, closure_fingerprint: str, canonical_cmd: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(
+        32u64 + workspace_root.len() + closure_fingerprint.len() + canonical_cmd.len() + 24u64
+    )
+    buf.push_str("kite-ctx-sf-check-v1")
+    buf.push_byte(0u8)
+    push_len_prefixed(mut buf, workspace_root)
+    push_len_prefixed(mut buf, closure_fingerprint)
+    push_len_prefixed(mut buf, canonical_cmd)
+    let digest = kite_ctx.core.blake3_hex(buf.view_of())
+    "sf_chk_${digest}"
+}
+
+/// Deterministic `blake3` key for coalescing identical search/explore calls.
+/// Byte-identical to Rust `kite_ctx::singleflight::search_singleflight_key`.
+pub fn search_singleflight_key(workspace_root: str, mutation_seq: u64, canonical_query: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(
+        32u64 + workspace_root.len() + canonical_query.len() + 24u64
+    )
+    buf.push_str("kite-ctx-sf-search-v1")
+    buf.push_byte(0u8)
+    push_len_prefixed(mut buf, workspace_root)
+    buf.push_u64_le(mutation_seq)
+    push_len_prefixed(mut buf, canonical_query)
+    let digest = kite_ctx.core.blake3_hex(buf.view_of())
+    "sf_srch_${digest}"
+}
+
+/// Canonicalize a shell check command by trimming outer whitespace and collapsing
+/// internal ASCII whitespace runs into single spaces.
+pub fn canonicalize_singleflight_cmd(raw: str) -> str {
+    collapse_ascii_whitespace(raw)
+}
+
+/// Canonicalize a search query by trimming outer whitespace and collapsing
+/// internal ASCII whitespace runs into single spaces.
+pub fn canonicalize_singleflight_query(raw: str) -> str {
+    collapse_ascii_whitespace(raw)
+}
+
+priv fn push_len_prefixed(mut buf: std.bytes.Bytes, value: str) {
+    buf.push_u64_le(value.len())
+    buf.push_str(value)
+}
+
+priv fn contains_str(xs: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0u64
+    let n = xs.len()
+    while i < n {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn collapse_ascii_whitespace(raw: str) -> str {
+    let trimmed: view str = raw.trim_view()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let in_ws = false
+    let i: u64 = 0u64
+    let n = trimmed.len()
+    while i < n {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            if !in_ws {
+                out.push_byte(' ')
+                in_ws = true
+            }
+        } else {
+            out.push_byte(b)
+            in_ws = false
+        }
+        i += 1u64
+    }
+    bytes_to_str(move out)
+}
+
+priv fn bytes_to_str(move b: std.bytes.Bytes) -> str {
+    try {
+        std.bytes.Bytes.into_str(move b)?
+    } catch {
+        _ => ""
+    }
+}

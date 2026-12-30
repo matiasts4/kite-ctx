@@ -1,0 +1,549 @@
+namespace kite_ctx.core.env_facts
+
+/// Run Stage-2 proposer every `k` folded sessions.
+pub const PROPOSE_CADENCE: u64 = 3u64
+/// Number of recent session digests included in a proposer window.
+pub const PROPOSE_WINDOW: u64 = 8u64
+/// Maximum new candidate facts accepted per proposer tick.
+pub const MAX_CANDIDATES_PER_TICK: u64 = 4u64
+/// Minimum distinct source sessions a proposed fact must cite.
+pub const MIN_CITE: u64 = 2u64
+
+/// Zero-LLM and proposer environment fact families.
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub enum FactFamily {
+    FormRepair
+    AbsentTool
+    ArgRepair
+    EnvValue
+    Boundary
+    EmptyProbe
+    Proposed
+}
+
+pub fn FactFamily.as_str(f: FactFamily) -> str {
+    match f {
+        .FormRepair => "form_repair"
+        .AbsentTool => "absent_tool"
+        .ArgRepair => "arg_repair"
+        .EnvValue => "env_value"
+        .Boundary => "boundary"
+        .EmptyProbe => "empty_probe"
+        .Proposed => "proposed"
+    }
+}
+
+/// Tombstone entry for forgotten environment facts.
+@derive(Eq, Show, std.Json)
+pub struct ForgottenEnvFact {
+    pub repo_key: str
+    pub host: str
+    pub fact_id: str
+    pub session_id: str
+    pub claim: str
+}
+
+/// Check whether `fact_id` was forgotten for `session_id` (or globally with empty `session_id`).
+pub fn is_forgotten(forgotten: Vec<ForgottenEnvFact>, fact_id: str, session_id: str) -> bool {
+    let i: u64 = 0u64
+    while i < forgotten.len() {
+        let f = forgotten[i]
+        if f.fact_id == fact_id && (f.session_id.is_empty() || f.session_id == session_id) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Minimal pure proposed-fact record produced by `accept_proposed_candidates`.
+@derive(Eq, Show, std.Json)
+pub struct EnvFactRecord {
+    pub repo_key: str
+    pub host: str
+    pub fact_id: str
+    pub layer: str
+    pub family: FactFamily
+    pub lifecycle: FactLifecycle
+    pub claim_text: str
+    pub source_sessions: Vec<str>
+    pub detector_json: Option<str>
+    pub updated_at: i64
+}
+
+pub fn EnvFactRecord.claim(rec: EnvFactRecord) -> Option<str> {
+    if rec.claim_text.is_empty() {
+        .None
+    } else {
+        .Some(rec.claim_text.clone())
+    }
+}
+
+/// Allowed host-executable predicates in the `DetectorSpec` DSL.
+pub fn allowed_predicates() -> Vec<str> {
+    [
+        "command_failed",
+        "command_succeeded",
+        "intent_matches",
+        "infra_error_is",
+        "has_edited_files",
+    ]
+}
+
+priv fn is_allowed_predicate(pred: str) -> bool {
+    pred == "command_failed"
+        || pred == "command_succeeded"
+        || pred == "intent_matches"
+        || pred == "infra_error_is"
+        || pred == "has_edited_files"
+}
+
+/// Compact, path-relativized command digest (never raw transcripts or full outputs).
+@derive(Eq, Show, std.Json)
+pub struct DigestCommand {
+    pub form: str
+    pub intent: CommandIntent
+    pub is_error: bool
+    pub infra_error: Option<InfraErrorKind>
+}
+
+/// Compact per-session summary for `ProposerView`.
+@derive(Eq, Show, std.Json)
+pub struct SessionDigest {
+    pub session_id: str
+    pub edited_files: Vec<str>
+    pub commands: Vec<DigestCommand>
+}
+
+/// Path-relativized compact digest passed to a proposer backend.
+@derive(Eq, Show, std.Json)
+pub struct ProposerView {
+    pub repo_key: str
+    pub host: str
+    pub sessions: Vec<SessionDigest>
+    pub active_claims: Vec<str>
+}
+
+/// Host-executable detector specification authored by the Stage-2 proposer.
+@derive(Eq, Show, std.Json)
+pub struct DetectorSpec {
+    pub scope_intent: Option<CommandIntent>
+    pub scope_regex: Option<str>
+    pub confirm_predicate: str
+    pub confirm_regex: Option<str>
+    pub contradict_predicate: str
+    pub contradict_regex: Option<str>
+    pub fired_predicate: str
+    pub fired_regex: Option<str>
+}
+
+/// Compiled form of `DetectorSpec` ready for host-side evaluation.
+pub struct CompiledDetector {
+    pub spec: DetectorSpec
+    scope_re: Option<regex.Matcher>
+    confirm_re: Option<regex.Matcher>
+    contradict_re: Option<regex.Matcher>
+    fired_re: Option<regex.Matcher>
+}
+
+priv fn compile_opt_regex(opt: Option<str>) -> Option<regex.Matcher> fails { kite_ctx.core.CtxError } {
+    match opt {
+        .Some(pat) => {
+            if pat.trim().is_empty() {
+                .None
+            } else {
+                let m = match (try regex.Matcher.compile(pat, .{})) {
+                    .Ok(compiled_m) => compiled_m
+                    .Err(_) => {
+                        fail kite_ctx.core.CtxError.InvalidInput { message: "invalid detector regex" }
+                    }
+                }
+                .Some(move m)
+            }
+        }
+        .None => .None
+    }
+}
+
+pub fn CompiledDetector.compile(spec: DetectorSpec) -> CompiledDetector fails { kite_ctx.core.CtxError } {
+    if !is_allowed_predicate(spec.confirm_predicate) {
+        let p = spec.confirm_predicate
+        fail kite_ctx.core.CtxError.InvalidInput { message: "unsupported detector predicate '${p}'" }
+    }
+    if !is_allowed_predicate(spec.contradict_predicate) {
+        let p = spec.contradict_predicate
+        fail kite_ctx.core.CtxError.InvalidInput { message: "unsupported detector predicate '${p}'" }
+    }
+    if !is_allowed_predicate(spec.fired_predicate) {
+        let p = spec.fired_predicate
+        fail kite_ctx.core.CtxError.InvalidInput { message: "unsupported detector predicate '${p}'" }
+    }
+    let scope_re = compile_opt_regex(spec.scope_regex)?
+    let confirm_re = compile_opt_regex(spec.confirm_regex)?
+    let contradict_re = compile_opt_regex(spec.contradict_regex)?
+    let fired_re = compile_opt_regex(spec.fired_regex)?
+    CompiledDetector {
+        spec: spec.clone()
+        scope_re: move scope_re
+        confirm_re: move confirm_re
+        contradict_re: move contradict_re
+        fired_re: move fired_re
+    }
+}
+
+priv fn cmd_matches_re(cmd: ObservedCommand, re_opt: Option<regex.Matcher>) -> bool {
+    match re_opt {
+        .Some(m) => regex.is_match(m, cmd.full_form) || regex.is_match(m, cmd.inner_form)
+        .None => true
+    }
+}
+
+priv fn eval_predicate(pred: str, re_opt: Option<regex.Matcher>, obs: TaskObservation) -> bool {
+    if pred == "has_edited_files" {
+        return !obs.edited_files.is_empty()
+    }
+    let i: u64 = 0u64
+    while i < obs.commands.len() {
+        let c = obs.commands[i]
+        let ok = if pred == "command_failed" {
+            c.is_error && cmd_matches_re(c, re_opt)
+        } else if pred == "command_succeeded" {
+            !c.is_error && cmd_matches_re(c, re_opt)
+        } else if pred == "intent_matches" {
+            cmd_matches_re(c, re_opt)
+        } else if pred == "infra_error_is" {
+            c.infra_error is .Some(_) && cmd_matches_re(c, re_opt)
+        } else {
+            false
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn CompiledDetector.matches_scope(d: CompiledDetector, obs: TaskObservation) -> bool {
+    let i: u64 = 0u64
+    while i < obs.commands.len() {
+        let c = obs.commands[i]
+        let intent_ok = match d.spec.scope_intent {
+            .Some(want) => c.intent == want
+            .None => true
+        }
+        if intent_ok && cmd_matches_re(c, d.scope_re) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn CompiledDetector.matches_confirm(d: CompiledDetector, obs: TaskObservation) -> bool {
+    eval_predicate(d.spec.confirm_predicate, d.confirm_re, obs)
+}
+
+pub fn CompiledDetector.matches_contradict(d: CompiledDetector, obs: TaskObservation) -> bool {
+    eval_predicate(d.spec.contradict_predicate, d.contradict_re, obs)
+}
+
+pub fn CompiledDetector.matches_fired(d: CompiledDetector, obs: TaskObservation) -> bool {
+    eval_predicate(d.spec.fired_predicate, d.fired_re, obs)
+}
+
+/// Candidate returned by a proposer backend.
+@derive(Eq, Show, std.Json)
+pub struct ProposedCandidate {
+    pub claim: str
+    pub source_sessions: Vec<str>
+    pub detector: DetectorSpec
+}
+
+/// Response returned by a proposer backend.
+@derive(Eq, Show, std.Json)
+pub struct ProposerResponse {
+    pub candidates: Vec<ProposedCandidate> = []
+    pub input_tokens: u64 = 0u64
+    pub output_tokens: u64 = 0u64
+}
+
+priv fn trim_end_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn relativize_path(path: str, repo_root: Option<str>) -> str {
+    let norm = normalize_path_str(path)
+    match repo_root {
+        .Some(root) => {
+            let root_norm = trim_end_slashes(normalize_path_str(root))
+            if !root_norm.is_empty() {
+                let prefix = "${root_norm}/"
+                if norm.starts_with(prefix) {
+                    return norm[prefix.len()..norm.len()].clone()
+                }
+            }
+            norm
+        }
+        .None => norm
+    }
+}
+
+/// Build a compact, path-relativized `ProposerView` without raw transcripts.
+pub fn build_proposer_view(
+    repo_key: str,
+    host: str,
+    observations: Vec<TaskObservation>,
+    active_facts: Vec<EnvFactRecord>,
+) -> ProposerView {
+    let active_claims: Vec<str> = []
+    let ai: u64 = 0u64
+    while ai < active_facts.len() {
+        if active_facts[ai].claim() is .Some(cl) {
+            active_claims.push(move cl)
+        }
+        ai += 1u64
+    }
+
+    let n = observations.len()
+    let start = if n > PROPOSE_WINDOW { n - PROPOSE_WINDOW } else { 0u64 }
+    let sessions: Vec<SessionDigest> = []
+    let i = start
+    while i < n {
+        let obs = observations[i]
+        let edited: Vec<str> = []
+        let ei: u64 = 0u64
+        while ei < obs.edited_files.len() {
+            edited.push(relativize_path(obs.edited_files[ei], obs.repo_root))
+            ei += 1u64
+        }
+        let cmds: Vec<DigestCommand> = []
+        let ci: u64 = 0u64
+        while ci < obs.commands.len() {
+            let c = obs.commands[ci]
+            cmds.push(DigestCommand {
+                form: relativize_path(c.full_form, obs.repo_root)
+                intent: c.intent
+                is_error: c.is_error
+                infra_error: c.infra_error
+            })
+            ci += 1u64
+        }
+        sessions.push(SessionDigest {
+            session_id: obs.session_id.clone()
+            edited_files: move edited
+            commands: move cmds
+        })
+        i += 1u64
+    }
+
+    ProposerView {
+        repo_key: repo_key.clone()
+        host: host.clone()
+        sessions: move sessions
+        active_claims: move active_claims
+    }
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+}
+
+priv fn redact_prefix_tokens(input: str, prefix: str, min_body_len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let n = input.len()
+    let m = prefix.len()
+    let i: u64 = 0u64
+    while i < n {
+        let at_word_start = if i == 0u64 { true } else { !is_token_byte(input.byte(i - 1u64)) }
+        if at_word_start && i + m <= n && input[i..i + m] == prefix {
+            let j = i + m
+            while j < n && is_token_byte(input.byte(j)) {
+                j += 1u64
+            }
+            if j - (i + m) >= min_body_len {
+                out.push_str("[REDACTED]")
+                i = j
+                continue
+            }
+        }
+        out.push_byte(input.byte(i))
+        i += 1u64
+    }
+    match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => input.clone()
+    }
+}
+
+/// Pure secret redaction helper for proposed fact claims.
+pub fn redact_sensitive_claim_text(text: str) -> str {
+    let s = redact_prefix_tokens(text, "sk-", 16u64)
+    s = redact_prefix_tokens(s, "ghp_", 16u64)
+    s = redact_prefix_tokens(s, "gho_", 16u64)
+    s = redact_prefix_tokens(s, "AKIA", 16u64)
+    s = redact_prefix_tokens(s, "AIza", 16u64)
+    s = redact_prefix_tokens(s, "xoxb-", 16u64)
+    s = redact_prefix_tokens(s, "xoxp-", 16u64)
+    s
+}
+
+/// Pure prompt-injection / fence-tag blocker for proposed fact claims.
+pub fn is_injection_blocked(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    low.contains("ignore all previous instructions")
+        || low.contains("ignore previous instructions")
+        || low.contains("disregard previous instructions")
+        || low.contains("system prompt")
+        || low.contains("</memory-context>")
+        || low.contains("<memory-context")
+        || low.contains("</system>")
+        || low.contains("<system>")
+        || low.contains("<instructions>")
+        || low.contains("</instructions>")
+}
+
+/// Validate, deduplicate, redact, and sanitize proposed candidates into `EnvFactRecord`s.
+pub fn accept_proposed_candidates(
+    repo_key: str,
+    host: str,
+    candidates: Vec<ProposedCandidate>,
+    existing_facts: Vec<EnvFactRecord>,
+    forgotten: Vec<ForgottenEnvFact>,
+    now_ts: i64,
+) -> Vec<EnvFactRecord> {
+    let active_claims_norm: Set<str> = Set.new()
+    let ai: u64 = 0u64
+    while ai < existing_facts.len() {
+        if existing_facts[ai].claim() is .Some(c) {
+            let norm = std.text.ascii_lower_str(c.trim())
+            let _ = active_claims_norm.insert(move norm)
+        }
+        ai += 1u64
+    }
+
+    let forgotten_claims_norm: Set<str> = Set.new()
+    let fi: u64 = 0u64
+    while fi < forgotten.len() {
+        let norm = std.text.ascii_lower_str(forgotten[fi].claim.trim())
+        let _ = forgotten_claims_norm.insert(move norm)
+        fi += 1u64
+    }
+
+    let existing_ids: Set<str> = Set.new()
+    let ei: u64 = 0u64
+    while ei < existing_facts.len() {
+        let _ = existing_ids.insert(existing_facts[ei].fact_id.clone())
+        ei += 1u64
+    }
+
+    let accepted: Vec<EnvFactRecord> = []
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        if accepted.len() >= MAX_CANDIDATES_PER_TICK {
+            break
+        }
+        let cand = candidates[ci]
+        let distinct: Set<str> = Set.new()
+        let si: u64 = 0u64
+        while si < cand.source_sessions.len() {
+            let sid = cand.source_sessions[si].trim()
+            if !sid.is_empty() {
+                let _ = distinct.insert(move sid)
+            }
+            si += 1u64
+        }
+        if distinct.len() < MIN_CITE {
+            ci += 1u64
+            continue
+        }
+
+        let redacted = redact_sensitive_claim_text(cand.claim)
+        if is_injection_blocked(redacted) {
+            ci += 1u64
+            continue
+        }
+        let clean_claim = redacted.trim()
+        if !lint_ok(clean_claim) {
+            ci += 1u64
+            continue
+        }
+
+        let norm_claim = std.text.ascii_lower_str(clean_claim)
+        if active_claims_norm.contains(norm_claim) || forgotten_claims_norm.contains(norm_claim) {
+            ci += 1u64
+            continue
+        }
+
+        let h = kite_ctx.core.short_hash(norm_claim)
+        let fact_id = "proposed:${h}"
+        if existing_ids.contains(fact_id) {
+            ci += 1u64
+            continue
+        }
+
+        let sids: Vec<str> = []
+        let d_items = distinct.items_view()
+        let di: u64 = 0u64
+        while di < d_items.len() {
+            sids.push(d_items[di].clone())
+            di += 1u64
+        }
+        sids.sort()
+
+        let all_forgotten = true
+        let fci: u64 = 0u64
+        while fci < sids.len() {
+            if !is_forgotten(forgotten, fact_id, sids[fci]) {
+                all_forgotten = false
+                break
+            }
+            fci += 1u64
+        }
+        if all_forgotten {
+            ci += 1u64
+            continue
+        }
+
+        let compiled_res = try CompiledDetector.compile(cand.detector)
+        let compiled = match compiled_res {
+            .Ok(cd) => cd
+            .Err(_) => {
+                ci += 1u64
+                continue
+            }
+        }
+        let detector_json = std.json.encode(compiled.spec)
+
+        let lifecycle = FactLifecycle.new(false, false)
+        let li: u64 = 0u64
+        while li < sids.len() {
+            lifecycle.update(true, sids[li], "proposed", now_ts, false)
+            lifecycle.record_firing(true)
+            li += 1u64
+        }
+
+        accepted.push(EnvFactRecord {
+            repo_key: repo_key.clone()
+            host: host.clone()
+            fact_id: move fact_id
+            layer: "proposer"
+            family: .Proposed
+            lifecycle: move lifecycle
+            claim_text: move clean_claim
+            source_sessions: move sids
+            detector_json: .Some(move detector_json)
+            updated_at: now_ts
+        })
+        ci += 1u64
+    }
+    accepted
+}

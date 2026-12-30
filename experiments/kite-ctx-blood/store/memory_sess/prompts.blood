@@ -1,0 +1,419 @@
+namespace kite_ctx.store.memory_sess
+
+priv fn map_prompt_row(rows: bsqlite.RowSet, r: u64) -> kite_ctx.core.memory.MemoryPrompt {
+    kite_ctx.core.memory.MemoryPrompt {
+        id: cell_i64(rows, r, 0u64)
+        sync_id: cell_str(rows, r, 1u64)
+        project_key: cell_str(rows, r, 2u64)
+        session_id: cell_opt_str(rows, r, 3u64)
+        role: cell_str(rows, r, 4u64)
+        content: cell_str(rows, r, 5u64)
+        content_hash: cell_str(rows, r, 6u64)
+        origin_node: cell_str(rows, r, 7u64)
+        created_at: cell_i64(rows, r, 8u64)
+    }
+}
+
+/// Persist a secret-scrubbed, security-scanned prompt entry for `project_key`.
+/// Deduplicates exact duplicate content within the same `(project_key, session_id)`.
+pub fn save_prompt(
+    mut db: bsqlite.Database,
+    project_key: str,
+    session_id: Option<str>,
+    role: str,
+    content: str,
+) -> kite_ctx.core.memory.MemoryPrompt needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let pk = project_key.trim()
+    if pk.is_empty() {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "project_key cannot be empty" }
+    }
+    let raw_content = content.trim()
+    if raw_content.is_empty() {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "prompt content cannot be empty" }
+    }
+
+    let scan = kite_ctx.core.memory.scan_and_sanitize_memory_text(raw_content)
+    if scan.blocked {
+        fail kite_ctx.core.CtxError.InvalidInput {
+            message: "prompt rejected by security scan (prompt injection or exfiltration pattern detected)"
+        }
+    }
+    let clean_content = scan.sanitized_text
+    let content_hash = kite_ctx.core.sha256_hex(clean_content)
+    let role_lower = std.text.ascii_lower_str(role.trim())
+    let clean_role = if role_lower.is_empty() { "user" } else { move role_lower }
+    let clean_session = trim_opt_non_empty(session_id)
+    let now = kite_ctx.store.now_unix_secs()
+
+    let dedup_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(pk),
+        bsqlite.OwnedVal.text(content_hash),
+        opt_str_param(clean_session.clone()),
+    ]
+    let existing = db.query_params(
+        "SELECT id, sync_id, project_key, session_id, role, content, content_hash, origin_node, created_at FROM pm_prompts WHERE project_key = ?1 AND content_hash = ?2 AND COALESCE(session_id, '') = COALESCE(?3, '') ORDER BY id DESC LIMIT 1",
+        dedup_params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if !existing.is_empty() {
+        return map_prompt_row(existing, 0u64)
+    }
+
+    let origin_node = get_node_id(mut db)?
+    let seq = next_change_seq(mut db)?
+    let sync_id = kite_ctx.core.memory.next_prompt_sync_id(pk, content_hash, now, seq.to_u64())
+    let ins_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(sync_id),
+        bsqlite.OwnedVal.text(pk),
+        opt_str_param(clean_session),
+        bsqlite.OwnedVal.text(clean_role),
+        bsqlite.OwnedVal.text(clean_content),
+        bsqlite.OwnedVal.text(content_hash),
+        bsqlite.OwnedVal.text(origin_node),
+        bsqlite.OwnedVal.Int(seq),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO pm_prompts (sync_id, project_key, session_id, role, content, content_hash, origin_node, updated_seq, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        ins_params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    let id = last_insert_rowid(mut db)?
+    let sel_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let rows = db.query_params(
+        "SELECT id, sync_id, project_key, session_id, role, content, content_hash, origin_node, created_at FROM pm_prompts WHERE id = ?1",
+        sel_params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rows.is_empty() {
+        fail kite_ctx.core.CtxError.NotFound { message: "prompt missing after insert" }
+    }
+    map_prompt_row(rows, 0u64)
+}
+
+/// Search persisted prompts using FTS5 (`pm_prompts_fts`) with a `LIKE` fallback.
+pub fn search_prompts(
+    mut db: bsqlite.Database,
+    project_key: Option<str>,
+    query: Option<str>,
+    session_id: Option<str>,
+    limit: u64,
+) -> Vec<kite_ctx.core.memory.MemoryPrompt> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    if limit == 0u64 {
+        return []
+    }
+    let max_lim = kite_ctx.core.memory.MAX_SEARCH_LIMIT
+    let capped = if limit > max_lim { max_lim } else { limit }
+    let pk = trim_opt_non_empty(project_key)
+    let sid = trim_opt_non_empty(session_id)
+    let q = trim_opt_non_empty(query)
+
+    if q is .Some(q_str) {
+        if kite_ctx.core.memory.build_fts_match_query(q_str) is .Some(match_expr) {
+            let sql_buf = std.bytes.Bytes.with_capacity(384u64)
+            sql_buf.push_str("SELECT p.id, p.sync_id, p.project_key, p.session_id, p.role, p.content, p.content_hash, p.origin_node, p.created_at FROM pm_prompts_fts JOIN pm_prompts p ON p.id = pm_prompts_fts.rowid WHERE pm_prompts_fts MATCH ?1")
+            let dyn_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(match_expr)]
+            if pk is .Some(proj) {
+                dyn_params.push(bsqlite.OwnedVal.text(proj))
+                let idx = dyn_params.len()
+                sql_buf.push_str(" AND p.project_key = ?${idx}")
+            }
+            if sid is .Some(s) {
+                dyn_params.push(bsqlite.OwnedVal.text(s))
+                let idx = dyn_params.len()
+                sql_buf.push_str(" AND p.session_id = ?${idx}")
+            }
+            dyn_params.push(bsqlite.OwnedVal.Int(capped.to_i64()))
+            let lim_idx = dyn_params.len()
+            sql_buf.push_str(" ORDER BY bm25(pm_prompts_fts) ASC, p.created_at DESC LIMIT ?${lim_idx}")
+            let fts_sql = std.bytes.Bytes.into_str(move sql_buf) catch { _ => "" }
+            if !fts_sql.is_empty() {
+                let maybe_rows: Option<bsqlite.RowSet> = try {
+                    let rs = db.query_params(fts_sql, dyn_params.view_of())?
+                    .Some(move rs)
+                } catch {
+                    _ => .None
+                }
+                if maybe_rows is .Some(rows) && !rows.is_empty() {
+                    let out: Vec<kite_ctx.core.memory.MemoryPrompt> = []
+                    let r: u64 = 0u64
+                    while r < rows.len() {
+                        out.push(map_prompt_row(rows, r))
+                        r += 1u64
+                    }
+                    return move out
+                }
+            }
+        }
+    }
+
+    // LIKE fallback or unfiltered recent listing
+    let sql_buf = std.bytes.Bytes.with_capacity(320u64)
+    sql_buf.push_str("SELECT p.id, p.sync_id, p.project_key, p.session_id, p.role, p.content, p.content_hash, p.origin_node, p.created_at FROM pm_prompts p WHERE 1=1")
+    let dyn_params: Vec<bsqlite.OwnedVal> = []
+    if pk is .Some(proj) {
+        dyn_params.push(bsqlite.OwnedVal.text(proj))
+        let idx = dyn_params.len()
+        sql_buf.push_str(" AND p.project_key = ?${idx}")
+    }
+    if sid is .Some(s) {
+        dyn_params.push(bsqlite.OwnedVal.text(s))
+        let idx = dyn_params.len()
+        sql_buf.push_str(" AND p.session_id = ?${idx}")
+    }
+    if q is .Some(q_str) {
+        let escaped = kite_ctx.core.memory.escape_like(q_str)
+        dyn_params.push(bsqlite.OwnedVal.text("%${escaped}%"))
+        let idx = dyn_params.len()
+        sql_buf.push_str(" AND p.content LIKE ?${idx} ESCAPE '\\'")
+    }
+    dyn_params.push(bsqlite.OwnedVal.Int(capped.to_i64()))
+    let lim_idx = dyn_params.len()
+    sql_buf.push_str(" ORDER BY p.created_at DESC, p.id DESC LIMIT ?${lim_idx}")
+    let sql = std.bytes.Bytes.into_str(move sql_buf) catch { _ => "" }
+    let rows = db.query_params(sql, dyn_params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    let out: Vec<kite_ctx.core.memory.MemoryPrompt> = []
+    let r: u64 = 0u64
+    while r < rows.len() {
+        out.push(map_prompt_row(rows, r))
+        r += 1u64
+    }
+    move out
+}
+
+/// Passively extract bulleted or numbered items under `## Key Learnings:` /
+/// `## Aprendizajes Clave:` headings and persist them as deduplicated `lesson` observations.
+pub fn capture_passive(
+    mut db: bsqlite.Database,
+    project_key: str,
+    content: str,
+    source: str,
+    session_id: Option<str>,
+) -> kite_ctx.core.memory.PassiveCaptureReport needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let pk = project_key.trim()
+    if pk.is_empty() {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "project_key cannot be empty" }
+    }
+    let items = extract_key_learning_items(content)
+    let saved_ids: Vec<i64> = []
+    let saved: u64 = 0u64
+    let deduplicated: u64 = 0u64
+    let skipped_blocked: u64 = 0u64
+
+    let src_trimmed = source.trim()
+    let clean_source = if src_trimmed.is_empty() { "passive_capture" } else { move src_trimmed }
+    let clean_session = trim_opt_non_empty(session_id)
+    let now = kite_ctx.store.now_unix_secs()
+    let review_after = now + kite_ctx.core.memory.default_decay_secs("lesson")
+
+    let i: u64 = 0u64
+    while i < items.len() {
+        let raw_item: view str = items[i]
+        let scan = kite_ctx.core.memory.scan_and_sanitize_memory_text(raw_item)
+        if scan.blocked {
+            skipped_blocked += 1u64
+            i += 1u64
+            continue
+        }
+        let sanitized = scan.sanitized_text.trim()
+        if sanitized.is_empty() {
+            i += 1u64
+            continue
+        }
+        let title = derive_learning_title(sanitized)
+        let content_hash = kite_ctx.core.memory.compute_content_hash(title, sanitized)
+
+        let chk_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(pk),
+            bsqlite.OwnedVal.text(content_hash),
+        ]
+        let exists_rows = db.query_params(
+            "SELECT EXISTS(SELECT 1 FROM pm_observations WHERE project_key = ?1 AND content_hash = ?2 AND deleted_at IS NULL)",
+            chk_params.view_of(),
+        ) catch {
+            e => fail kite_ctx.store.map_sql_err(e)
+        }
+        if !exists_rows.is_empty() && cell_i64(exists_rows, 0u64, 0u64) != 0i64 {
+            deduplicated += 1u64
+            i += 1u64
+            continue
+        }
+
+        let origin_node = get_node_id(mut db)?
+        let seq = next_change_seq(mut db)?
+        let sync_id = kite_ctx.core.memory.next_sync_id(pk, .None, title, now, seq.to_u64())
+        let summary = kite_ctx.core.memory.build_summary(sanitized)
+        let ins_params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(sync_id),
+            bsqlite.OwnedVal.text(pk),
+            bsqlite.OwnedVal.text(title),
+            bsqlite.OwnedVal.text(sanitized),
+            bsqlite.OwnedVal.text(summary),
+            bsqlite.OwnedVal.text(clean_source),
+            opt_str_param(clean_session.clone()),
+            bsqlite.OwnedVal.Int(review_after),
+            bsqlite.OwnedVal.text(origin_node),
+            bsqlite.OwnedVal.Int(seq),
+            bsqlite.OwnedVal.text(content_hash),
+            bsqlite.OwnedVal.Int(now),
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO pm_observations (sync_id, project_key, scope, obs_type, topic_key, title, content, summary, source_kind, source_ref, source_agent, session_id, pinned, status, review_after, revision_count, origin_node, updated_seq, content_hash, deleted_at, created_at, updated_at) VALUES (?1, ?2, 'project', 'lesson', NULL, ?3, ?4, ?5, 'passive_capture', ?6, NULL, ?7, 0, 'active', ?8, 1, ?9, ?10, ?11, NULL, ?12, ?12)",
+            ins_params.view_of(),
+        ) catch {
+            e => fail kite_ctx.store.map_sql_err(e)
+        }
+        let obs_id = last_insert_rowid(mut db)?
+        saved += 1u64
+        saved_ids.push(obs_id)
+        i += 1u64
+    }
+
+    kite_ctx.core.memory.PassiveCaptureReport {
+        extracted: items.len()
+        saved: saved
+        deduplicated: deduplicated
+        skipped_blocked: skipped_blocked
+        saved_ids: move saved_ids
+    }
+}
+
+priv fn trim_trailing_colon(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with(":") {
+        t[0u64..(t.len() - 1u64)].trim()
+    } else {
+        move t
+    }
+}
+
+priv fn trim_asterisks(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0u64
+    let hi = n
+    while lo < hi && s.byte(lo) == 42u8 {
+        lo += 1u64
+    }
+    while hi > lo && s.byte(hi - 1u64) == 42u8 {
+        hi -= 1u64
+    }
+    s[lo..hi].clone()
+}
+
+priv fn parse_markdown_heading(line: str) -> Option<(u64, str)> {
+    let hashes: u64 = 0u64
+    let n = line.len()
+    while hashes < n && line.byte(hashes) == 35u8 {
+        hashes += 1u64
+    }
+    if hashes == 0u64 || hashes > 6u64 || hashes >= n {
+        return .None
+    }
+    let next_b = line.byte(hashes)
+    if next_b != 32u8 && next_b != 9u8 {
+        return .None
+    }
+    .Some((hashes, line[hashes..n].trim()))
+}
+
+priv fn strip_list_prefix(line: str) -> Option<str> {
+    if line.starts_with("- ") || line.starts_with("* ") {
+        return .Some(line[2u64..line.len()].trim())
+    }
+    if line.starts_with("• ") {
+        return .Some(line[4u64..line.len()].trim())
+    }
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if i > 0u64 && i + 1u64 < n {
+        let sep = line.byte(i)
+        let sp = line.byte(i + 1u64)
+        if (sep == 46u8 || sep == 41u8) && sp == 32u8 {
+            return .Some(line[(i + 2u64)..n].trim())
+        }
+    }
+    .None
+}
+
+/// Extract bulleted or numbered items under `## Key Learnings:` / `## Aprendizajes Clave:` headings.
+pub fn extract_key_learning_items(content: str) -> Vec<str> {
+    let items: Vec<str> = []
+    let in_section = false
+    let section_level: u64 = 0u64
+    let at: u64 = 0u64
+    let n = content.len()
+
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(content, mut at)
+        let raw_line: view str = content[start..end]
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+
+        if parse_markdown_heading(trimmed) is .Some((level, heading_text)) {
+            let norm = std.text.ascii_lower_str(trim_trailing_colon(heading_text))
+            if norm == "key learnings" || norm == "aprendizajes clave" {
+                in_section = true
+                section_level = level
+                continue
+            }
+            if in_section && level <= section_level {
+                in_section = false
+                continue
+            }
+        }
+
+        if trimmed.starts_with("**") && trimmed.ends_with("**") {
+            let plain = std.text.ascii_lower_str(trim_trailing_colon(trim_asterisks(trimmed)))
+            if plain == "key learnings" || plain == "aprendizajes clave" {
+                in_section = true
+                section_level = 6u64
+                continue
+            }
+        }
+
+        if !in_section {
+            continue
+        }
+
+        if strip_list_prefix(trimmed) is .Some(item) {
+            if !item.is_empty() {
+                items.push(move item)
+            }
+        }
+    }
+    move items
+}
+
+priv fn derive_learning_title(item: str) -> str {
+    let n = item.len()
+    let cut = n
+    let i: u64 = 0u64
+    while i < n {
+        let b = item.byte(i)
+        if b == 10u8 || b == 46u8 {
+            cut = i
+            break
+        }
+        i += 1u64
+    }
+    let prefix: str = item[0u64..cut].clone()
+    let first_clause = prefix.replace("**", "").trim()
+    let basis = if first_clause.is_empty() { item.clone() } else { move first_clause }
+    kite_ctx.core.memory.clip_chars_with_ellipsis(basis, 96u64)
+}

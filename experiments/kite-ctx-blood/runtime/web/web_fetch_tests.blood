@@ -1,0 +1,251 @@
+namespace kite_ctx.runtime.web_fetch
+
+priv fn must_parse_url(raw: str) -> std.url.Url needs { std.test.Asserts } {
+    try {
+        std.url.parse(raw)?
+    } catch {
+        _ => {
+            std.test.fail_msg("failed to parse test URL: $raw")
+            std.url.Url {
+                text: ""
+                scheme: "http"
+                userinfo: ""
+                host: ""
+                port: .None
+                path: "/"
+                query: .None
+                fragment: .None
+            }
+        }
+    }
+}
+
+priv fn must_parse_cidr(raw: str) -> IpCidr needs { std.test.Asserts } {
+    match IpCidr.parse(raw) {
+        .Ok(c) => c
+        .Err(e) => {
+            std.test.fail_msg("failed to parse test CIDR '$raw': $e")
+            .V4 { network: 0u32, mask: 0xFFFFFFFFu32 }
+        }
+    }
+}
+
+priv fn is_ok_unit(r: Result<(), str>) -> bool {
+    match r {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn is_err_unit(r: Result<(), str>) -> bool {
+    match r {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+test "ssrf_policy_enforces_loopback_strict_and_allow_cidrs" {
+    let allow: Vec<IpCidr> = [must_parse_cidr("10.0.0.0/8")]
+    let empty: Vec<IpCidr> = []
+
+    let loopback_ip = must_parse_url("http://127.0.0.1:8080/health")
+    assert is_ok_unit(validate_url_literal_ssrf(loopback_ip, .LoopbackOnly, empty))
+    assert is_err_unit(validate_url_literal_ssrf(loopback_ip, .Strict, empty))
+
+    let imds = must_parse_url("http://169.254.169.254/latest/meta-data/")
+    assert is_err_unit(validate_url_literal_ssrf(imds, .LoopbackOnly, allow))
+    assert is_err_unit(validate_url_literal_ssrf(imds, .Strict, allow))
+
+    let rfc1918 = must_parse_url("http://10.0.0.1/api")
+    assert is_err_unit(validate_url_literal_ssrf(rfc1918, .LoopbackOnly, empty))
+    assert is_ok_unit(validate_url_literal_ssrf(rfc1918, .LoopbackOnly, allow))
+    assert is_err_unit(validate_url_literal_ssrf(rfc1918, .Strict, allow))
+
+    let cgnat = must_parse_url("http://100.64.0.1/")
+    assert is_err_unit(validate_url_literal_ssrf(cgnat, .LoopbackOnly, empty))
+    assert is_err_unit(validate_url_literal_ssrf(cgnat, .Strict, empty))
+
+    let mapped = must_parse_url("http://[::ffff:169.254.169.254]/")
+    assert is_err_unit(validate_url_literal_ssrf(mapped, .LoopbackOnly, empty))
+    assert is_err_unit(validate_url_literal_ssrf(mapped, .Strict, empty))
+
+    let ula = must_parse_url("http://[fc00::1]/")
+    assert is_err_unit(validate_url_literal_ssrf(ula, .LoopbackOnly, empty))
+    assert is_err_unit(validate_url_literal_ssrf(ula, .Strict, empty))
+
+    let internal = must_parse_url("https://service.internal/config")
+    assert is_err_unit(validate_url_literal_ssrf(internal, .LoopbackOnly, empty))
+    assert is_err_unit(validate_url_literal_ssrf(internal, .Strict, empty))
+
+    let file_scheme = must_parse_url("file:///etc/passwd")
+    assert is_err_unit(validate_url_literal_ssrf(file_scheme, .LoopbackOnly, empty))
+
+    let public_ip = must_parse_url("https://93.184.216.34/index.html")
+    assert is_ok_unit(validate_url_literal_ssrf(public_ip, .Strict, empty))
+}
+
+test "parse_allow_cidrs_rejects_wildcards_and_metadata_ranges" {
+    assert (parse_allow_cidrs_str("10.0.0.0/8") is .Ok(_))
+    assert (parse_allow_cidrs_str("0.0.0.0/0") is .Err(_))
+    assert (parse_allow_cidrs_str("::/0") is .Err(_))
+    assert (parse_allow_cidrs_str("169.254.0.0/16") is .Err(_))
+    assert (parse_allow_cidrs_str("169.254.169.254/32") is .Err(_))
+    assert (parse_allow_cidrs_str("fe80::/10") is .Err(_))
+}
+
+test "initial_ssrf_policy_is_strict_for_non_loopback_hostnames" {
+    assert initial_ssrf_policy(must_parse_url("http://127.0.0.1:8080/")) == .LoopbackOnly
+    assert initial_ssrf_policy(must_parse_url("http://localhost:3000/")) == .LoopbackOnly
+    assert initial_ssrf_policy(must_parse_url("http://sub.localhost:3000/")) == .LoopbackOnly
+    assert initial_ssrf_policy(must_parse_url("http://[::1]:8080/")) == .LoopbackOnly
+    assert initial_ssrf_policy(must_parse_url("https://rebind.attacker.tld/")) == .Strict
+    assert initial_ssrf_policy(must_parse_url("https://example.com/")) == .Strict
+}
+
+test "wininet_proxy_parser_handles_single_and_per_protocol_rules" {
+    let (h, s, a) = parse_wininet_proxy_server("proxy.corp.local:8080")
+    assert (h is .None)
+    assert (s is .None)
+    match a {
+        .Some(v) => std.test.assert_eq("all proxy", v, "http://proxy.corp.local:8080")
+        .None => std.test.fail_msg("expected all proxy")
+    }
+
+    let (h2, s2, a2) = parse_wininet_proxy_server("http=127.0.0.1:8888;https=https://sec.proxy:8443;socks=127.0.0.1:1080")
+    match h2 {
+        .Some(v) => std.test.assert_eq("http proxy", v, "http://127.0.0.1:8888")
+        .None => std.test.fail_msg("expected http proxy")
+    }
+    match s2 {
+        .Some(v) => std.test.assert_eq("https proxy", v, "https://sec.proxy:8443")
+        .None => std.test.fail_msg("expected https proxy")
+    }
+    match a2 {
+        .Some(v) => std.test.assert_eq("socks proxy", v, "socks5://127.0.0.1:1080")
+        .None => std.test.fail_msg("expected socks proxy")
+    }
+
+    match normalize_wininet_proxy_override("*.internal;10.*;<local>") {
+        .Some(no_proxy) => {
+            assert no_proxy.contains("*.internal")
+            assert no_proxy.contains("localhost,127.0.0.1,[::1]")
+        }
+        .None => std.test.fail_msg("expected normalized no_proxy")
+    }
+}
+
+test "html_distillation_strips_boilerplate_and_renders_all_modes" {
+    let html_body = "<html><body>\n<nav>Top Nav</nav>\n<main>\n<h1>Kite Fetch Docs</h1>\n<p>Overview of structural web distillation.</p>\n<h2>Limits</h2>\n<p>Maximum payload body size is 2 MiB and cache TTL is 3600 seconds.</p>\n<h2>Examples</h2>\n<pre><code class=\"language-bash\">kite ctx tool fetch https://example.com</code></pre>\n</main>\n</body></html>"
+    let body_bytes = std.bytes.Bytes.with_capacity(html_body.len())
+    body_bytes.push_str(html_body)
+
+    let record = match distill_web_payload(
+        "http://127.0.0.1:8080/docs",
+        "http://127.0.0.1:8080/docs",
+        200u16,
+        "text/html; charset=utf-8",
+        .Some("\"v1\""),
+        1000i64,
+        body_bytes.view_of(),
+    ) {
+        .Ok(r) => r
+        .Err(e) => {
+            std.test.fail_msg("distill failed: $e")
+            return
+        }
+    }
+
+    std.test.assert_eq("doc_kind", kite_ctx.core.smart_digest.DocKind.as_str(record.structure.kind), "markdown")
+    assert !record.distilled_text.contains("Top Nav")
+    assert record.distilled_text.contains("Kite Fetch Docs")
+
+    let map_req = WebFetchRequest { url: record.url.clone(), mode: .Some("map"), max_bytes: .Some(500u64) }
+    match build_response(map_req, .Map, 500u64, record, false, false) {
+        .Ok(res) => {
+            assert res.status == 200u16
+            assert res.text.contains("Kite Fetch Docs")
+            assert res.text.contains("[## Limits]")
+            assert res.output_bytes <= 500u64
+        }
+        .Err(e) => std.test.fail_msg("map mode failed: $e")
+    }
+
+    let q_req = WebFetchRequest { url: record.url.clone(), mode: .Some("query"), query: .Some("3600 seconds payload") }
+    match build_response(q_req, .Query, 8800u64, record, true, false) {
+        .Ok(res) => {
+            assert res.cache_hit
+            assert res.text.contains("2 MiB")
+        }
+        .Err(e) => std.test.fail_msg("query mode failed: $e")
+    }
+
+    let s_req = WebFetchRequest { url: record.url.clone(), mode: .Some("section"), section: .Some("Examples") }
+    match build_response(s_req, .Section, 8800u64, record, true, false) {
+        .Ok(res) => assert res.text.contains("kite ctx tool fetch")
+        .Err(e) => std.test.fail_msg("section mode failed: $e")
+    }
+
+    let f_req = WebFetchRequest { url: record.url.clone(), mode: .Some("find"), find: .Some("3600") }
+    match build_response(f_req, .Find, 8800u64, record, true, false) {
+        .Ok(res) => assert res.text.contains("[Kite Fetch Docs > Limits]")
+        .Err(e) => std.test.fail_msg("find mode failed: $e")
+    }
+
+    let l_req = WebFetchRequest { url: record.url.clone(), mode: .Some("lines"), lines: .Some("1-3") }
+    match build_response(l_req, .Lines, 8800u64, record, true, false) {
+        .Ok(res) => assert res.text.contains("L1: # Kite Fetch Docs")
+        .Err(e) => std.test.fail_msg("lines mode failed: $e")
+    }
+}
+
+test "same_origin_no_proxy_charset_and_cache_key" {
+    let a = must_parse_url("https://example.com/a")
+    let b = must_parse_url("https://EXAMPLE.COM:443/b")
+    let c = must_parse_url("http://example.com/a")
+    assert same_origin(a, b)
+    assert !same_origin(a, c)
+
+    assert host_matches_no_proxy(must_parse_url("https://api.internal/v1"), .Some("*.local,internal"))
+    assert !host_matches_no_proxy(must_parse_url("https://example.com/"), .Some("localhost,127.0.0.1"))
+
+    match extract_charset("text/html; charset=\"utf-8\"") {
+        .Some(cs) => std.test.assert_eq("charset", cs, "utf-8")
+        .None => std.test.fail_msg("expected charset")
+    }
+
+    let k1 = cache_key_for_url("https://example.com/docs")
+    let k2 = cache_key_for_url("https://example.com/docs")
+    std.test.assert_eq("cache key len", k1.len(), 64u64)
+    std.test.assert_eq("cache key stable", k1, k2)
+
+    let nul_bytes: Vec<u8> = [65u8, 0u8, 66u8]
+    assert (decode_text_payload(nul_bytes, "text/plain") is .Err(_))
+
+    // Cross-origin redirect target parses and escalates origin check
+    let redir_target = match build_redirect_url(must_parse_url("http://127.0.0.1:9000/start"), "http://127.0.0.1:9001/secret") {
+        .Ok(u) => u
+        .Err(e) => {
+            std.test.fail_msg("redirect resolve failed: $e")
+            return
+        }
+    }
+    assert !same_origin(must_parse_url("http://127.0.0.1:9000/start"), redir_target)
+}
+
+test "ipv6_transition_addresses_and_mode_inference" {
+    let empty: Vec<IpCidr> = []
+    // NAT64 wrapping IMDS 169.254.169.254
+    assert is_err_unit(validate_url_literal_ssrf(must_parse_url("http://[64:ff9b::169.254.169.254]/"), .LoopbackOnly, empty))
+    // 6to4 wrapping 10.0.0.1
+    assert is_err_unit(validate_url_literal_ssrf(must_parse_url("http://[2002:0a00:0001::]/"), .LoopbackOnly, empty))
+    // Deprecated IPv4-compatible wrapping 127.0.0.1
+    assert is_err_unit(validate_url_literal_ssrf(must_parse_url("http://[::127.0.0.1]/"), .Strict, empty))
+
+    let inferred_q = WebFetchRequest { url: "https://example.com/", query: .Some("rate limit") }
+    assert (resolve_request_mode(inferred_q) is .Ok(.Query))
+
+    let inferred_default = WebFetchRequest { url: "https://example.com/" }
+    assert (resolve_request_mode(inferred_default) is .Ok(.Map))
+
+    assert (WebFetchMode.parse("bogus") is .Err(_))
+}

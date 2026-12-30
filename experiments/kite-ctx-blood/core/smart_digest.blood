@@ -1,0 +1,2667 @@
+namespace kite_ctx.core.smart_digest
+
+/// Current schema version for serialized `CachedStructure` sidecars.
+pub const CACHED_STRUCTURE_VERSION: u32 = 1u32
+
+const SUB_CHUNK_TARGET_BYTES: u64 = 1500u64
+const BM25_K1: f64 = 1.5
+const BM25_B: f64 = 0.75
+
+/// Structural classification of a fetched or cached text document.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DocKind {
+    Json
+    Table
+    BuildLog
+    Markdown
+    Code
+    Diff
+    Flat
+}
+
+/// Stable lowercase identifier for telemetry and API responses.
+pub fn DocKind.as_str(k: DocKind) -> str {
+    match k {
+        .Json => "json"
+        .Table => "table"
+        .BuildLog => "build_log"
+        .Markdown => "markdown"
+        .Code => "code"
+        .Diff => "diff"
+        .Flat => "flat"
+    }
+}
+
+/// Indexed structural section or BM25 sub-chunk within a document.
+@derive(Eq, Show, std.Json)
+pub struct DigestChunk {
+    pub start_line: u64
+    pub end_line: u64
+    pub level: u8
+    pub heading: str
+    pub breadcrumb: str
+    pub preview: str
+    pub is_boilerplate: bool
+    pub has_code: bool
+    pub byte_start: u64
+    pub byte_end: u64
+}
+
+/// Versioned structural index persisted alongside cached web documents.
+@derive(Eq, Show, std.Json)
+pub struct CachedStructure {
+    pub version: u32
+    pub text_len: u64
+    pub kind: DocKind
+    pub chunks: Vec<DigestChunk>
+    pub sub_chunks: Vec<DigestChunk>
+}
+
+/// Compact token/hash telemetry summary for a digested payload.
+@derive(Eq, Show, std.Json)
+pub struct DigestStats {
+    pub raw_tokens: u64
+    pub digest_tokens: u64
+    pub content_hash: str
+    pub kind: DocKind
+}
+
+/// Compute token counts and truncated SHA-256 hash using `kite_ctx.core` helpers.
+pub fn compute_digest_stats(raw: str, digest: str, kind: DocKind) -> DigestStats {
+    DigestStats {
+        raw_tokens: kite_ctx.core.estimate_tokens(raw)
+        digest_tokens: kite_ctx.core.estimate_tokens(digest)
+        content_hash: kite_ctx.core.short_hash(raw)
+        kind: kind
+    }
+}
+
+/// Strip ANSI escape sequences from `input` using the pure `ansi` package.
+pub fn strip_ansi(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let pending = ansi.Pending.None
+    ansi.strip_into(input, mut pending, ansi.Strip.All, mut out)
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => input.clone()
+    }
+}
+
+/// Return a valid UTF-8 prefix of `s` strictly at most `max_bytes` bytes long.
+pub fn slice_utf8_prefix(s: str, max_bytes: u64) -> view str {
+    if max_bytes >= s.len() {
+        return s[0u64..s.len()]
+    }
+    let end = s.floor_char_boundary(max_bytes)
+    s[0u64..end]
+}
+
+priv fn slice_utf8_owned(s: str, max_bytes: u64) -> str {
+    if max_bytes >= s.len() {
+        return s.clone()
+    }
+    let end = s.floor_char_boundary(max_bytes)
+    s[0u64..end].clone()
+}
+
+// ---------------------------------------------------------------------------
+// Internal string & byte helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
+}
+
+priv fn trim_end_ws(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end].clone()
+}
+
+priv fn trim_start_spaces(s: str) -> str {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n && s.byte(i) == 32u8 {
+        i += 1u64
+    }
+    s[i..n].clone()
+}
+
+priv fn trim_end_char(s: str, ch: u8) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == ch {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn trim_end_crlf(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == 13u8 || b == 10u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end].clone()
+}
+
+priv fn trim_start_char(s: str, ch: u8) -> str {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n && s.byte(i) == ch {
+        i += 1u64
+    }
+    s[i..n].clone()
+}
+
+priv fn trim_end_cr(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 13u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn repeat_byte(ch: u8, count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        b.push_byte(ch)
+        i += 1u64
+    }
+    try {
+        std.bytes.Bytes.into_str(move b)?
+    } catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+priv fn count_byte(s: str, target: u8) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == target {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn rfind_byte(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_byte_from(s: str, start: u64, target: u8) -> Option<u64> {
+    let i = start
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) -> bool {
+    if cp == 0u32 || cp > 0x10FFFFu32 {
+        return false
+    }
+    if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+        return false
+    }
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+        return true
+    }
+    if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        return true
+    }
+    if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        return true
+    }
+    out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+    out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+    out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+    out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    true
+}
+
+priv fn parse_hex_u32(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 8u64 {
+        return .None
+    }
+    let val: u32 = 0u32
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        let d: u32 = 0u32
+        if b >= 48u8 && b <= 57u8 {
+            d = (b - 48u8).to_u32()
+        } else if b >= 65u8 && b <= 70u8 {
+            d = (b - 65u8 + 10u8).to_u32()
+        } else if b >= 97u8 && b <= 102u8 {
+            d = (b - 97u8 + 10u8).to_u32()
+        } else {
+            return .None
+        }
+        val = (val << 4u32) | d
+        i += 1u64
+    }
+    .Some(val)
+}
+
+priv fn parse_dec_u32(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 10u64 {
+        return .None
+    }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        val = val * 10u64 + (b - 48u8).to_u64()
+        if val > 0x10FFFFu64 {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(val.to_u32())
+}
+
+priv fn bytes_ends_with(b: std.bytes.Bytes, suffix: str) -> bool {
+    let blen = b.len()
+    let slen = suffix.len()
+    if blen < slen {
+        return false
+    }
+    let v = b.view_of()
+    let off = blen - slen
+    let i: u64 = 0u64
+    while i < slen {
+        if v[off + i] != suffix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bytes_ends_with_byte(b: std.bytes.Bytes, ch: u8) -> bool {
+    let n = b.len()
+    if n == 0u64 {
+        return false
+    }
+    let v = b.view_of()
+    v[n - 1u64] == ch
+}
+
+priv fn bytes_truncate(move b: std.bytes.Bytes, new_len: u64) -> std.bytes.Bytes {
+    if new_len >= b.len() {
+        return move b
+    }
+    let v = b.view_of()
+    let nb = std.bytes.Bytes.with_capacity(new_len)
+    nb.push_bytes(v[0u64..new_len])
+    move nb
+}
+
+priv fn bytes_to_str_lossy(move b: std.bytes.Bytes) -> str {
+    try {
+        std.bytes.Bytes.into_str(move b)?
+    } catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+priv fn split_whitespace_vec(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        while i < n {
+            let dec = std.text.decode_char(s, i)
+            if std.text.is_whitespace(dec.c) {
+                i += dec.len
+            } else {
+                break
+            }
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n {
+            let dec = std.text.decode_char(s, i)
+            if !std.text.is_whitespace(dec.c) {
+                i += dec.len
+            } else {
+                break
+            }
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+priv fn char_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let dec = std.text.decode_char(s, i)
+        count += 1u64
+        i += dec.len
+    }
+    count
+}
+
+priv fn escape_regex_literal(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 92u8 || b == 46u8 || b == 43u8 || b == 42u8 || b == 63u8
+            || b == 94u8 || b == 36u8 || b == 40u8 || b == 41u8
+            || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8
+            || b == 124u8 {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    bytes_to_str_lossy(move out)
+}
+
+priv fn ascii_lower_contains(hay: str, needle_lower: str) -> bool {
+    let hl = std.text.ascii_lower_str(hay)
+    hl.contains(needle_lower)
+}
+
+priv fn strip_prefix_opt(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) {
+        .Some(s[prefix.len()..s.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn count_leading_byte(s: str, ch: u8) -> u64 {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n && s.byte(i) == ch {
+        i += 1u64
+    }
+    i
+}
+
+// ---------------------------------------------------------------------------
+// HTML to Markdown Converter
+// ---------------------------------------------------------------------------
+
+struct TableRow {
+    cells: Vec<str>
+    has_th: bool
+}
+
+struct HtmlMarkdownConverter {
+    src: str
+    pos: u64
+    out: std.bytes.Bytes
+    in_pre: bool
+    pre_fence_open: bool
+    in_blockquote: bool
+    table_rows: Vec<TableRow>
+    current_row: Vec<str>
+    current_row_has_th: bool
+    in_table: bool
+    in_cell: bool
+    cell_buf: std.bytes.Bytes
+    has_link: bool
+    link_href: str
+    link_buf: std.bytes.Bytes
+}
+
+/// Pure-Blood HTML-to-Markdown distiller.
+///
+/// Strips non-content blocks (`<script>`, `<style>`, `<noscript>`, `<svg>`, `<nav>`,
+/// `<footer>`, `<aside>`, `<template>`, and HTML comments), converts semantic blocks
+/// and tables into clean Markdown, decodes HTML entities, and collapses blank lines.
+pub fn html_to_markdown(html: str) -> str {
+    let conv = HtmlMarkdownConverter {
+        src: html.clone()
+        pos: 0u64
+        out: std.bytes.Bytes.with_capacity(html.len() / 2u64 + 16u64)
+        in_pre: false
+        pre_fence_open: false
+        in_blockquote: false
+        table_rows: []
+        current_row: []
+        current_row_has_th: false
+        in_table: false
+        in_cell: false
+        cell_buf: std.bytes.Bytes.new()
+        has_link: false
+        link_href: ""
+        link_buf: std.bytes.Bytes.new()
+    }
+    conv.convert()
+}
+
+priv fn HtmlMarkdownConverter.convert(mut conv: HtmlMarkdownConverter) -> str {
+    let n = conv.src.len()
+    while conv.pos < n {
+        if conv.src.byte(conv.pos) == 60u8 {
+            let rest: view str = conv.src[conv.pos..n]
+            if rest.starts_with("<!--") {
+                let after_open = conv.pos + 4u64
+                if after_open <= n {
+                    let tail: view str = conv.src[after_open..n]
+                    try {
+                        let end_rel = tail.find("-->")?
+                        conv.pos = after_open + end_rel + 3u64
+                    } catch {
+                        std.NotFound { .. } => {
+                            conv.pos = n
+                        }
+                    }
+                } else {
+                    conv.pos = n
+                }
+                continue
+            }
+            if conv.scan_tag() is .Some((tag_end, raw_tag)) {
+                conv.pos = tag_end
+                conv.handle_tag(raw_tag)
+                continue
+            }
+        }
+
+        let next_lt = match find_byte_from(conv.src, conv.pos, 60u8) {
+            .Some(idx) => idx
+            .None => n
+        }
+        if next_lt == conv.pos {
+            // Unrecognized `<` (e.g. `a < b`), consume single byte as text.
+            let single = conv.src[conv.pos..conv.pos + 1u64].clone()
+            conv.pos += 1u64
+            conv.handle_text(single)
+        } else {
+            let text_slice = conv.src[conv.pos..next_lt].clone()
+            conv.pos = next_lt
+            conv.handle_text(text_slice)
+        }
+    }
+
+    if conv.pre_fence_open {
+        conv.out.push_str("\n```\n")
+        conv.pre_fence_open = false
+        conv.in_pre = false
+    }
+    if conv.in_table {
+        conv.flush_table()
+    }
+
+    let raw = bytes_to_str_lossy(move conv.out)
+    conv.out = std.bytes.Bytes.new()
+    normalize_markdown_whitespace(raw)
+}
+
+priv fn HtmlMarkdownConverter.scan_tag(conv: HtmlMarkdownConverter) -> Option<(u64, str)> {
+    let n = conv.src.len()
+    if conv.pos + 1u64 >= n {
+        return .None
+    }
+    if conv.src.byte(conv.pos) != 60u8 {
+        return .None
+    }
+    let next = conv.src.byte(conv.pos + 1u64)
+    let is_tag_start = std.text.is_ascii_alpha(next)
+        || next == 47u8 || next == 33u8 || next == 63u8
+    if !is_tag_start {
+        return .None
+    }
+    let i = conv.pos + 1u64
+    let in_quote: u8 = 0u8
+    while i < n {
+        let ch = conv.src.byte(i)
+        if in_quote != 0u8 {
+            if ch == in_quote {
+                in_quote = 0u8
+            }
+        } else if ch == 34u8 || ch == 39u8 {
+            in_quote = ch
+        } else if ch == 62u8 {
+            let raw = conv.src[conv.pos + 1u64..i].clone()
+            return .Some((i + 1u64, raw))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn HtmlMarkdownConverter.handle_tag(mut conv: HtmlMarkdownConverter, raw_tag: str) {
+    let trimmed = raw_tag.trim()
+    if trimmed.is_empty() || trimmed.starts_with("!") || trimmed.starts_with("?") {
+        return
+    }
+
+    let is_closing = trimmed.starts_with("/")
+    let is_self_closing = !is_closing && trimmed.ends_with("/")
+    let inner_a = trim_start_char(trimmed, 47u8)
+    let inner_b = trim_end_char(inner_a, 47u8)
+    let inner = inner_b.trim()
+
+    let name_end = inner.len()
+    let k: u64 = 0u64
+    while k < inner.len() {
+        if is_ascii_ws(inner.byte(k)) {
+            name_end = k
+            break
+        }
+        k += 1u64
+    }
+    let tag_name = std.text.ascii_lower_str(inner[0u64..name_end].clone())
+    let attrs = inner[name_end..inner.len()].clone()
+
+    if !is_closing && !is_self_closing && is_raw_skip_tag(tag_name) {
+        conv.skip_until_closing_raw(tag_name)
+        return
+    }
+    if !is_closing && !is_self_closing && is_nested_skip_tag(tag_name) {
+        conv.skip_nested_tag(tag_name)
+        return
+    }
+
+    if tag_name == "h1" || tag_name == "h2" || tag_name == "h3"
+        || tag_name == "h4" || tag_name == "h5" || tag_name == "h6" {
+        let level = (tag_name.byte(1u64) - 48u8).to_u64()
+        if is_closing {
+            conv.push_blank_line()
+        } else {
+            conv.push_blank_line()
+            let i: u64 = 0u64
+            while i < level {
+                conv.push_target_byte(35u8)
+                i += 1u64
+            }
+            conv.push_target_byte(32u8)
+        }
+        return
+    }
+
+    if tag_name == "pre" {
+        if is_closing {
+            if conv.pre_fence_open {
+                if !bytes_ends_with_byte(conv.out, 10u8) {
+                    conv.out.push_byte(10u8)
+                }
+                conv.out.push_str("```\n\n")
+                conv.pre_fence_open = false
+            }
+            conv.in_pre = false
+        } else {
+            conv.push_blank_line()
+            conv.in_pre = true
+            conv.pre_fence_open = true
+            let lang = match extract_code_lang(attrs) {
+                .Some(l) => l
+                .None => ""
+            }
+            conv.out.push_str("```")
+            conv.out.push_str(lang)
+            conv.out.push_byte(10u8)
+        }
+        return
+    }
+
+    if tag_name == "code" {
+        if conv.in_pre {
+            if !is_closing && bytes_ends_with(conv.out, "```\n") {
+                if extract_code_lang(attrs) is .Some(lang) {
+                    let base_len = conv.out.len() - 1u64
+                    conv.out = bytes_truncate(move conv.out, base_len)
+                    conv.out.push_str(lang)
+                    conv.out.push_byte(10u8)
+                }
+            }
+        } else {
+            conv.push_target_str("`")
+        }
+        return
+    }
+
+    if tag_name == "p" || tag_name == "div" || tag_name == "section"
+        || tag_name == "article" || tag_name == "header" || tag_name == "main" {
+        if !conv.in_pre && !conv.in_cell {
+            conv.push_blank_line()
+        } else if conv.in_cell && is_closing {
+            conv.cell_buf.push_byte(32u8)
+        }
+        return
+    }
+
+    if tag_name == "br" {
+        if conv.in_cell {
+            conv.cell_buf.push_byte(32u8)
+        } else {
+            conv.push_target_byte(10u8)
+            if conv.in_blockquote {
+                conv.push_target_str("> ")
+            }
+        }
+        return
+    }
+
+    if tag_name == "hr" {
+        conv.push_blank_line()
+        conv.push_target_str("---\n\n")
+        return
+    }
+
+    if tag_name == "ul" || tag_name == "ol" {
+        conv.push_blank_line()
+        return
+    }
+
+    if tag_name == "li" {
+        if is_closing {
+            conv.ensure_newline()
+        } else {
+            conv.ensure_newline()
+            conv.push_target_str("- ")
+        }
+        return
+    }
+
+    if tag_name == "blockquote" {
+        if is_closing {
+            conv.in_blockquote = false
+            conv.push_blank_line()
+        } else {
+            conv.push_blank_line()
+            conv.in_blockquote = true
+            conv.push_target_str("> ")
+        }
+        return
+    }
+
+    if tag_name == "table" {
+        if is_closing {
+            conv.flush_table()
+            conv.in_table = false
+        } else {
+            conv.push_blank_line()
+            conv.table_rows.clear()
+            conv.current_row.clear()
+            conv.current_row_has_th = false
+            conv.in_table = true
+        }
+        return
+    }
+
+    if tag_name == "tr" {
+        if !conv.in_table {
+            return
+        }
+        if is_closing {
+            if conv.in_cell {
+                conv.finish_cell()
+            }
+            if !conv.current_row.is_empty() {
+                let row = move conv.current_row
+                conv.current_row = []
+                let has_th = conv.current_row_has_th
+                conv.table_rows.push(TableRow { cells: move row, has_th: has_th })
+            }
+            conv.current_row_has_th = false
+        } else {
+            conv.current_row.clear()
+            conv.current_row_has_th = false
+        }
+        return
+    }
+
+    if tag_name == "th" || tag_name == "td" {
+        if !conv.in_table {
+            return
+        }
+        if is_closing {
+            conv.finish_cell()
+        } else {
+            if conv.in_cell {
+                conv.finish_cell()
+            }
+            if tag_name == "th" {
+                conv.current_row_has_th = true
+            }
+            conv.in_cell = true
+            conv.cell_buf.clear()
+        }
+        return
+    }
+
+    if tag_name == "a" {
+        if is_closing {
+            if conv.has_link {
+                let href = conv.link_href.clone()
+                conv.has_link = false
+                conv.link_href = ""
+                let raw_link = bytes_to_str_lossy(move conv.link_buf)
+                conv.link_buf = std.bytes.Bytes.new()
+                let clean_text = collapse_inline_ws(raw_link)
+                if clean_text.is_empty() {
+                    return
+                }
+                if is_allowed_link_href(href) {
+                    let md = std.bytes.Bytes.with_capacity(clean_text.len() + href.len() + 4u64)
+                    md.push_byte(91u8)
+                    md.push_str(clean_text)
+                    md.push_str("](")
+                    md.push_str(href)
+                    md.push_byte(41u8)
+                    conv.push_target_str(bytes_to_str_lossy(move md))
+                } else {
+                    conv.push_target_str(clean_text)
+                }
+            }
+        } else if !conv.has_link && !conv.in_pre {
+            match extract_attr(attrs, "href") {
+                .Some(href) => {
+                    conv.has_link = true
+                    conv.link_href = href
+                    conv.link_buf.clear()
+                }
+                .None => {
+                    conv.has_link = false
+                }
+            }
+        }
+    }
+}
+
+priv fn HtmlMarkdownConverter.handle_text(mut conv: HtmlMarkdownConverter, raw_text: str) {
+    let decoded = decode_html_entities(raw_text)
+    if conv.in_pre {
+        conv.out.push_str(decoded.replace("\r\n", "\n"))
+        return
+    }
+    let collapsed = collapse_inline_ws_preserving_edges(decoded)
+    if collapsed.is_empty() {
+        return
+    }
+    if conv.has_link {
+        conv.link_buf.push_str(collapsed)
+    } else if conv.in_cell {
+        conv.cell_buf.push_str(collapsed)
+    } else {
+        if collapsed == " "
+            && (conv.out.is_empty()
+                || bytes_ends_with_byte(conv.out, 10u8)
+                || bytes_ends_with_byte(conv.out, 32u8)
+                || bytes_ends_with(conv.out, "# ")) {
+            return
+        }
+        conv.out.push_str(collapsed)
+    }
+}
+
+priv fn HtmlMarkdownConverter.finish_cell(mut conv: HtmlMarkdownConverter) {
+    conv.in_cell = false
+    let raw = bytes_to_str_lossy(move conv.cell_buf)
+    conv.cell_buf = std.bytes.Bytes.new()
+    let cell = collapse_inline_ws(raw).replace("|", "\\|")
+    conv.current_row.push(move cell)
+}
+
+priv fn HtmlMarkdownConverter.flush_table(mut conv: HtmlMarkdownConverter) {
+    if conv.in_cell {
+        conv.finish_cell()
+    }
+    if !conv.current_row.is_empty() {
+        let row = move conv.current_row
+        conv.current_row = []
+        let has_th = conv.current_row_has_th
+        conv.table_rows.push(TableRow { cells: move row, has_th: has_th })
+        conv.current_row_has_th = false
+    }
+    if conv.table_rows.is_empty() {
+        return
+    }
+
+    let col_count: u64 = 1u64
+    let r: u64 = 0u64
+    while r < conv.table_rows.len() {
+        let row_len = conv.table_rows[r].cells.len()
+        if row_len > col_count {
+            col_count = row_len
+        }
+        r += 1u64
+    }
+
+    conv.ensure_newline()
+    let idx: u64 = 0u64
+    while idx < conv.table_rows.len() {
+        let row_view = conv.table_rows[idx]
+        conv.out.push_byte(124u8)
+        let col: u64 = 0u64
+        while col < col_count {
+            conv.out.push_byte(32u8)
+            if col < row_view.cells.len() {
+                conv.out.push_str(row_view.cells[col])
+            }
+            conv.out.push_str(" |")
+            col += 1u64
+        }
+        conv.out.push_byte(10u8)
+        if idx == 0u64 && (row_view.has_th || conv.table_rows.len() > 1u64) {
+            conv.out.push_byte(124u8)
+            let c2: u64 = 0u64
+            while c2 < col_count {
+                conv.out.push_str(" --- |")
+                c2 += 1u64
+            }
+            conv.out.push_byte(10u8)
+        }
+        idx += 1u64
+    }
+    conv.out.push_byte(10u8)
+    conv.table_rows.clear()
+}
+
+priv fn HtmlMarkdownConverter.push_target_byte(mut conv: HtmlMarkdownConverter, ch: u8) {
+    if conv.has_link {
+        conv.link_buf.push_byte(ch)
+    } else if conv.in_cell {
+        conv.cell_buf.push_byte(ch)
+    } else {
+        conv.out.push_byte(ch)
+    }
+}
+
+priv fn HtmlMarkdownConverter.push_target_str(mut conv: HtmlMarkdownConverter, s: str) {
+    if conv.has_link {
+        conv.link_buf.push_str(s)
+    } else if conv.in_cell {
+        conv.cell_buf.push_str(s)
+    } else {
+        conv.out.push_str(s)
+    }
+}
+
+priv fn HtmlMarkdownConverter.ensure_newline(mut conv: HtmlMarkdownConverter) {
+    if !conv.out.is_empty() && !bytes_ends_with_byte(conv.out, 10u8) {
+        conv.out.push_byte(10u8)
+    }
+}
+
+priv fn HtmlMarkdownConverter.push_blank_line(mut conv: HtmlMarkdownConverter) {
+    if conv.out.is_empty() {
+        return
+    }
+    if bytes_ends_with(conv.out, "\n\n") {
+        return
+    }
+    if bytes_ends_with_byte(conv.out, 10u8) {
+        conv.out.push_byte(10u8)
+    } else {
+        conv.out.push_str("\n\n")
+    }
+}
+
+priv fn HtmlMarkdownConverter.skip_until_closing_raw(mut conv: HtmlMarkdownConverter, tag_name: str) {
+    let target = std.bytes.Bytes.with_capacity(tag_name.len() + 2u64)
+    target.push_str("</")
+    target.push_str(tag_name)
+    let lower_target = bytes_to_str_lossy(move target)
+    let tlen = lower_target.len()
+    let n = conv.src.len()
+    while conv.pos < n {
+        match find_byte_from(conv.src, conv.pos, 60u8) {
+            .None => {
+                conv.pos = n
+                return
+            }
+            .Some(idx) => {
+                if idx + tlen <= n {
+                    let cand: view str = conv.src[idx..idx + tlen]
+                    if std.text.eq_ignore_ascii_case(cand, lower_target) {
+                        let after_ok = if idx + tlen < n {
+                            let ab = conv.src.byte(idx + tlen)
+                            ab == 62u8 || is_ascii_ws(ab)
+                        } else {
+                            false
+                        }
+                        if after_ok {
+                            if find_byte_from(conv.src, idx + tlen, 62u8) is .Some(gt) {
+                                conv.pos = gt + 1u64
+                                return
+                            }
+                        }
+                    }
+                }
+                conv.pos = idx + 1u64
+            }
+        }
+    }
+}
+
+priv fn HtmlMarkdownConverter.skip_nested_tag(mut conv: HtmlMarkdownConverter, tag_name: str) {
+    let depth: u64 = 1u64
+    let n = conv.src.len()
+    while conv.pos < n && depth > 0u64 {
+        match find_byte_from(conv.src, conv.pos, 60u8) {
+            .None => {
+                conv.pos = n
+                return
+            }
+            .Some(idx) => {
+                conv.pos = idx
+                let rest: view str = conv.src[conv.pos..n]
+                if rest.starts_with("<!--") {
+                    let after_open = conv.pos + 4u64
+                    if after_open <= n {
+                        let tail: view str = conv.src[after_open..n]
+                        try {
+                            let end_rel = tail.find("-->")?
+                            conv.pos = after_open + end_rel + 3u64
+                        } catch {
+                            std.NotFound { .. } => {
+                                conv.pos = n
+                            }
+                        }
+                    } else {
+                        conv.pos = n
+                    }
+                    continue
+                }
+                if conv.scan_tag() is .Some((tag_end, raw_tag)) {
+                    conv.pos = tag_end
+                    let trimmed = raw_tag.trim()
+                    let is_closing = trimmed.starts_with("/")
+                    let is_self_closing = !is_closing && trimmed.ends_with("/")
+                    let inner_a = trim_start_char(trimmed, 47u8)
+                    let inner_b = trim_end_char(inner_a, 47u8)
+                    let inner = inner_b.trim()
+                    let name_end = inner.len()
+                    let k: u64 = 0u64
+                    while k < inner.len() {
+                        if is_ascii_ws(inner.byte(k)) {
+                            name_end = k
+                            break
+                        }
+                        k += 1u64
+                    }
+                    let name = inner[0u64..name_end].clone()
+                    if std.text.eq_ignore_ascii_case(name, tag_name) {
+                        if is_closing {
+                            depth -= 1u64
+                        } else if !is_self_closing {
+                            depth += 1u64
+                        }
+                    } else if !is_closing && !is_self_closing {
+                        let nl = std.text.ascii_lower_str(name)
+                        if is_raw_skip_tag(nl) {
+                            conv.skip_until_closing_raw(nl)
+                        }
+                    }
+                } else {
+                    conv.pos += 1u64
+                }
+            }
+        }
+    }
+}
+
+priv fn is_raw_skip_tag(tag: str) -> bool {
+    tag == "script" || tag == "style" || tag == "noscript" || tag == "template"
+}
+
+priv fn is_nested_skip_tag(tag: str) -> bool {
+    tag == "svg" || tag == "nav" || tag == "footer" || tag == "aside"
+}
+
+priv fn is_allowed_link_href(href: str) -> bool {
+    let trimmed = href.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") {
+        return false
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower.starts_with("javascript:") || lower.starts_with("vbscript:") || lower.starts_with("data:") {
+        return false
+    }
+    true
+}
+
+priv fn extract_attr(attrs: str, name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(attrs)
+    let nlen = name.len()
+    let alen = attrs.len()
+    let search_from: u64 = 0u64
+    while search_from < alen {
+        let found: Option<u64> = try {
+            .Some(lower.find_from(name, search_from)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        if found is .Some(idx) {
+            let before_ok = idx == 0u64 || is_ascii_ws(attrs.byte(idx - 1u64))
+            let after_name = idx + nlen
+            if before_ok && after_name < alen {
+                let i = after_name
+                while i < alen && is_ascii_ws(attrs.byte(i)) {
+                    i += 1u64
+                }
+                if i < alen && attrs.byte(i) == 61u8 {
+                    i += 1u64
+                    while i < alen && is_ascii_ws(attrs.byte(i)) {
+                        i += 1u64
+                    }
+                    if i >= alen {
+                        return .None
+                    }
+                    let raw_val = ""
+                    let b = attrs.byte(i)
+                    if b == 34u8 || b == 39u8 {
+                        let start = i + 1u64
+                        let end = match find_byte_from(attrs, start, b) {
+                            .Some(p) => p
+                            .None => alen
+                        }
+                        raw_val = attrs[start..end].clone()
+                    } else {
+                        let start = i
+                        let end = start
+                        while end < alen && !is_ascii_ws(attrs.byte(end)) {
+                            end += 1u64
+                        }
+                        raw_val = attrs[start..end].clone()
+                    }
+                    return .Some(decode_html_entities(raw_val.trim()))
+                }
+            }
+            search_from = idx + nlen
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn extract_code_lang(attrs: str) -> Option<str> {
+    let class_val = match extract_attr(attrs, "class") {
+        .Some(v) => v
+        .None => return .None
+    }
+    let tokens = split_whitespace_vec(class_val)
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i]
+        let lang_opt: Option<str> = match strip_prefix_opt(tok, "language-") {
+            .Some(l) => .Some(l)
+            .None => strip_prefix_opt(tok, "lang-")
+        }
+        if lang_opt is .Some(lang) {
+            let clean = std.bytes.Bytes.new()
+            let j: u64 = 0u64
+            while j < lang.len() {
+                let b = lang.byte(j)
+                if std.text.is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 43u8 {
+                    clean.push_byte(b)
+                    j += 1u64
+                } else {
+                    break
+                }
+            }
+            if !clean.is_empty() {
+                return .Some(bytes_to_str_lossy(move clean))
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn decode_html_entities(input: str) -> str {
+    if !input.contains("&") {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0u64
+    let n = input.len()
+    while i < n {
+        if input.byte(i) == 38u8 {
+            let limit = i + 17u64
+            if limit > n {
+                limit = n
+            }
+            let semi_pos: u64 = limit
+            let j = i + 1u64
+            while j < limit {
+                if input.byte(j) == 59u8 {
+                    semi_pos = j
+                    break
+                }
+                j += 1u64
+            }
+            if semi_pos < limit {
+                let entity = input[i + 1u64..semi_pos].clone()
+                if decode_single_entity(entity) is .Some(decoded) {
+                    out.push_str(decoded)
+                    i = semi_pos + 1u64
+                    continue
+                }
+            }
+        }
+        let dec = std.text.decode_char(input, i)
+        out.push_str(input[i..i + dec.len])
+        i += dec.len
+    }
+    bytes_to_str_lossy(move out)
+}
+
+priv fn decode_single_entity(entity: str) -> Option<str> {
+    if entity == "amp" { return .Some("&") }
+    if entity == "lt" { return .Some("<") }
+    if entity == "gt" { return .Some(">") }
+    if entity == "quot" { return .Some("\"") }
+    if entity == "apos" { return .Some("'") }
+    if entity == "nbsp" { return .Some(" ") }
+    if entity == "mdash" { return .Some("—") }
+    if entity == "ndash" { return .Some("–") }
+    if entity == "hellip" { return .Some("…") }
+    if entity == "copy" { return .Some("©") }
+    if entity == "reg" { return .Some("®") }
+    if entity == "trade" { return .Some("™") }
+    if entity == "lsquo" { return .Some("‘") }
+    if entity == "rsquo" { return .Some("’") }
+    if entity == "ldquo" { return .Some("“") }
+    if entity == "rdquo" { return .Some("”") }
+    if entity == "bull" { return .Some("•") }
+    if entity == "middot" { return .Some("·") }
+    if entity == "laquo" { return .Some("«") }
+    if entity == "raquo" { return .Some("»") }
+    if entity == "times" { return .Some("×") }
+    if entity == "divide" { return .Some("÷") }
+
+    if entity.starts_with("#x") || entity.starts_with("#X") {
+        let hex_str = entity[2u64..entity.len()].clone()
+        if parse_hex_u32(hex_str) is .Some(cp) {
+            let b = std.bytes.Bytes.with_capacity(4u64)
+            if push_utf8_codepoint(mut b, cp) {
+                return .Some(bytes_to_str_lossy(move b))
+            }
+        }
+        return .None
+    }
+    if entity.starts_with("#") {
+        let dec_str = entity[1u64..entity.len()].clone()
+        if parse_dec_u32(dec_str) is .Some(cp) {
+            let b = std.bytes.Bytes.with_capacity(4u64)
+            if push_utf8_codepoint(mut b, cp) {
+                return .Some(bytes_to_str_lossy(move b))
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn collapse_inline_ws(s: str) -> str {
+    collapse_inline_ws_preserving_edges(s).trim()
+}
+
+priv fn collapse_inline_ws_preserving_edges(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_ws = false
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let dec = std.text.decode_char(s, i)
+        if std.text.is_whitespace(dec.c) {
+            if !prev_ws {
+                out.push_byte(32u8)
+                prev_ws = true
+            }
+        } else {
+            out.push_str(s[i..i + dec.len])
+            prev_ws = false
+        }
+        i += dec.len
+    }
+    bytes_to_str_lossy(move out)
+}
+
+priv fn normalize_markdown_whitespace(raw: str) -> str {
+    let lines: Vec<str> = []
+    let blank_run: u64 = 0u64
+    let in_fence = false
+    let fence_char: u8 = 0u8
+    let fence_len: u64 = 0u64
+
+    let at: u64 = 0u64
+    let n = raw.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(raw, mut at)
+        let line = trim_end_ws(raw[start..end].clone())
+        if in_fence {
+            if is_closing_fence(line, fence_char, fence_len) {
+                in_fence = false
+            }
+            lines.push(move line)
+            blank_run = 0u64
+            continue
+        }
+        if parse_opening_fence(line) is .Some((fc, fl)) {
+            in_fence = true
+            fence_char = fc
+            fence_len = fl
+            lines.push(move line)
+            blank_run = 0u64
+            continue
+        }
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            blank_run += 1u64
+            if blank_run <= 1u64 && !lines.is_empty() {
+                lines.push("")
+            }
+        } else {
+            blank_run = 0u64
+            lines.push(trim_start_spaces(line))
+        }
+    }
+
+    while !lines.is_empty() && lines[lines.len() - 1u64].is_empty() {
+        try {
+            let _ = lines.pop()?
+        } catch {
+            std.NotFound { .. } => break
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Line scanning, fences, headings, classification
+// ---------------------------------------------------------------------------
+
+struct LineSpan {
+    line_no: u64
+    text: str
+    byte_start: u64
+    byte_end: u64
+}
+
+priv fn collect_line_spans(text: str) -> Vec<LineSpan> {
+    let spans: Vec<LineSpan> = []
+    let at: u64 = 0u64
+    let n = text.len()
+    let line_no: u64 = 1u64
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let stripped = trim_end_crlf(text[start..end].clone())
+        spans.push(LineSpan {
+            line_no: line_no
+            text: move stripped
+            byte_start: start
+            byte_end: start + trim_end_crlf(text[start..end].clone()).len()
+        })
+        line_no += 1u64
+    }
+    spans
+}
+
+priv fn strip_up_to_3_spaces(line: str) -> str {
+    let spaces: u64 = 0u64
+    let n = line.len()
+    while spaces < n && spaces < 3u64 && line.byte(spaces) == 32u8 {
+        spaces += 1u64
+    }
+    line[spaces..n].clone()
+}
+
+priv fn parse_opening_fence(line: str) -> Option<(u8, u64)> {
+    let trimmed = strip_up_to_3_spaces(line)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let first = trimmed.byte(0u64)
+    if first != 96u8 && first != 126u8 {
+        return .None
+    }
+    let count = count_leading_byte(trimmed, first)
+    if count < 3u64 {
+        return .None
+    }
+    let rest: view str = trimmed[count..trimmed.len()]
+    if first == 96u8 && rest.contains("`") {
+        return .None
+    }
+    .Some((first, count))
+}
+
+priv fn is_closing_fence(line: str, open_char: u8, open_len: u64) -> bool {
+    let trimmed = strip_up_to_3_spaces(line)
+    let count = count_leading_byte(trimmed, open_char)
+    if count < open_len {
+        return false
+    }
+    let rest = trimmed[count..trimmed.len()].clone()
+    rest.trim().is_empty()
+}
+
+priv fn parse_atx_heading(line: str) -> Option<(u8, str)> {
+    let trimmed = strip_up_to_3_spaces(line)
+    let level = count_leading_byte(trimmed, 35u8)
+    if level < 1u64 || level > 6u64 {
+        return .None
+    }
+    let after = trimmed[level..trimmed.len()].clone()
+    if !after.is_empty() && !after.starts_with(" ") && !after.starts_with("\t") {
+        return .None
+    }
+    let title = after.trim()
+    if title.ends_with("#") {
+        let candidate = trim_end_char(title, 35u8)
+        if candidate.is_empty() || candidate.ends_with(" ") || candidate.ends_with("\t") {
+            title = candidate.trim()
+        }
+    }
+    if title.is_empty() {
+        return .None
+    }
+    .Some((level.to_u8(), title))
+}
+
+priv fn is_boilerplate_heading(heading: str) -> bool {
+    let norm = std.text.ascii_lower_str(heading.trim())
+    norm == "trait implementations"
+        || norm == "auto trait implementations"
+        || norm == "blanket implementations"
+        || norm == "references"
+        || norm == "bibliography"
+        || norm == "footnotes"
+        || norm == "see also"
+        || norm == "external links"
+}
+
+priv fn classify_doc(text: str, kind_hint: Option<str>) -> DocKind {
+    if kind_hint is .Some(hint) {
+        let h = std.text.ascii_lower_str(hint)
+        if h.contains("json") { return .Json }
+        if h.contains("diff") || h.contains("patch") { return .Diff }
+        if h.contains("csv") || h.contains("tsv") || h.contains("table") { return .Table }
+        if h.contains("markdown") || h.contains("md") || h.contains("html") { return .Markdown }
+        if h.contains("build") || h.contains("log") { return .BuildLog }
+        if h.contains("code") || h.contains("rust") || h.contains("typescript")
+            || h.contains("javascript") || h.contains("python") {
+            return .Code
+        }
+    }
+
+    let trimmed = text.trim()
+    if trimmed.starts_with("{") || trimmed.starts_with("[") {
+        let is_valid_json = try {
+            let _ = std.json.Value.parse(trimmed)?
+            true
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if is_valid_json {
+            return .Json
+        }
+    }
+
+    let heading_lines: u64 = 0u64
+    let diff_markers: u64 = 0u64
+    let table_lines: u64 = 0u64
+    let log_lines: u64 = 0u64
+    let code_lines: u64 = 0u64
+    let sampled: u64 = 0u64
+    let line_idx: u64 = 0u64
+
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n && line_idx < 120u64 {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        line_idx += 1u64
+        let t = text[start..end].trim()
+        if t.is_empty() {
+            continue
+        }
+        sampled += 1u64
+        if parse_atx_heading(t) is .Some(_) {
+            heading_lines += 1u64
+        }
+        if t.starts_with("diff --git ") || t.starts_with("--- a/")
+            || t.starts_with("+++ b/") || t.starts_with("@@ ") {
+            diff_markers += 1u64
+        }
+        if (t.starts_with("|") && t.ends_with("|") && count_byte(t, 124u8) >= 2u64)
+            || count_byte(t, 9u8) >= 2u64 {
+            table_lines += 1u64
+        }
+        if t.starts_with("Compiling ") || t.starts_with("error[E")
+            || t.starts_with("warning:")
+            || (t.starts_with("test ") && t.ends_with("... ok"))
+            || t.contains("FAILED") {
+            log_lines += 1u64
+        }
+        if t.starts_with("pub fn ") || t.starts_with("fn ")
+            || t.starts_with("impl ") || t.starts_with("import ")
+            || t.starts_with("export ") || t.starts_with("def ")
+            || t.starts_with("class ") {
+            code_lines += 1u64
+        }
+    }
+
+    if diff_markers >= 2u64 { return .Diff }
+    if heading_lines >= 1u64 { return .Markdown }
+    if sampled > 0u64 && table_lines * 3u64 >= sampled { return .Table }
+    if log_lines >= 2u64 { return .BuildLog }
+    if code_lines >= 2u64 { return .Code }
+    .Flat
+}
+
+priv fn first_preview_line(spans: Vec<LineSpan>, start: u64, end: u64, skip_first_heading: bool) -> str {
+    let i = start
+    if skip_first_heading {
+        i += 1u64
+    }
+    while i < end && i < spans.len() {
+        let t = spans[i].text.trim()
+        let is_heading = match parse_atx_heading(t) {
+            .Some(_) => true
+            .None => false
+        }
+        if !t.is_empty() && !t.starts_with("```") && !t.starts_with("~~~")
+            && t != "---" && !is_heading {
+            return slice_utf8_prefix(t, 140u64).trim()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn chunk_has_code(spans: Vec<LineSpan>, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end && i < spans.len() {
+        if parse_opening_fence(spans[i].text) is .Some(_) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+struct HeadingEntry {
+    span_idx: u64
+    level: u8
+    title: str
+}
+
+struct StackEntry {
+    level: u8
+    title: str
+}
+
+/// Classify `text` and build a deterministic heading/breadcrumb + BM25 sub-chunk index.
+pub fn CachedStructure.build(text: str, kind_hint: Option<str>) -> CachedStructure {
+    let kind = classify_doc(text, kind_hint)
+    let spans = collect_line_spans(text)
+    if spans.is_empty() {
+        return CachedStructure {
+            version: CACHED_STRUCTURE_VERSION
+            text_len: text.len()
+            kind: kind
+            chunks: []
+            sub_chunks: []
+        }
+    }
+
+    let heading_indices: Vec<HeadingEntry> = []
+    let in_fence = false
+    let fence_char: u8 = 0u8
+    let fence_len: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < spans.len() {
+        let line_text = spans[idx].text
+        if in_fence {
+            if is_closing_fence(line_text, fence_char, fence_len) {
+                in_fence = false
+            }
+            idx += 1u64
+            continue
+        }
+        if parse_opening_fence(line_text) is .Some((fc, fl)) {
+            in_fence = true
+            fence_char = fc
+            fence_len = fl
+            idx += 1u64
+            continue
+        }
+        if parse_atx_heading(line_text) is .Some((level, title)) {
+            heading_indices.push(HeadingEntry {
+                span_idx: idx
+                level: level
+                title: move title
+            })
+        }
+        idx += 1u64
+    }
+
+    let chunks: Vec<DigestChunk> = []
+    if heading_indices.is_empty() {
+        let total_lines = spans.len()
+        let block_lines: u64 = 40u64
+        let start: u64 = 0u64
+        while start < total_lines {
+            let end = start + block_lines
+            if end > total_lines {
+                end = total_lines
+            }
+            let first = spans[start]
+            let last = spans[end - 1u64]
+            let label = if total_lines <= block_lines {
+                "Document"
+            } else {
+                let lb = std.bytes.Bytes.new()
+                lb.push_str("Lines ")
+                lb.push_u64(first.line_no)
+                lb.push_byte(45u8)
+                lb.push_u64(last.line_no)
+                bytes_to_str_lossy(move lb)
+            }
+            chunks.push(DigestChunk {
+                start_line: first.line_no
+                end_line: last.line_no
+                level: 0u8
+                heading: label.clone()
+                breadcrumb: move label
+                preview: first_preview_line(spans, start, end, false)
+                is_boilerplate: false
+                has_code: chunk_has_code(spans, start, end)
+                byte_start: first.byte_start
+                byte_end: last.byte_end
+            })
+            start = end
+        }
+    } else {
+        let first_h_idx = heading_indices[0u64].span_idx
+        if first_h_idx > 0u64 {
+            let has_non_empty = false
+            let k: u64 = 0u64
+            while k < first_h_idx {
+                if !spans[k].text.trim().is_empty() {
+                    has_non_empty = true
+                    break
+                }
+                k += 1u64
+            }
+            if has_non_empty {
+                let first = spans[0u64]
+                let last = spans[first_h_idx - 1u64]
+                chunks.push(DigestChunk {
+                    start_line: first.line_no
+                    end_line: last.line_no
+                    level: 0u8
+                    heading: "Introduction"
+                    breadcrumb: "Introduction"
+                    preview: first_preview_line(spans, 0u64, first_h_idx, false)
+                    is_boilerplate: false
+                    has_code: chunk_has_code(spans, 0u64, first_h_idx)
+                    byte_start: first.byte_start
+                    byte_end: last.byte_end
+                })
+            }
+        }
+
+        let stack: Vec<StackEntry> = []
+        let pos: u64 = 0u64
+        while pos < heading_indices.len() {
+            let entry = heading_indices[pos]
+            let start_idx = entry.span_idx
+            let level = entry.level
+            let title = entry.title.clone()
+            while !stack.is_empty() && stack[stack.len() - 1u64].level >= level {
+                try {
+                    let _ = stack.pop()?
+                } catch {
+                    std.NotFound { .. } => break
+                }
+            }
+            stack.push(StackEntry { level: level, title: title.clone() })
+
+            let bc_parts: Vec<str> = []
+            let boilerplate = is_boilerplate_heading(title)
+            let si: u64 = 0u64
+            while si < stack.len() {
+                bc_parts.push(stack[si].title.clone())
+                if is_boilerplate_heading(stack[si].title) {
+                    boilerplate = true
+                }
+                si += 1u64
+            }
+            let breadcrumb = std.text.join(bc_parts, " > ")
+
+            let end_idx = if pos + 1u64 < heading_indices.len() {
+                heading_indices[pos + 1u64].span_idx
+            } else {
+                spans.len()
+            }
+            let first = spans[start_idx]
+            let last = spans[end_idx - 1u64]
+            chunks.push(DigestChunk {
+                start_line: first.line_no
+                end_line: last.line_no
+                level: level
+                heading: move title
+                breadcrumb: move breadcrumb
+                preview: first_preview_line(spans, start_idx, end_idx, true)
+                is_boilerplate: boilerplate
+                has_code: chunk_has_code(spans, start_idx, end_idx)
+                byte_start: first.byte_start
+                byte_end: last.byte_end
+            })
+            pos += 1u64
+        }
+    }
+
+    let sub_chunks = build_sub_chunks(spans, chunks)
+    CachedStructure {
+        version: CACHED_STRUCTURE_VERSION
+        text_len: text.len()
+        kind: kind
+        chunks: move chunks
+        sub_chunks: move sub_chunks
+    }
+}
+
+/// Validate that this cached structure strictly matches `text` without trapping on corrupt sidecars.
+pub fn CachedStructure.applies_to(s: CachedStructure, text: str) -> bool {
+    if s.version != CACHED_STRUCTURE_VERSION || s.text_len != text.len() {
+        return false
+    }
+    validate_chunk_list(s.chunks, text) && validate_chunk_list(s.sub_chunks, text)
+}
+
+priv fn validate_chunk_list(chunks: Vec<DigestChunk>, text: str) -> bool {
+    let prev_end: u64 = 0u64
+    let prev_start_line: u64 = 0u64
+    let tlen = text.len()
+    let i: u64 = 0u64
+    while i < chunks.len() {
+        let c = chunks[i]
+        if c.start_line == 0u64 || c.start_line > c.end_line {
+            return false
+        }
+        if c.byte_start > c.byte_end || c.byte_end > tlen {
+            return false
+        }
+        if !text.is_char_boundary(c.byte_start) || !text.is_char_boundary(c.byte_end) {
+            return false
+        }
+        if c.byte_start < prev_end || c.start_line < prev_start_line {
+            return false
+        }
+        prev_end = c.byte_end
+        prev_start_line = c.start_line
+        i += 1u64
+    }
+    true
+}
+
+priv fn build_sub_chunks(spans: Vec<LineSpan>, chunks: Vec<DigestChunk>) -> Vec<DigestChunk> {
+    let out: Vec<DigestChunk> = []
+    let i: u64 = 0u64
+    while i < chunks.len() {
+        let chunk = chunks[i]
+        let len = if chunk.byte_end > chunk.byte_start {
+            chunk.byte_end - chunk.byte_start
+        } else {
+            0u64
+        }
+        if len <= SUB_CHUNK_TARGET_BYTES {
+            out.push(chunk.clone())
+            i += 1u64
+            continue
+        }
+        let s_idx = if chunk.start_line > 0u64 { chunk.start_line - 1u64 } else { 0u64 }
+        let e_idx = chunk.end_line
+        if e_idx > spans.len() {
+            e_idx = spans.len()
+        }
+        if s_idx >= e_idx {
+            out.push(chunk.clone())
+            i += 1u64
+            continue
+        }
+
+        let cursor = s_idx
+        while cursor < e_idx {
+            let first = spans[cursor]
+            let end_pos = cursor
+            while end_pos + 1u64 < e_idx {
+                let cand_end = spans[end_pos + 1u64].byte_end
+                let span_len = if cand_end > first.byte_start {
+                    cand_end - first.byte_start
+                } else {
+                    0u64
+                }
+                if span_len > SUB_CHUNK_TARGET_BYTES {
+                    break
+                }
+                end_pos += 1u64
+            }
+            let last = spans[end_pos]
+            out.push(DigestChunk {
+                start_line: first.line_no
+                end_line: last.line_no
+                level: chunk.level
+                heading: chunk.heading.clone()
+                breadcrumb: chunk.breadcrumb.clone()
+                preview: first_preview_line(spans, cursor, end_pos + 1u64, cursor == s_idx && chunk.level > 0u8)
+                is_boilerplate: chunk.is_boilerplate
+                has_code: chunk_has_code(spans, cursor, end_pos + 1u64)
+                byte_start: first.byte_start
+                byte_end: last.byte_end
+            })
+            cursor = end_pos + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Fence-safe truncation
+// ---------------------------------------------------------------------------
+
+/// Truncate `text` to at most `max_bytes` UTF-8 bytes while closing any open CommonMark
+/// triple-backtick or tilde code fence inside the remaining budget.
+pub fn truncate_fence_safe(text: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 {
+        return ""
+    }
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+
+    let slice = slice_utf8_owned(text, max_bytes)
+    if rfind_byte(slice, 10u8) is .Some(nl) {
+        if nl > max_bytes / 2u64 {
+            slice = slice[0u64..nl].clone()
+        }
+    }
+
+    let (has_open, f_char, f_len) = active_fence_at_end(slice)
+    if !has_open {
+        return trim_end_cr(slice)
+    }
+
+    let close_buf = std.bytes.Bytes.new()
+    close_buf.push_byte(10u8)
+    close_buf.push_str(repeat_byte(f_char, f_len))
+    let closing = bytes_to_str_lossy(move close_buf)
+    if max_bytes <= closing.len() {
+        return slice_utf8_owned(text, max_bytes)
+    }
+
+    let avail = max_bytes - closing.len()
+    let body = slice_utf8_owned(text, avail)
+    if rfind_byte(body, 10u8) is .Some(nl) {
+        if nl > avail / 2u64 {
+            body = body[0u64..nl].clone()
+        }
+    }
+    body = trim_end_crlf(body)
+
+    let (has_open2, c2, l2) = active_fence_at_end(body)
+    if has_open2 {
+        let cb2 = std.bytes.Bytes.new()
+        cb2.push_byte(10u8)
+        cb2.push_str(repeat_byte(c2, l2))
+        let close2 = bytes_to_str_lossy(move cb2)
+        if body.len() + close2.len() <= max_bytes {
+            let out = std.bytes.Bytes.with_capacity(body.len() + close2.len())
+            out.push_str(body)
+            out.push_str(close2)
+            return bytes_to_str_lossy(move out)
+        }
+        let avail2 = if max_bytes > close2.len() { max_bytes - close2.len() } else { 0u64 }
+        let body2 = trim_end_crlf(slice_utf8_owned(body, avail2))
+        let (still_open, _, _) = active_fence_at_end(body2)
+        if still_open {
+            let out2 = std.bytes.Bytes.with_capacity(body2.len() + close2.len())
+            out2.push_str(body2)
+            out2.push_str(close2)
+            return bytes_to_str_lossy(move out2)
+        }
+        return body2.clone()
+    }
+
+    body.clone()
+}
+
+priv fn active_fence_at_end(text: str) -> (bool, u8, u64) {
+    let in_fence = false
+    let f_char: u8 = 0u8
+    let f_len: u64 = 0u64
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line = trim_end_crlf(text[start..end].clone())
+        if in_fence {
+            if is_closing_fence(line, f_char, f_len) {
+                in_fence = false
+            }
+        } else if parse_opening_fence(line) is .Some((fc, fl)) {
+            in_fence = true
+            f_char = fc
+            f_len = fl
+        }
+    }
+    (in_fence, f_char, f_len)
+}
+
+// ---------------------------------------------------------------------------
+// Structural map (JSON schema + heading outline)
+// ---------------------------------------------------------------------------
+
+/// Render a compact structural outline (JSON schema summary or line-numbered heading map)
+/// strictly within `max_bytes`.
+pub fn render_structural_map(text: str, structure: CachedStructure, max_bytes: u64) -> str {
+    if max_bytes == 0u64 {
+        return ""
+    }
+    if structure.kind == .Json {
+        let parsed_opt: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(text.trim())?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if parsed_opt is .Some(val) {
+            let rendered = render_json_schema(val)
+            return truncate_fence_safe(rendered, max_bytes)
+        }
+    }
+    if structure.chunks.is_empty() {
+        return truncate_fence_safe(text, max_bytes)
+    }
+
+    let primary: Vec<str> = []
+    let boilerplate: Vec<str> = []
+    let i: u64 = 0u64
+    while i < structure.chunks.len() {
+        let chunk = structure.chunks[i]
+        let lb = std.bytes.Bytes.new()
+        lb.push_byte(76u8)
+        lb.push_u64(chunk.start_line)
+        lb.push_byte(45u8)
+        lb.push_u64(chunk.end_line)
+        lb.push_str(" [")
+        if chunk.level > 0u8 {
+            lb.push_str(repeat_byte(35u8, chunk.level.to_u64()))
+            lb.push_byte(32u8)
+        }
+        lb.push_str(chunk.heading)
+        lb.push_byte(93u8)
+        if !chunk.preview.is_empty() {
+            lb.push_str(" — ")
+            lb.push_str(chunk.preview)
+        }
+        let line = bytes_to_str_lossy(move lb)
+        if chunk.is_boilerplate {
+            boilerplate.push(move line)
+        } else {
+            primary.push(move line)
+        }
+        i += 1u64
+    }
+
+    let out = std.bytes.Bytes.new()
+    let pi: u64 = 0u64
+    while pi < primary.len() {
+        let line = primary[pi]
+        let sep = if out.is_empty() { 0u64 } else { 1u64 }
+        if !out.is_empty() && out.len() + sep + line.len() > max_bytes {
+            return bytes_to_str_lossy(move out)
+        }
+        if out.is_empty() && line.len() > max_bytes {
+            return truncate_fence_safe(line, max_bytes)
+        }
+        if !out.is_empty() {
+            out.push_byte(10u8)
+        }
+        out.push_str(line)
+        pi += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < boilerplate.len() {
+        let line = boilerplate[bi]
+        let sep = if out.is_empty() { 0u64 } else { 1u64 }
+        if !out.is_empty() && out.len() + sep + line.len() > max_bytes {
+            break
+        }
+        if out.is_empty() && line.len() > max_bytes {
+            return truncate_fence_safe(line, max_bytes)
+        }
+        if !out.is_empty() {
+            out.push_byte(10u8)
+        }
+        out.push_str(line)
+        bi += 1u64
+    }
+    bytes_to_str_lossy(move out)
+}
+
+priv fn render_json_schema(val: std.json.Value) -> str {
+    let out: Vec<str> = []
+    match val {
+        .Object { keys, values } => {
+            let hb = std.bytes.Bytes.new()
+            hb.push_str("JSON Object (")
+            hb.push_u64(keys.len())
+            hb.push_str(" top-level keys):")
+            out.push(bytes_to_str_lossy(move hb))
+
+            let limit = keys.len()
+            if limit > 40u64 {
+                limit = 40u64
+            }
+            let i: u64 = 0u64
+            while i < limit {
+                let rb = std.bytes.Bytes.new()
+                rb.push_str("- ")
+                rb.push_str(keys[i])
+                rb.push_str(": ")
+                rb.push_str(summarize_json_value(values[i]))
+                out.push(bytes_to_str_lossy(move rb))
+                i += 1u64
+            }
+            if keys.len() > 40u64 {
+                let mb = std.bytes.Bytes.new()
+                mb.push_str("... (+")
+                mb.push_u64(keys.len() - 40u64)
+                mb.push_str(" more keys)")
+                out.push(bytes_to_str_lossy(move mb))
+            }
+        }
+        .List { items } => {
+            let hb = std.bytes.Bytes.new()
+            hb.push_str("JSON Array (")
+            hb.push_u64(items.len())
+            hb.push_str(" items):")
+            out.push(bytes_to_str_lossy(move hb))
+
+            if items.len() > 0u64 {
+                let sb = std.bytes.Bytes.new()
+                sb.push_str("Item schema: ")
+                sb.push_str(summarize_json_value(items[0u64]))
+                out.push(bytes_to_str_lossy(move sb))
+            }
+            let limit = items.len()
+            if limit > 5u64 {
+                limit = 5u64
+            }
+            let i: u64 = 0u64
+            while i < limit {
+                let sample = items[i].encode()
+                let rb = std.bytes.Bytes.new()
+                rb.push_str("  [")
+                rb.push_u64(i)
+                rb.push_str("] ")
+                rb.push_str(slice_utf8_prefix(sample, 180u64))
+                out.push(bytes_to_str_lossy(move rb))
+                i += 1u64
+            }
+        }
+        other => {
+            let rb = std.bytes.Bytes.new()
+            rb.push_str("JSON Value: ")
+            rb.push_str(summarize_json_value(other))
+            out.push(bytes_to_str_lossy(move rb))
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn summarize_json_value(val: std.json.Value) -> str {
+    match val {
+        .Null => "null"
+        .Bool { value } => {
+            if value { "bool (true)" } else { "bool (false)" }
+        }
+        .Number { value } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("number (")
+            b.push_str(val.encode())
+            b.push_byte(41u8)
+            bytes_to_str_lossy(move b)
+        }
+        .Str { value } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("string (")
+            b.push_u64(char_count(value))
+            b.push_str(" chars): \"")
+            b.push_str(slice_utf8_prefix(value, 60u64))
+            b.push_byte(34u8)
+            bytes_to_str_lossy(move b)
+        }
+        .List { items } => {
+            let elem = if items.len() == 0u64 {
+                "empty"
+            } else {
+                json_type_tag(items[0u64])
+            }
+            let b = std.bytes.Bytes.new()
+            b.push_str("array<")
+            b.push_str(elem)
+            b.push_str(">[")
+            b.push_u64(items.len())
+            b.push_byte(93u8)
+            bytes_to_str_lossy(move b)
+        }
+        .Object { keys, values } => {
+            let kp: Vec<str> = []
+            let limit = keys.len()
+            if limit > 8u64 {
+                limit = 8u64
+            }
+            let i: u64 = 0u64
+            while i < limit {
+                kp.push(keys[i].clone())
+                i += 1u64
+            }
+            let b = std.bytes.Bytes.new()
+            b.push_str("object(")
+            b.push_u64(keys.len())
+            b.push_str(" keys: ")
+            b.push_str(std.text.join(kp, ", "))
+            if keys.len() > 8u64 {
+                b.push_str(", …")
+            }
+            b.push_byte(41u8)
+            bytes_to_str_lossy(move b)
+        }
+    }
+}
+
+priv fn json_type_tag(val: std.json.Value) -> str {
+    match val {
+        .Null => "null"
+        .Bool { value } => "bool"
+        .Number { value } => "number"
+        .Str { value } => "string"
+        .List { items } => "array"
+        .Object { keys, values } => "object"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BM25 Passage Retrieval
+// ---------------------------------------------------------------------------
+
+struct ScoredChunk {
+    idx: u64
+    score: f64
+}
+
+priv fn tokenize_bm25(input: str) -> Vec<str> {
+    let long_toks: Vec<str> = []
+    let all_toks: Vec<str> = []
+    let i: u64 = 0u64
+    let n = input.len()
+    while i < n {
+        while i < n {
+            let dec = std.text.decode_char(input, i)
+            if std.text.is_alphanumeric(dec.c) || input.byte(i) == 95u8 {
+                break
+            }
+            i += dec.len
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n {
+            let dec = std.text.decode_char(input, i)
+            if std.text.is_alphanumeric(dec.c) || input.byte(i) == 95u8 {
+                i += dec.len
+            } else {
+                break
+            }
+        }
+        let tok = std.text.ascii_lower_str(input[start..i].trim())
+        if !tok.is_empty() {
+            if tok.len() >= 2u64 {
+                long_toks.push(tok.clone())
+            }
+            all_toks.push(move tok)
+        }
+    }
+    if !long_toks.is_empty() {
+        move long_toks
+    } else {
+        move all_toks
+    }
+}
+
+/// Score `structure.sub_chunks` against `query` using Okapi BM25 (`k1=1.5, b=0.75`) with
+/// heading/breadcrumb boost, returning the highest-scoring passages within `max_bytes`.
+pub fn query_bm25(text: str, structure: CachedStructure, query: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 {
+        return ""
+    }
+    let query_tokens = tokenize_bm25(query)
+    if query_tokens.is_empty() {
+        let mb = std.bytes.Bytes.new()
+        mb.push_str("Empty query: ")
+        mb.push_str(query)
+        let msg = bytes_to_str_lossy(move mb)
+        return slice_utf8_owned(msg, max_bytes)
+    }
+
+    let pool = if !structure.sub_chunks.is_empty() {
+        structure.sub_chunks
+    } else {
+        structure.chunks
+    }
+    if pool.is_empty() || !CachedStructure.applies_to(structure, text) {
+        return truncate_fence_safe(text, max_bytes)
+    }
+
+    let unique_q: Vec<str> = []
+    let seen_q: Set<str> = Set.new()
+    let qi: u64 = 0u64
+    while qi < query_tokens.len() {
+        let qt = query_tokens[qi]
+        if seen_q.insert(qt.clone()) {
+            unique_q.push(qt.clone())
+        }
+        qi += 1u64
+    }
+
+    let doc_count = pool.len().to_f64()
+    let doc_tf: Vec<Map<str, u64>> = []
+    let doc_lens: Vec<u64> = []
+    let total_len: u64 = 0u64
+    let df: Map<str, u64> = Map.new()
+
+    let ci: u64 = 0u64
+    while ci < pool.len() {
+        let chunk = pool[ci]
+        let body = text[chunk.byte_start..chunk.byte_end].clone()
+        let body_tokens = tokenize_bm25(body)
+        let heading_tokens = tokenize_bm25(chunk.breadcrumb)
+        let tf: Map<str, u64> = Map.new()
+
+        let bi: u64 = 0u64
+        while bi < body_tokens.len() {
+            let tok = body_tokens[bi]
+            let prev: u64 = match tf.get_view_str(tok) {
+                .Some(v) => v
+                .None => 0u64
+            }
+            tf.insert(tok.clone(), prev + 1u64)
+            bi += 1u64
+        }
+        let hi: u64 = 0u64
+        while hi < heading_tokens.len() {
+            let tok = heading_tokens[hi]
+            let prev: u64 = match tf.get_view_str(tok) {
+                .Some(v) => v
+                .None => 0u64
+            }
+            tf.insert(tok.clone(), prev + 3u64)
+            hi += 1u64
+        }
+
+        let uqi: u64 = 0u64
+        while uqi < unique_q.len() {
+            let qt = unique_q[uqi]
+            if tf.contains(qt) {
+                let prev_df: u64 = match df.get_view_str(qt) {
+                    .Some(v) => v
+                    .None => 0u64
+                }
+                df.insert(qt.clone(), prev_df + 1u64)
+            }
+            uqi += 1u64
+        }
+
+        let dlen = if body_tokens.len() > 0u64 { body_tokens.len() } else { 1u64 }
+        total_len += dlen
+        doc_lens.push(dlen)
+        doc_tf.push(move tf)
+        ci += 1u64
+    }
+
+    let avgdl = total_len.to_f64() / doc_count
+    if avgdl < 1.0 {
+        avgdl = 1.0
+    }
+
+    let scored: Vec<ScoredChunk> = []
+    let si: u64 = 0u64
+    while si < pool.len() {
+        let dl = doc_lens[si].to_f64()
+        let tf_map = doc_tf[si]
+        let score = 0.0
+        let uqi: u64 = 0u64
+        while uqi < unique_q.len() {
+            let qt = unique_q[uqi]
+            let tf_val: f64 = match tf_map.get_view_str(qt) {
+                .Some(v) => v.to_f64()
+                .None => 0.0
+            }
+            if tf_val == 0.0 {
+                uqi += 1u64
+                continue
+            }
+            let n_qi: f64 = match df.get_view_str(qt) {
+                .Some(v) => v.to_f64()
+                .None => 0.0
+            }
+            let idf = std.f64.ln(((doc_count - n_qi + 0.5) / (n_qi + 0.5)) + 1.0)
+            let denom = tf_val + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl))
+            let norm = (tf_val * (BM25_K1 + 1.0)) / denom
+            score = score + idf * norm
+            uqi += 1u64
+        }
+        if score > 0.0 {
+            if pool[si].is_boilerplate {
+                score = score * 0.65
+            }
+            scored.push(ScoredChunk { idx: si, score: score })
+        }
+        si += 1u64
+    }
+
+    if scored.is_empty() {
+        let mb = std.bytes.Bytes.new()
+        mb.push_str("No passages matched query: ")
+        mb.push_str(query)
+        let msg = bytes_to_str_lossy(move mb)
+        return slice_utf8_owned(msg, max_bytes)
+    }
+
+    scored.sort_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else if a.idx < b.idx {
+            .Less
+        } else if a.idx > b.idx {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < scored.len() {
+        let chunk = pool[scored[k].idx]
+        let snippet = text[chunk.byte_start..chunk.byte_end].trim()
+        let eb = std.bytes.Bytes.new()
+        eb.push_str("[L")
+        eb.push_u64(chunk.start_line)
+        eb.push_byte(45u8)
+        eb.push_u64(chunk.end_line)
+        eb.push_str("] ")
+        eb.push_str(chunk.breadcrumb)
+        eb.push_byte(10u8)
+        eb.push_str(snippet)
+        let entry = bytes_to_str_lossy(move eb)
+
+        let sep_len = if out.is_empty() { 0u64 } else { 2u64 }
+        if !out.is_empty() && out.len() + sep_len >= max_bytes {
+            break
+        }
+        if out.len() + sep_len + entry.len() <= max_bytes {
+            if !out.is_empty() {
+                out.push_str("\n\n")
+            }
+            out.push_str(entry)
+        } else {
+            let remaining = max_bytes - out.len() - sep_len
+            if remaining >= 80u64 || out.is_empty() {
+                if !out.is_empty() {
+                    out.push_str("\n\n")
+                }
+                out.push_str(truncate_fence_safe(entry, remaining))
+            }
+            break
+        }
+        k += 1u64
+    }
+    bytes_to_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Section Extraction, Regex Search, and Line Slicing
+// ---------------------------------------------------------------------------
+
+/// Extract a full logical section matching `section_query` (case-insensitive exact -> prefix -> substring)
+/// within `max_bytes` using fence-safe truncation.
+pub fn extract_section(
+    text: str
+    structure: CachedStructure
+    section_query: str
+    max_bytes: u64
+) -> str {
+    if max_bytes == 0u64 {
+        return ""
+    }
+    let needle = std.text.ascii_lower_str(section_query.trim())
+    if needle.is_empty() {
+        return slice_utf8_owned("Section query must not be empty", max_bytes)
+    }
+    if structure.chunks.is_empty() || !CachedStructure.applies_to(structure, text) {
+        return truncate_fence_safe(text, max_bytes)
+    }
+
+    let chunks = structure.chunks
+    let found_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < chunks.len() {
+        if std.text.ascii_lower_str(chunks[i].heading) == needle {
+            found_idx = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    if found_idx is .None {
+        i = 0u64
+        while i < chunks.len() {
+            if std.text.ascii_lower_str(chunks[i].breadcrumb) == needle {
+                found_idx = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+    }
+    if found_idx is .None {
+        i = 0u64
+        while i < chunks.len() {
+            if std.text.ascii_lower_str(chunks[i].heading).starts_with(needle) {
+                found_idx = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+    }
+    if found_idx is .None {
+        i = 0u64
+        while i < chunks.len() {
+            if ascii_lower_contains(chunks[i].heading, needle)
+                || ascii_lower_contains(chunks[i].breadcrumb, needle) {
+                found_idx = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+    }
+
+    let start_idx = match found_idx {
+        .Some(idx) => idx
+        .None => {
+            let mb = std.bytes.Bytes.new()
+            mb.push_str("Section not found: ")
+            mb.push_str(section_query)
+            let msg = bytes_to_str_lossy(move mb)
+            return slice_utf8_owned(msg, max_bytes)
+        }
+    }
+
+    let root = chunks[start_idx]
+    let end_idx = start_idx
+    if root.level > 0u8 {
+        while end_idx + 1u64 < chunks.len() && chunks[end_idx + 1u64].level > root.level {
+            end_idx += 1u64
+        }
+    }
+    let last = chunks[end_idx]
+    let body = text[root.byte_start..last.byte_end].clone()
+    let hb = std.bytes.Bytes.with_capacity(body.len() + root.breadcrumb.len() + 32u64)
+    hb.push_byte(76u8)
+    hb.push_u64(root.start_line)
+    hb.push_byte(45u8)
+    hb.push_u64(last.end_line)
+    hb.push_byte(32u8)
+    hb.push_str(root.breadcrumb)
+    hb.push_str("\n\n")
+    hb.push_str(body)
+    let combined = bytes_to_str_lossy(move hb)
+    truncate_fence_safe(combined, max_bytes)
+}
+
+/// Regex line search (with literal fallback for invalid regex patterns), annotating each match
+/// with `L<n>` and its enclosing heading breadcrumb, strictly bounded by `max_bytes`.
+pub fn find_matches(
+    text: str
+    structure: CachedStructure
+    pattern: str
+    max_bytes: u64
+) -> str {
+    if max_bytes == 0u64 {
+        return ""
+    }
+    let trimmed = pattern.trim()
+    if trimmed.is_empty() {
+        return slice_utf8_owned("Find pattern must not be empty", max_bytes)
+    }
+
+    let has_regex = false
+    let compiled_opt: Option<regex.Matcher> = try {
+        let m = regex.Matcher.compile(trimmed, .{})?
+        has_regex = true
+        .Some(move m)
+    } catch {
+        regex.Refused { .. } => {
+            let escaped = escape_regex_literal(trimmed)
+            try {
+                let m2 = regex.Matcher.compile(escaped, .{})?
+                has_regex = true
+                .Some(move m2)
+            } catch {
+                regex.Refused { .. } => .None
+            }
+        }
+    }
+    let fallback_lower = std.text.ascii_lower_str(trimmed)
+
+    let out = std.bytes.Bytes.new()
+    let match_count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = text.len()
+    let line_no: u64 = 0u64
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        line_no += 1u64
+        let line = trim_end_crlf(text[start..end].clone())
+
+        let matched = match compiled_opt {
+            .Some(m) => regex.is_match(m, line)
+            .None => ascii_lower_contains(line, fallback_lower)
+        }
+        if !matched {
+            continue
+        }
+        match_count += 1u64
+
+        let breadcrumb = ""
+        let ci: u64 = 0u64
+        while ci < structure.chunks.len() {
+            let c = structure.chunks[ci]
+            if line_no >= c.start_line && line_no <= c.end_line {
+                breadcrumb = c.breadcrumb.clone()
+                break
+            }
+            ci += 1u64
+        }
+
+        let rb = std.bytes.Bytes.new()
+        rb.push_byte(76u8)
+        rb.push_u64(line_no)
+        if !breadcrumb.is_empty() {
+            rb.push_str(" [")
+            rb.push_str(breadcrumb)
+            rb.push_str("]: ")
+        } else {
+            rb.push_str(": ")
+        }
+        rb.push_str(line)
+        let row = bytes_to_str_lossy(move rb)
+
+        let sep = if out.is_empty() { 0u64 } else { 1u64 }
+        if !out.is_empty() && out.len() + sep + row.len() > max_bytes {
+            break
+        }
+        if out.is_empty() && row.len() > max_bytes {
+            return slice_utf8_owned(row, max_bytes)
+        }
+        if !out.is_empty() {
+            out.push_byte(10u8)
+        }
+        out.push_str(row)
+    }
+
+    if match_count == 0u64 {
+        let mb = std.bytes.Bytes.new()
+        mb.push_str("No matches for pattern: ")
+        mb.push_str(pattern)
+        let msg = bytes_to_str_lossy(move mb)
+        return slice_utf8_owned(msg, max_bytes)
+    }
+    bytes_to_str_lossy(move out)
+}
+
+/// Slice 1-indexed inclusive lines (`"A-B"` or `"A"`) formatted as `L<n>: <line>` within `max_bytes`.
+pub fn slice_lines(text: str, range_spec: str, max_bytes: u64) -> Result<str, str> {
+    let trimmed = range_spec.trim()
+    if trimmed.is_empty() {
+        return .Err("lines specification cannot be empty")
+    }
+    let start: u64 = 0u64
+    let end: u64 = 0u64
+    match find_byte_from(trimmed, 0u64, 45u8) {
+        .Some(dash) => {
+            let a = trimmed[0u64..dash].trim()
+            let b = trimmed[dash + 1u64..trimmed.len()].trim()
+            start = try {
+                std.text.parse_u64(a)?
+            } catch {
+                std.Malformed { .. } => return .Err("invalid start line in '${range_spec}'")
+                std.Overflow { .. } => return .Err("invalid start line in '${range_spec}'")
+            }
+            end = try {
+                std.text.parse_u64(b)?
+            } catch {
+                std.Malformed { .. } => return .Err("invalid end line in '${range_spec}'")
+                std.Overflow { .. } => return .Err("invalid end line in '${range_spec}'")
+            }
+        }
+        .None => {
+            start = try {
+                std.text.parse_u64(trimmed)?
+            } catch {
+                std.Malformed { .. } => return .Err("invalid line number '${range_spec}'")
+                std.Overflow { .. } => return .Err("invalid line number '${range_spec}'")
+            }
+            end = start
+        }
+    }
+
+    if start == 0u64 || end < start {
+        return .Err("invalid 1-indexed line range '${range_spec}'")
+    }
+    if max_bytes == 0u64 {
+        return .Ok("")
+    }
+
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0u64
+    let n = text.len()
+    let line_no: u64 = 0u64
+    while at < n {
+        let s = at
+        let e = std.bytes.next_line(text, mut at)
+        line_no += 1u64
+        if line_no < start {
+            continue
+        }
+        if line_no > end {
+            break
+        }
+        let line = trim_end_crlf(text[s..e].clone())
+        let rb = std.bytes.Bytes.new()
+        rb.push_byte(76u8)
+        rb.push_u64(line_no)
+        rb.push_str(": ")
+        rb.push_str(line)
+        let row = bytes_to_str_lossy(move rb)
+
+        let sep = if out.is_empty() { 0u64 } else { 1u64 }
+        if !out.is_empty() && out.len() + sep + row.len() > max_bytes {
+            break
+        }
+        if out.is_empty() && row.len() > max_bytes {
+            return .Ok(slice_utf8_owned(row, max_bytes))
+        }
+        if !out.is_empty() {
+            out.push_byte(10u8)
+        }
+        out.push_str(row)
+    }
+
+    if out.is_empty() {
+        let mb = std.bytes.Bytes.new()
+        mb.push_str("No lines in range ")
+        mb.push_u64(start)
+        mb.push_byte(45u8)
+        mb.push_u64(end)
+        let msg = bytes_to_str_lossy(move mb)
+        return .Ok(slice_utf8_owned(msg, max_bytes))
+    }
+    .Ok(bytes_to_str_lossy(move out))
+}

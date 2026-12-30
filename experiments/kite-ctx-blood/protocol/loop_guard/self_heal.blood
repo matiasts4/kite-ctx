@@ -1,0 +1,92 @@
+namespace kite_ctx.protocol.loop_guard
+
+/// Number of consecutive ignored nudged rounds before suppression engages.
+pub const SELF_HEAL_WINDOW: u64 = 5u64
+
+/// Maximum suppression duration in milliseconds (10 minutes).
+pub const SELF_HEAL_SUPPRESS_CAP_MS: i64 = 600_000i64
+
+/// Current nudge-suppression status for a session.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SelfHealStatus {
+    Active
+    SuppressedNudge { since_ms: i64, ignored_streak: u64 }
+}
+
+/// Tracks consecutive ignored compression nudges and lifts suppression on fold progress or TTL.
+@derive(Eq, Show, std.Json)
+pub struct NudgeSelfHealTracker {
+    priv last_reduction_key: Option<str>
+    priv idle_streak: u64
+    priv suppressed_since_ms: Option<i64>
+}
+
+/// Create a new tracker in the active state.
+pub fn NudgeSelfHealTracker.new() -> NudgeSelfHealTracker {
+    NudgeSelfHealTracker {
+        last_reduction_key: .None
+        idle_streak: 0u64
+        suppressed_since_ms: .None
+    }
+}
+
+priv fn sat_sub_i64(a: i64, b: i64) -> i64 {
+    if b < 0i64 && a > std.i64.MAX + b {
+        return std.i64.MAX
+    }
+    if b > 0i64 && a < std.i64.MIN + b {
+        return std.i64.MIN
+    }
+    a - b
+}
+
+/// Evaluate one round, updating the ignored-nudge streak and suppression state.
+pub fn NudgeSelfHealTracker.evaluate_round(
+    mut tr: NudgeSelfHealTracker,
+    now_ms: i64,
+    reduction_key: str,
+    nudge_injected: bool
+) -> SelfHealStatus {
+    if tr.suppressed_since_ms is .Some(since) {
+        if sat_sub_i64(now_ms, since) >= SELF_HEAL_SUPPRESS_CAP_MS {
+            tr.suppressed_since_ms = .None
+            tr.idle_streak = 0u64
+        }
+    }
+
+    match tr.last_reduction_key {
+        .Some(prev) => {
+            if prev != reduction_key {
+                tr.last_reduction_key = .Some(reduction_key.clone())
+                tr.suppressed_since_ms = .None
+                tr.idle_streak = 0u64
+                return .Active
+            }
+        }
+        .None => {
+            tr.last_reduction_key = .Some(reduction_key.clone())
+        }
+    }
+
+    if tr.suppressed_since_ms is .Some(since) {
+        return .SuppressedNudge { since_ms: since, ignored_streak: tr.idle_streak }
+    }
+
+    if nudge_injected {
+        tr.idle_streak += 1u64
+        if tr.idle_streak >= SELF_HEAL_WINDOW {
+            tr.suppressed_since_ms = .Some(now_ms)
+            return .SuppressedNudge { since_ms: now_ms, ignored_streak: tr.idle_streak }
+        }
+    }
+
+    .Active
+}
+
+/// Return `true` if nudges are currently suppressed at `now_ms`.
+pub fn NudgeSelfHealTracker.is_nudge_suppressed(tr: NudgeSelfHealTracker, now_ms: i64) -> bool {
+    match tr.suppressed_since_ms {
+        .Some(since) => sat_sub_i64(now_ms, since) < SELF_HEAL_SUPPRESS_CAP_MS
+        .None => false
+    }
+}

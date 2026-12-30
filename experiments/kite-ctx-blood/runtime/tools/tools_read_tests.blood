@@ -1,0 +1,209 @@
+namespace kite_ctx.runtime.tools_read
+
+priv fn write_test_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, content)?
+}
+
+priv fn make_temp_workspace(prefix: str) -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix(prefix)?
+}
+
+test "batch_search_empty_and_over_limit" {
+    provide { std.sys.Host } {
+    let empty_req = BatchSearchRequest { queries: [] }
+    let empty_resp = execute_batch_search(empty_req)
+    std.test.assert_eq("empty count", empty_resp.query_count, 0u64)
+    assert empty_resp.text == "No queries provided."
+
+    let many: Vec<SearchQueryItem> = []
+    let i: u64 = 0u64
+    while i < 21u64 {
+        many.push(SearchQueryItem.simple("text", "needle"))
+        i += 1u64
+    }
+    let over_req = BatchSearchRequest { queries: move many }
+    let over_resp = execute_batch_search(over_req)
+    std.test.assert_eq("over limit count", over_resp.query_count, 21u64)
+    assert over_resp.text.contains("supports 1..=20")
+    }
+}
+
+test "batch_search_text_regex_glob_fuzzy" {
+    provide { std.sys.Host } {
+    let td = make_temp_workspace("kite-tools-bs-")?
+    defer std.r#test.TempDir.close(move td)?
+    let root = td.path().clone()
+    let src_dir = join_path(root, "src")
+    let nm_dir = join_path(root, "node_modules")
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.Fs.make_dir_all(nm_dir)?
+
+    write_test_file(
+        join_path(src_dir, "budget.rs"),
+        "pub fn compute_budget(x: usize) -> usize {\n    let bonus = 42;\n    x + bonus\n}\n",
+    )?
+    write_test_file(
+        join_path(src_dir, "helper.ts"),
+        "export function renderBudgetCard(n: number) {\n  return n * 2\n}\n",
+    )?
+    write_test_file(
+        join_path(nm_dir, "ignored.js"),
+        "compute_budget ignored\n",
+    )?
+
+    let q1 = SearchQueryItem.simple("text", "compute_budget")
+    let q2 = SearchQueryItem {
+        query_type: "text".clone()
+        pattern: "budget".clone()
+        case_sensitive: .Some(false)
+        output_mode: .Some("files_with_matches".clone())
+    }
+    let q3 = SearchQueryItem {
+        query_type: "regex".clone()
+        pattern: "bonus\\s*=\\s*\\d+".clone()
+        output_mode: .Some("count".clone())
+    }
+    let q4 = SearchQueryItem.simple("glob", "*.{rs,ts}")
+    let q5 = SearchQueryItem.simple("fuzzy", "bgt rs")
+
+    let queries: Vec<SearchQueryItem> = [move q1, move q2, move q3, move q4, move q5]
+    let req = BatchSearchRequest {
+        cwd: .Some(root)
+        queries: move queries
+    }
+    let resp = execute_batch_search(req)
+    std.test.assert_eq("query count", resp.query_count, 5u64)
+    assert resp.text.contains("src/budget.rs:1:pub fn compute_budget")
+    assert !resp.text.contains("node_modules/ignored.js")
+    assert resp.text.contains("src/helper.ts")
+    assert resp.text.contains("src/budget.rs:1")
+    assert resp.text.contains("src/budget.rs")
+    }
+}
+
+test "batch_search_context_and_budget_truncation" {
+    provide { std.sys.Host } {
+    let td = make_temp_workspace("kite-tools-ctx-")?
+    defer std.r#test.TempDir.close(move td)?
+    let root = td.path().clone()
+    let big = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 80u64 {
+        big.push_str("line_${i}_marker_payload_0123456789abcdefghijklmnopqrstuvwxyz\n")
+        i += 1u64
+    }
+    let body = std.bytes.Bytes.into_str(move big) catch {
+        Malformed => "".clone()
+    }
+    write_test_file(join_path(root, "big.txt"), body)?
+
+    let q_ctx = SearchQueryItem {
+        query_type: "text".clone()
+        pattern: "line_5_marker".clone()
+        context_lines: .Some(1u64)
+    }
+    let q_all = SearchQueryItem.simple("text", "marker_payload")
+    let req = BatchSearchRequest {
+        cwd: .Some(root)
+        queries: [move q_ctx, move q_all]
+        max_bytes: .Some(500u64)
+    }
+    let resp = execute_batch_search(req)
+    assert resp.delivered_bytes <= 500u64
+    assert resp.raw_bytes > resp.delivered_bytes
+    assert resp.text.contains("line_5_marker")
+    }
+}
+
+test "parse_line_range_spec_cases" {
+    let .Some(s1) = parse_line_range_spec("src/lib.rs:10-20,35") else {
+        std.test.fail_msg("expected valid spec")
+        return
+    }
+    std.test.assert_eq("s1 path", s1.path, "src/lib.rs")
+    std.test.assert_eq("s1 len", s1.ranges.len(), 2u64)
+    std.test.assert_eq("s1 r0 start", s1.ranges[0u64].0, 10u64)
+    std.test.assert_eq("s1 r0 end", s1.ranges[0u64].1, 20u64)
+    std.test.assert_eq("s1 r1 start", s1.ranges[1u64].0, 35u64)
+    std.test.assert_eq("s1 r1 end", s1.ranges[1u64].1, 35u64)
+
+    let .Some(s2) = parse_line_range_spec("C:\\repo\\main.rs:1-4") else {
+        std.test.fail_msg("expected windows path spec")
+        return
+    }
+    std.test.assert_eq("s2 path", s2.path, "C:\\repo\\main.rs")
+
+    assert parse_line_range_spec("") is .None
+    assert parse_line_range_spec("C:\\repo\\main.rs") is .None
+    assert parse_line_range_spec("a.rs:0-5") is .None
+    assert parse_line_range_spec("a.rs:10-5") is .None
+}
+
+test "execute_outline_and_read_slices_end_to_end" {
+    provide { std.sys.Host } {
+    let td = make_temp_workspace("kite-tools-ol-")?
+    defer std.r#test.TempDir.close(move td)?
+    let root = td.path().clone()
+    let sample = "pub struct Engine {\n    id: u64\n}\n\npub fn run_engine(e: Engine) -> u64 {\n    e.id + 1\n}\n"
+    write_test_file(join_path(root, "engine.rs"), sample)?
+
+    let ol_resp = execute_outline(OutlineRequest {
+        cwd: .Some(root.clone())
+        paths: ["engine.rs".clone(), "missing.rs".clone()]
+    })
+    std.test.assert_eq("outline files processed", ol_resp.files_processed, 1u64)
+    assert ol_resp.text.contains("L1: pub struct Engine")
+    assert ol_resp.text.contains("L5: pub fn run_engine")
+    assert ol_resp.text.contains("[error: failed to read file]")
+
+    let rs_resp = execute_read_slices(ReadSlicesRequest {
+        cwd: .Some(root)
+        outlines: .Some(["engine.rs".clone()])
+        line_ranges: .Some(["engine.rs:5-7".clone(), "bad:spec".clone()])
+    })
+    std.test.assert_eq("read slices files processed", rs_resp.files_processed, 1u64)
+    assert rs_resp.text.contains("e.id + 1")
+    assert rs_resp.text.contains("invalid line range spec")
+    }
+}
+
+test "graph_query_json_and_native_fallback" {
+    let rpc = build_graph_explore_rpc_json("/ws", "compute_budget", 99u64)
+    let .Ok(parsed_req) = parse_graph_explore_request_json(rpc) else {
+        std.test.fail_msg("expected valid GraphExploreRequest")
+        return
+    }
+    std.test.assert_eq("rpc query", parsed_req.query, "compute_budget")
+    std.test.assert_eq("rpc clamped limit", parsed_req.limit ?? 0u64, 50u64)
+
+    let ok_resp_json = "{\"text\":\"fn compute_budget()\",\"symbol_count\":1,\"edge_count\":0,\"cache_hit\":false,\"elapsed_ms\":3}"
+    let .Ok(parsed_resp) = parse_graph_explore_response_json(ok_resp_json) else {
+        std.test.fail_msg("expected valid GraphExploreResponse")
+        return
+    }
+    std.test.assert_eq("resp symbols", parsed_resp.symbol_count, 1u64)
+
+    let env_ok = "{\"ok\":true,\"result\":{\"text\":\"daemon graph hit\"}}"
+    std.test.assert_eq("daemon text", parse_daemon_graph_text(env_ok) ?? "", "daemon graph hit")
+    assert parse_daemon_graph_text("{\"ok\":false,\"result\":{\"text\":\"nope\"}}") is .None
+
+    provide { std.sys.Host } {
+    let td = make_temp_workspace("kite-tools-gq-")?
+    defer std.r#test.TempDir.close(move td)?
+    let root = td.path().clone()
+    let src_dir = join_path(root, "src")
+    std.sys.Fs.make_dir_all(src_dir)?
+    write_test_file(join_path(src_dir, "budget.rs"), "pub fn compute_budget(x: usize) -> usize { x }\n")?
+
+    let item = SearchQueryItem.simple("codegraph", "compute_budget")
+    let outcome = execute_native_graph_query(root, item)
+    assert !outcome.timed_out
+    assert outcome.text.contains("compute_budget")
+    assert outcome.text.contains("budget.rs")
+
+    let empty_item = SearchQueryItem.simple("graph", "   ")
+    let empty_out = execute_native_graph_query(root, empty_item)
+    assert !empty_out.timed_out
+    assert empty_out.text.contains("Empty graph query pattern")
+    }
+}

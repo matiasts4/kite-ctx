@@ -1,0 +1,597 @@
+namespace kite_ctx.protocol.wire
+
+/// Static Turn-0 prompt token budget threshold.
+/// Mirrors Rust `kite_ctx::audit::OVERSIZED_PROMPT_TOKENS`.
+pub const OVERSIZED_PROMPT_TOKENS: u64 = 8000u64
+
+/// Static rule-file UTF-8 byte cap.
+/// Mirrors Rust `kite_ctx::audit::OVERSIZED_RULE_FILE_BYTES`.
+pub const OVERSIZED_RULE_FILE_BYTES: u64 = 24000u64
+
+/// Single finding emitted by the static Turn-0 prompt auditor.
+/// Mirrors Rust `kite_ctx::audit::PromptAuditFinding`.
+@derive(Eq, Show, std.Json)
+pub struct PromptAuditFinding {
+    pub kind: str
+    pub agent: str
+    pub path: str
+    pub label: str
+    pub wasted_tokens: u64
+    pub fixable: bool
+    pub detail: str
+}
+
+/// Aggregated summary of a Turn-0 prompt audit.
+/// Mirrors Rust `kite_ctx::audit::PromptAuditSummary`.
+@derive(Eq, Show, std.Json)
+pub struct PromptAuditSummary {
+    pub total_files: u64
+    pub total_tokens: u64
+    pub wasted_tokens: u64
+    pub duplicate_blocks: u64
+    pub stale_blocks: u64
+    pub oversized_files: u64
+    pub findings: Vec<PromptAuditFinding>
+}
+
+/// Pure file input for static prompt auditing.
+@derive(Eq, Show)
+pub struct PromptFileInput {
+    pub agent: str
+    pub path: str
+    pub is_root_prompt: bool
+    pub content: str
+}
+
+/// Updated file content produced by pure fix transformation.
+@derive(Eq, Show)
+pub struct FixedPromptFile {
+    pub path: str
+    pub content: str
+}
+
+/// Result of removing fixable duplicate and stale managed blocks from prompt inputs.
+@derive(Eq, Show)
+pub struct PromptAuditFixResult {
+    pub updated_files: Vec<FixedPromptFile>
+    pub modified_paths: Vec<str>
+    pub removed_blocks: u64
+    pub tokens_reclaimed: u64
+    pub after: PromptAuditSummary
+}
+
+/// Parsed managed comment block inside a prompt or rule file.
+@derive(Eq, Show)
+pub struct ManagedBlock {
+    pub tag_key: str
+    pub label: str
+    pub start_line: u64
+    pub end_line: u64
+    pub body: str
+    pub tokens: u64
+}
+
+priv struct PlannedRemoval {
+    pub finding: PromptAuditFinding
+    pub start_line: u64
+    pub end_line: u64
+}
+
+priv fn split_lines_vec(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line: view str = text[start..end]
+        lines.push(line.to_owned())
+    }
+    lines
+}
+
+priv fn file_basename(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let parts = norm.split("/")
+    if parts.is_empty() {
+        return "prompt"
+    }
+    parts[parts.len() - 1u64].clone()
+}
+
+priv fn normalize_path_lower(path: str) -> str {
+    std.text.ascii_lower_str(path.replace("\\", "/"))
+}
+
+/// Parse an opening HTML comment marker for a managed rule block.
+/// Mirrors Rust `kite_ctx::audit::parse_block_open`.
+pub fn parse_block_open(line: str) -> Option<(str, str)> {
+    if !line.starts_with("<!--") || !line.ends_with("-->") {
+        return .None
+    }
+    let inner_end = line.len() - 3u64
+    if inner_end < 4u64 {
+        return .None
+    }
+    let raw_inner: view str = line[4u64..inner_end]
+    let inner: view str = raw_inner.trim_view()
+    if inner.starts_with("/") || inner.starts_with("END ") {
+        return .None
+    }
+    if inner.ends_with(":start") {
+        let base: view str = inner[0u64..(inner.len() - 6u64)]
+        let key = base.trim()
+        return .Some((key.clone(), "<!-- ${key}:end -->"))
+    }
+    if inner.starts_with("BEGIN ") {
+        let rest: view str = inner[6u64..inner.len()]
+        let before_dash: view str = rest[0u64..(rest.find("—") catch {
+            NotFound => rest.len()
+        })]
+        let key = before_dash.trim()
+        return .Some((key.clone(), "<!-- END ${key} -->"))
+    }
+    if inner.ends_with("_START") {
+        let base: view str = inner[0u64..(inner.len() - 6u64)]
+        let key = base.to_owned()
+        return .Some((key.clone(), "<!-- ${key}_END -->"))
+    }
+    let rules_pos = inner.find("-rules-") catch {
+        NotFound => return .None
+    }
+    let prefix: view str = inner[0u64..rules_pos]
+    let key = prefix.trim()
+    if !key.is_empty() {
+        return .Some((key.clone(), "<!-- /${key} -->"))
+    }
+    .None
+}
+
+/// Extract all managed HTML-comment blocks with 0-based inclusive line bounds.
+/// Mirrors Rust `kite_ctx::audit::extract_managed_blocks`.
+pub fn extract_managed_blocks(content: str) -> Vec<ManagedBlock> {
+    let lines = split_lines_vec(content)
+    let blocks: Vec<ManagedBlock> = []
+    let i: u64 = 0u64
+    let n = lines.len()
+
+    while i < n {
+        let trimmed = lines[i].trim()
+        if parse_block_open(trimmed) is .Some((tag_key, end_marker)) {
+            let found_end: Option<u64> = .None
+            let j: u64 = i + 1u64
+            while j < n {
+                let t = lines[j].trim()
+                if t == end_marker || t.starts_with(end_marker) {
+                    found_end = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            if found_end is .Some(end_idx) {
+                let start_line = i
+                if i > 0u64 {
+                    let prev = lines[i - 1u64].trim()
+                    let prev_lower = std.text.ascii_lower_str(prev)
+                    let key_lower = std.text.ascii_lower_str(tag_key)
+                    if prev.starts_with("# ") && prev_lower.contains(key_lower) {
+                        start_line = i - 1u64
+                    }
+                }
+                let body_lines: Vec<str> = []
+                let k: u64 = start_line
+                while k <= end_idx {
+                    body_lines.push(lines[k].clone())
+                    k += 1u64
+                }
+                let body = std.text.join(body_lines, "\n")
+                let label = extract_block_label(body, tag_key)
+                let tokens = kite_ctx.core.estimate_tokens(body)
+                blocks.push(ManagedBlock {
+                    tag_key: move tag_key
+                    label: move label
+                    start_line: start_line
+                    end_line: end_idx
+                    body: move body
+                    tokens: tokens
+                })
+                i = end_idx + 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    blocks
+}
+
+priv fn extract_block_label(body: str, fallback: str) -> str {
+    let lines = split_lines_vec(body)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("## ") {
+            let s: view str = t[3u64..t.len()]
+            return s.trim_view().to_owned()
+        }
+        if t.starts_with("# ") {
+            let s: view str = t[2u64..t.len()]
+            return s.trim_view().to_owned()
+        }
+        i += 1u64
+    }
+    fallback.clone()
+}
+
+/// Detect stale unregistered `ctx_*` MCP tool-routing blocks.
+/// Mirrors Rust `kite_ctx::audit::is_stale_tool_block`.
+pub fn is_stale_tool_block(body: str) -> bool {
+    let has_ctx_tools = body.contains("ctx_read(")
+        && body.contains("ctx_shell(")
+        && body.contains("ctx_search(")
+    let forbids_native = body.contains("NEVER use native Read/Grep/Shell")
+        || body.contains("use instead of native equivalents")
+    has_ctx_tools && forbids_native
+}
+
+/// Detect whether a managed block overlaps a sibling rule file in the same agent family.
+/// Mirrors Rust `kite_ctx::audit::blocks_overlap`.
+pub fn blocks_overlap(block: ManagedBlock, sibling_content: str) -> bool {
+    let tag = block.tag_key
+    if sibling_content.contains("<!-- ${tag}:start -->")
+        || sibling_content.contains("<!-- BEGIN ${tag}")
+    {
+        return true
+    }
+
+    let lines = split_lines_vec(block.body)
+    let headings: Vec<str> = []
+    let meaningful: Vec<str> = []
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("## ") {
+            let h: view str = t[0u64..(t.find("—") catch {
+                NotFound => t.len()
+            })]
+            headings.push(std.text.ascii_lower_str(h.trim()))
+        } else if t.len() >= 28u64 && !t.starts_with("<!--") && !t.starts_with("#") {
+            meaningful.push(t.clone())
+        }
+        i += 1u64
+    }
+    if headings.is_empty() {
+        return false
+    }
+
+    let sib_lower = std.text.ascii_lower_str(sibling_content)
+    let heading_matches: u64 = 0u64
+    let h_i: u64 = 0u64
+    while h_i < headings.len() {
+        if sib_lower.contains(headings[h_i]) {
+            heading_matches += 1u64
+        }
+        h_i += 1u64
+    }
+    if heading_matches == 0u64 {
+        return false
+    }
+    if meaningful.is_empty() {
+        return heading_matches >= 2u64
+    }
+
+    let shared_lines: u64 = 0u64
+    let m_i: u64 = 0u64
+    while m_i < meaningful.len() {
+        if sibling_content.contains(meaningful[m_i]) {
+            shared_lines += 1u64
+        }
+        m_i += 1u64
+    }
+    shared_lines * 10u64 >= meaningful.len() * 4u64
+        || (heading_matches >= 2u64 && shared_lines >= 2u64)
+}
+
+priv fn analyze_prompt_files_inner(
+    files: [PromptFileInput],
+    has_ctx_mcp: bool
+) -> (PromptAuditSummary, Vec<PlannedRemoval>) {
+    let total_tokens: u64 = 0u64
+    let findings: Vec<PromptAuditFinding> = []
+    let removals: Vec<PlannedRemoval> = []
+    let duplicate_blocks: u64 = 0u64
+    let stale_blocks: u64 = 0u64
+    let oversized_files: u64 = 0u64
+    let wasted_tokens: u64 = 0u64
+
+    let fi: u64 = 0u64
+    while fi < files.len() {
+        let file = files[fi]
+        let f_tokens = kite_ctx.core.estimate_tokens(file.content)
+        total_tokens += f_tokens
+        let blocks = extract_managed_blocks(file.content)
+        let removed_starts: Vec<u64> = []
+        let removed_ends: Vec<u64> = []
+
+        let bi: u64 = 0u64
+        while bi < blocks.len() {
+            let blk = blocks[bi]
+            if is_stale_tool_block(blk.body) && !has_ctx_mcp {
+                stale_blocks += 1u64
+                wasted_tokens += blk.tokens
+                let finding = PromptAuditFinding {
+                    kind: "stale_tool_rules"
+                    agent: file.agent.clone()
+                    path: file.path.clone()
+                    label: blk.label.clone()
+                    wasted_tokens: blk.tokens
+                    fixable: true
+                    detail: "References unregistered ctx_* MCP tools not active on this host"
+                }
+                removed_starts.push(blk.start_line)
+                removed_ends.push(blk.end_line)
+                removals.push(PlannedRemoval {
+                    finding: finding.clone()
+                    start_line: blk.start_line
+                    end_line: blk.end_line
+                })
+                findings.push(move finding)
+                bi += 1u64
+                continue
+            }
+
+            if file.is_root_prompt {
+                let overlap_count: u64 = 0u64
+                let all_dispatch_plugin = true
+                let oi: u64 = 0u64
+                while oi < files.len() {
+                    let other = files[oi]
+                    if other.agent == file.agent && other.path != file.path {
+                        if blocks_overlap(blk, other.content) {
+                            overlap_count += 1u64
+                            let norm = normalize_path_lower(other.path)
+                            if !norm.contains("/config/plugins/kite-dispatch/") {
+                                all_dispatch_plugin = false
+                            }
+                        }
+                    }
+                    oi += 1u64
+                }
+
+                if overlap_count > 0u64 {
+                    let only_dispatch_cross_host = file.agent == "gemini"
+                        && blk.tag_key == "kite-dispatch"
+                        && all_dispatch_plugin
+                    if only_dispatch_cross_host {
+                        findings.push(PromptAuditFinding {
+                            kind: "cross_host_overlap"
+                            agent: file.agent.clone()
+                            path: file.path.clone()
+                            label: blk.label.clone()
+                            wasted_tokens: blk.tokens
+                            fixable: false
+                            detail: "Shared between Gemini CLI (GEMINI.md) and Antigravity plugin (kite-dispatch); preserved for Gemini CLI compatibility"
+                        })
+                    } else {
+                        duplicate_blocks += 1u64
+                        wasted_tokens += blk.tokens
+                        let finding = PromptAuditFinding {
+                            kind: "duplicate_block"
+                            agent: file.agent.clone()
+                            path: file.path.clone()
+                            label: blk.label.clone()
+                            wasted_tokens: blk.tokens
+                            fixable: true
+                            detail: "Duplicated by active rule/plugin file in '${file.agent}' family"
+                        }
+                        removed_starts.push(blk.start_line)
+                        removed_ends.push(blk.end_line)
+                        removals.push(PlannedRemoval {
+                            finding: finding.clone()
+                            start_line: blk.start_line
+                            end_line: blk.end_line
+                        })
+                        findings.push(move finding)
+                    }
+                }
+            }
+            bi += 1u64
+        }
+
+        // Duplicate identical managed tags inside the same file.
+        let seen_tags: Set<str> = Set.new<str>()
+        let di: u64 = 0u64
+        while di < blocks.len() {
+            let blk = blocks[di]
+            let already_removed = false
+            let ri: u64 = 0u64
+            while ri < removed_starts.len() {
+                if blk.start_line >= removed_starts[ri] && blk.end_line <= removed_ends[ri] {
+                    already_removed = true
+                    break
+                }
+                ri += 1u64
+            }
+            if !already_removed {
+                let inserted = seen_tags.insert(blk.tag_key.clone())
+                if !inserted {
+                    duplicate_blocks += 1u64
+                    wasted_tokens += blk.tokens
+                    let finding = PromptAuditFinding {
+                        kind: "duplicate_block"
+                        agent: file.agent.clone()
+                        path: file.path.clone()
+                        label: blk.label.clone()
+                        wasted_tokens: blk.tokens
+                        fixable: true
+                        detail: "Repeated managed section within the same prompt file"
+                    }
+                    removals.push(PlannedRemoval {
+                        finding: finding.clone()
+                        start_line: blk.start_line
+                        end_line: blk.end_line
+                    })
+                    findings.push(move finding)
+                }
+            }
+            di += 1u64
+        }
+
+        let base_label = file_basename(file.path)
+        if f_tokens > OVERSIZED_PROMPT_TOKENS {
+            oversized_files += 1u64
+            let excess = f_tokens - OVERSIZED_PROMPT_TOKENS
+            findings.push(PromptAuditFinding {
+                kind: "oversized_file"
+                agent: file.agent.clone()
+                path: file.path.clone()
+                label: base_label.clone()
+                wasted_tokens: excess
+                fixable: false
+                detail: "~${f_tokens} static Turn-0 tokens exceeds ${OVERSIZED_PROMPT_TOKENS} token budget"
+            })
+        }
+
+        let file_bytes = file.content.len()
+        if file_bytes > OVERSIZED_RULE_FILE_BYTES {
+            if f_tokens <= OVERSIZED_PROMPT_TOKENS {
+                oversized_files += 1u64
+            }
+            let excess_tokens = (file_bytes - OVERSIZED_RULE_FILE_BYTES + 3u64) / 4u64
+            findings.push(PromptAuditFinding {
+                kind: "oversized_rule_bytes"
+                agent: file.agent.clone()
+                path: file.path.clone()
+                label: move base_label
+                wasted_tokens: excess_tokens
+                fixable: false
+                detail: "${file_bytes} UTF-8 bytes exceeds ${OVERSIZED_RULE_FILE_BYTES}-byte rule-file cap"
+            })
+        }
+
+        fi += 1u64
+    }
+
+    findings.sort_by { a, b =>
+        if a.fixable != b.fixable {
+            if a.fixable { .Less } else { .Greater }
+        } else if a.wasted_tokens != b.wasted_tokens {
+            if a.wasted_tokens > b.wasted_tokens { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+
+    (
+        PromptAuditSummary {
+            total_files: files.len()
+            total_tokens: total_tokens
+            wasted_tokens: wasted_tokens
+            duplicate_blocks: duplicate_blocks
+            stale_blocks: stale_blocks
+            oversized_files: oversized_files
+            findings: move findings
+        },
+        move removals
+    )
+}
+
+/// Pure static audit over in-memory prompt/rule file inputs.
+pub fn audit_prompt_files(files: [PromptFileInput], has_ctx_mcp: bool) -> PromptAuditSummary {
+    let (summary, _) = analyze_prompt_files_inner(files, has_ctx_mcp)
+    summary
+}
+
+/// Pure fix transform removing fixable duplicate and stale blocks while preserving user prose.
+pub fn fix_prompt_files(files: [PromptFileInput], has_ctx_mcp: bool) -> PromptAuditFixResult {
+    let (_, removals) = analyze_prompt_files_inner(files, has_ctx_mcp)
+    let updated_files: Vec<FixedPromptFile> = []
+    let modified_paths: Vec<str> = []
+    let removed_blocks: u64 = 0u64
+    let tokens_reclaimed: u64 = 0u64
+    let after_inputs: Vec<PromptFileInput> = []
+
+    let fi: u64 = 0u64
+    while fi < files.len() {
+        let file = files[fi]
+        let lines = split_lines_vec(file.content)
+        let drop_lines: Vec<bool> = Vec.filled<bool>(lines.len(), false)
+        let file_touched = false
+
+        let ri: u64 = 0u64
+        while ri < removals.len() {
+            let rem = removals[ri]
+            if rem.finding.path == file.path {
+                file_touched = true
+                removed_blocks += 1u64
+                tokens_reclaimed += rem.finding.wasted_tokens
+                if !lines.is_empty() {
+                    let max_idx = lines.len() - 1u64
+                    let end_i = if rem.end_line > max_idx { max_idx } else { rem.end_line }
+                    let idx: u64 = rem.start_line
+                    while idx <= end_i {
+                        drop_lines[idx] = true
+                        idx += 1u64
+                    }
+                }
+            }
+            ri += 1u64
+        }
+
+        if !file_touched {
+            after_inputs.push(PromptFileInput {
+                agent: file.agent.clone()
+                path: file.path.clone()
+                is_root_prompt: file.is_root_prompt
+                content: file.content.clone()
+            })
+            updated_files.push(FixedPromptFile {
+                path: file.path.clone()
+                content: file.content.clone()
+            })
+        } else {
+            let kept: Vec<str> = []
+            let prev_blank = true
+            let li: u64 = 0u64
+            while li < lines.len() {
+                if !drop_lines[li] {
+                    let is_blank = lines[li].trim().is_empty()
+                    if !(is_blank && prev_blank) {
+                        kept.push(lines[li].clone())
+                        prev_blank = is_blank
+                    }
+                }
+                li += 1u64
+            }
+            while !kept.is_empty() && kept[kept.len() - 1u64].trim().is_empty() {
+                kept.truncate(kept.len() - 1u64)
+            }
+            let new_content = std.text.join(kept, "\n")
+            if !new_content.is_empty() && file.content.ends_with("\n") {
+                new_content.push("\n")
+            }
+            if new_content != file.content {
+                modified_paths.push(file.path.clone())
+            }
+            after_inputs.push(PromptFileInput {
+                agent: file.agent.clone()
+                path: file.path.clone()
+                is_root_prompt: file.is_root_prompt
+                content: new_content.clone()
+            })
+            updated_files.push(FixedPromptFile {
+                path: file.path.clone()
+                content: move new_content
+            })
+        }
+        fi += 1u64
+    }
+
+    let after = audit_prompt_files(after_inputs.view_of(), has_ctx_mcp)
+    PromptAuditFixResult {
+        updated_files: move updated_files
+        modified_paths: move modified_paths
+        removed_blocks: removed_blocks
+        tokens_reclaimed: tokens_reclaimed
+        after: move after
+    }
+}

@@ -1,0 +1,295 @@
+namespace kite_ctx.core.env_facts
+
+/// Confirmations required to promote a fact from `CANDIDATE` to `ACTIVE`.
+pub const K_PROMOTE: u64 = 3u64
+/// Exponential recency decay factor per evidence event.
+pub const GAMMA: f64 = 0.8
+/// Asymmetric contradiction penalty weight.
+pub const LAMBDA: f64 = 5.0
+/// Score threshold below which an `ACTIVE` fact retires.
+pub const SCORE_FLOOR: f64 = 0.0
+/// Single-contradiction hard kill for high-stakes facts.
+pub const HARD_KILL: bool = true
+/// Minimum firing rate required for injection.
+pub const FIRE_GATE: f64 = 0.40
+/// Minimum firing denominator required before the firing gate allows injection.
+pub const FIRE_MIN_N: u64 = 4u64
+/// Consecutive bare-form passes required to retire a `FormRepair` fact.
+pub const CONTRADICT_STREAK: u64 = 2u64
+
+/// Lifecycle state of an environment fact.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FactState {
+    Candidate
+    Active
+    Retired
+}
+
+pub fn FactState.as_str(s: FactState) -> str {
+    match s {
+        .Candidate => "candidate"
+        .Active => "active"
+        .Retired => "retired"
+    }
+}
+
+pub fn FactState.parse(raw: str) -> Option<FactState> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "candidate" => .Some(.Candidate)
+        "active" => .Some(.Active)
+        "retired" => .Some(.Retired)
+        _ => .None
+    }
+}
+
+/// Single confirmation or contradiction observation tied to a sequence number and edited-file set.
+@derive(Eq, Show, std.Json)
+pub struct EvidenceEvent {
+    pub seq: u64
+    pub session_id: str
+    pub file_set_hash: str = ""
+}
+
+/// Asymmetric evidence lifecycle and firing-gate state for an environment fact.
+@derive(Eq, Show, std.Json)
+pub struct FactLifecycle {
+    pub state: FactState
+    pub high_stakes: bool
+    pub drift: bool
+    pub confirms: Vec<EvidenceEvent>
+    pub contradicts: Vec<EvidenceEvent>
+    pub fire_num: u64
+    pub fire_den: u64
+    pub seq_now: u64
+    pub contradict_streak: u64 = 0u64
+    pub promoted_at: Option<i64> = .None
+    pub retired_at: Option<i64> = .None
+}
+
+pub fn FactLifecycle.new(high_stakes: bool, drift: bool) -> FactLifecycle {
+    FactLifecycle {
+        state: .Candidate
+        high_stakes: high_stakes
+        drift: drift
+        confirms: []
+        contradicts: []
+        fire_num: 0u64
+        fire_den: 0u64
+        seq_now: 0u64
+        contradict_streak: 0u64
+        promoted_at: .None
+        retired_at: .None
+    }
+}
+
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn decay_pow(exp: u64) -> f64 {
+    let clamped = min_u64(exp, 1024u64)
+    std.f64.pow(GAMMA, clamped.to_f64())
+}
+
+/// Compute asymmetric recency-decayed evidence score at `now_seq`:
+/// `sum(0.8^(now - i) for confirms) - 5.0 * sum(0.8^(now - i) for contradicts)`.
+pub fn FactLifecycle.score(lc: FactLifecycle, now_seq: u64) -> f64 {
+    let pos: f64 = 0.0
+    let i: u64 = 0u64
+    while i < lc.confirms.len() {
+        let e = lc.confirms[i]
+        pos += decay_pow(sat_sub_u64(now_seq, e.seq))
+        i += 1u64
+    }
+    let neg: f64 = 0.0
+    let j: u64 = 0u64
+    while j < lc.contradicts.len() {
+        let e = lc.contradicts[j]
+        neg += decay_pow(sat_sub_u64(now_seq, e.seq))
+        j += 1u64
+    }
+    pos - LAMBDA * neg
+}
+
+/// Current firing rate (`fire_num / fire_den`), or `0.0` if never exercised.
+pub fn FactLifecycle.firing_rate(lc: FactLifecycle) -> f64 {
+    if lc.fire_den == 0u64 {
+        0.0
+    } else {
+        lc.fire_num.to_f64() / lc.fire_den.to_f64()
+    }
+}
+
+/// Whether this fact passes the `ACTIVE` + firing gate (`fire_den >= 4 && rate >= 0.40`).
+pub fn FactLifecycle.injectable(lc: FactLifecycle) -> bool {
+    lc.state == .Active && lc.fire_den >= FIRE_MIN_N && lc.firing_rate() >= FIRE_GATE
+}
+
+/// Count confirmations eligible for promotion (requiring disjoint `file_set_hash` when `drift == true`).
+pub fn FactLifecycle.effective_confirm_count(lc: FactLifecycle) -> u64 {
+    if !lc.drift {
+        return lc.confirms.len()
+    }
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0u64
+    while i < lc.confirms.len() {
+        let ev = lc.confirms[i]
+        let _ = seen.insert(ev.file_set_hash.clone())
+        i += 1u64
+    }
+    seen.len()
+}
+
+/// Apply a confirmation or contradiction update and transition `state` accordingly.
+pub fn FactLifecycle.update(
+    mut lc: FactLifecycle,
+    confirmed: bool,
+    session_id: str,
+    file_set_hash: str,
+    now_ts: i64,
+    is_form_repair: bool,
+) {
+    lc.seq_now += 1u64
+    let ev = EvidenceEvent {
+        seq: lc.seq_now
+        session_id: session_id.clone()
+        file_set_hash: file_set_hash.clone()
+    }
+
+    if confirmed {
+        lc.contradict_streak = 0u64
+        lc.confirms.push(move ev)
+        if lc.state == .Candidate && lc.effective_confirm_count() >= K_PROMOTE && lc.score(lc.seq_now) >= SCORE_FLOOR {
+            lc.state = .Active
+            lc.promoted_at = .Some(now_ts)
+        }
+    } else {
+        lc.contradict_streak += 1u64
+        lc.contradicts.push(move ev)
+        let should_retire = if HARD_KILL && lc.high_stakes {
+            true
+        } else if is_form_repair {
+            lc.state == .Active && lc.contradict_streak >= CONTRADICT_STREAK
+        } else {
+            lc.state == .Active && lc.score(lc.seq_now) < SCORE_FLOOR
+        }
+
+        if should_retire && lc.state != .Retired {
+            lc.state = .Retired
+            lc.retired_at = .Some(now_ts)
+        }
+    }
+}
+
+/// Record whether this fact fired (was relevant/prevented waste) in a session.
+pub fn FactLifecycle.record_firing(mut lc: FactLifecycle, fired: bool) {
+    lc.fire_den += 1u64
+    if fired {
+        lc.fire_num += 1u64
+    }
+}
+
+/// All distinct sorted session IDs present in confirms + contradicts.
+pub fn FactLifecycle.evidence_session_ids(lc: FactLifecycle) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0u64
+    while i < lc.confirms.len() {
+        let sid = lc.confirms[i].session_id
+        if !sid.is_empty() {
+            let _ = seen.insert(sid.clone())
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < lc.contradicts.len() {
+        let sid = lc.contradicts[j].session_id
+        if !sid.is_empty() {
+            let _ = seen.insert(sid.clone())
+        }
+        j += 1u64
+    }
+    let out: Vec<str> = []
+    let items = seen.items_view()
+    let k: u64 = 0u64
+    while k < items.len() {
+        out.push(items[k].clone())
+        k += 1u64
+    }
+    out.sort()
+    out
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+priv fn has_word_term(low: str, term: str) -> bool {
+    let from: u64 = 0u64
+    let n = low.len()
+    let m = term.len()
+    if m == 0u64 || m > n {
+        return false
+    }
+    while from + m <= n {
+        let idx_res = try low.find_from(term, from)
+        let idx = match idx_res {
+            .Ok(pos) => pos
+            .Err(_) => { return false }
+        }
+        let left_ok = if idx == 0u64 {
+            true
+        } else {
+            !is_word_byte(low.byte(idx - 1u64))
+        }
+        let end = idx + m
+        let right_ok = if end >= n {
+            true
+        } else {
+            !is_word_byte(low.byte(end))
+        }
+        if left_ok && right_ok {
+            return true
+        }
+        from = idx + 1u64
+    }
+    false
+}
+
+/// Reject claims that give behavioral/skip advice rather than declarative environment facts.
+pub fn lint_ok(text: str) -> bool {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let low = std.text.ascii_lower_str(trimmed)
+    let forbidden: Vec<str> = [
+        "skip",
+        "no need",
+        "don't",
+        "dont",
+        "do not",
+        "stop",
+        "done",
+        "complete",
+        "completed",
+        "finish",
+        "finished",
+        "verify",
+        "verification",
+        "instead of running",
+        "instead of testing",
+    ]
+    let i: u64 = 0u64
+    while i < forbidden.len() {
+        if has_word_term(low, forbidden[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}

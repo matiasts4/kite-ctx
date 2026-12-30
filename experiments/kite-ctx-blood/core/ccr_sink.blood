@@ -1,0 +1,21 @@
+namespace kite_ctx.core
+
+/// Typed capability service for spilling large payloads into a CCR store.
+/// Keeps `kite_ctx.core` 100% pure (`caps: []`): Wave 1 tests provide `NoopCcrSink` or
+/// in-memory `MemCcrSink`, while Wave 2 (`kite_ctx.store`) provides `SqliteCcrSink`.
+pub service CcrSink {
+    fn put(raw: str, preview: str, kind: str, label: str) -> str fails { CtxError }
+}
+
+/// Pure deterministic CCR sink that returns the 16-char short SHA-256 hash without disk I/O.
+pub layer PureHashCcrSink: CcrSink {
+    fn put(raw: str, _preview: str, _kind: str, _label: str) -> str fails { CtxError } {
+        short_hash(raw)
+    }
+}
+
+/// Check if text is already a bare `<<ccr:HASH>>` marker (avoid recursive double-spill).
+pub fn is_bare_ccr_marker(text: str) -> bool {
+    let t: view str = text.trim_view()
+    t.starts_with("<<ccr:") && t.ends_with(">>") && t.len() <= 40u64 && !t.contains("\n")
+}

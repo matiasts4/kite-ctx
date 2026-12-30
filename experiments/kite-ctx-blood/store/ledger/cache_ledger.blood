@@ -1,0 +1,995 @@
+namespace kite_ctx.store.ledger
+
+/// Maximum number of `cache_ledger_lines` rows retained per session.
+pub const DEFAULT_LEDGER_LINE_CAP: u64 = 512u64
+
+/// Number of rounds a cold-tail attribution cause remains active unless retired by >= 85% hit rate.
+pub const COLD_TAIL_ROUNDS: u64 = 4u64
+
+/// Hit rate threshold that retires an active cold-tail attribution window.
+pub const COLD_TAIL_RETIRE_HIT_RATE: f64 = 0.85
+
+/// Single KV-cache usage observation for one provider request.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CacheSample {
+    pub at_ms: i64
+    pub input_tokens: u64
+    pub cached_tokens: u64
+    pub output_tokens: u64
+}
+
+/// Normalizes Anthropic-style split token counters into total `input_tokens`.
+pub fn normalize_anthropic_input(fresh_input: u64, cache_read: u64, cache_write: u64) -> u64 {
+    fresh_input + cache_read + cache_write
+}
+
+/// Fold event boundary recorded in the cache ledger.
+@derive(Eq, Show, std.Json)
+pub struct FoldEventSample {
+    pub fold_seq: u64
+    pub block_id: str
+    pub at_ms: i64
+    pub removed_tokens: u64
+    pub summary_tokens: u64
+    pub divergence_start_tokens: u64
+    pub view_before: u64
+    pub view_after: u64
+}
+
+/// Exact additive decomposition of missed input tokens for a single sample.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SampleDecomposition {
+    pub missed: u64
+    pub new_content: u64
+    pub comp_repay: u64
+    pub ttl_repay: u64
+    pub fold_seq: Option<u64>
+}
+
+/// Decomposes a sample's missed tokens into `new_content`, `comp_repay`, and `ttl_repay`
+/// with zero residual whenever `cur.cached_tokens <= cur.input_tokens`.
+pub fn decompose_sample(
+    prev: Option<CacheSample>,
+    cur: CacheSample,
+    pending_folds: [FoldEventSample]
+) -> SampleDecomposition {
+    let missed = sat_sub_u64(cur.input_tokens, cur.cached_tokens)
+    let growth = match prev {
+        .Some(p) => sat_sub_u64(cur.input_tokens, p.input_tokens)
+        .None => 0u64
+    }
+    let new_content = if missed < growth { missed } else { growth }
+    let remainder = missed - new_content
+
+    let comp_repay: u64 = 0u64
+    let fold_seq: Option<u64> = .None
+    if remainder > 0u64 && !pending_folds.is_empty() {
+        let best_idx: u64 = 0u64
+        let best_div = pending_folds[0u64].divergence_start_tokens
+        let best_seq = pending_folds[0u64].fold_seq
+        let i: u64 = 1u64
+        while i < pending_folds.len() {
+            let f_div = pending_folds[i].divergence_start_tokens
+            let f_seq = pending_folds[i].fold_seq
+            if f_div < best_div || (f_div == best_div && f_seq < best_seq) {
+                best_idx = i
+                best_div = f_div
+                best_seq = f_seq
+            }
+            i += 1u64
+        }
+        let structural_excess = sat_sub_u64(sat_sub_u64(cur.input_tokens, best_div), new_content)
+        let repay = if remainder < structural_excess { remainder } else { structural_excess }
+        comp_repay = repay
+        if repay > 0u64 {
+            fold_seq = .Some(best_seq)
+        }
+    }
+
+    let ttl_repay = remainder - comp_repay
+
+    SampleDecomposition {
+        missed: missed
+        new_content: new_content
+        comp_repay: comp_repay
+        ttl_repay: ttl_repay
+        fold_seq: fold_seq
+    }
+}
+
+/// Relative pricing factors used to evaluate fold payback economics.
+@derive(Copy, Show, std.Json)
+pub struct PriceProfile {
+    pub write_factor: f64
+    pub read_factor: f64
+    pub output_factor: f64
+}
+
+pub fn PriceProfile.default() -> PriceProfile {
+    PriceProfile {
+        write_factor: 1.25
+        read_factor: 0.10
+        output_factor: 5.0
+    }
+}
+
+/// Per-fold payback and cadence economics.
+@derive(Show, std.Json)
+pub struct FoldEconomics {
+    pub fold_seq: u64
+    pub block_id: str
+    pub removed_tokens: u64
+    pub summary_tokens: u64
+    pub repay_tokens: u64
+    pub requests_after: u64
+    pub turns_to_next_fold: Option<u64>
+    pub saved_so_far: i64
+    pub one_time_cost_units: f64
+    pub per_turn_saving_units: f64
+    pub breakeven_turns: Option<f64>
+    pub paid_back: Option<bool>
+    pub cadence_ok: Option<bool>
+}
+
+/// Computes breakeven turns (`n*`), lifetime payback, and inter-fold cadence health.
+pub fn compute_fold_economics(
+    removed_tokens: u64,
+    summary_tokens: u64,
+    repay_tokens: u64,
+    requests_after: u64,
+    turns_to_next_fold: Option<u64>,
+    profile: PriceProfile,
+    fold_seq: u64,
+    block_id: str
+) -> FoldEconomics {
+    let w = profile.write_factor
+    let r = profile.read_factor
+    let q = profile.output_factor
+
+    let t = repay_tokens.to_f64()
+    let sigma = summary_tokens.to_f64()
+    let s = removed_tokens.to_f64()
+
+    let one_time_cost_units = (w - r) * t + q * sigma - r * s
+    let per_turn_saving_units = (s - sigma) * r
+
+    let breakeven_turns: Option<f64> = .None
+    let paid_back: Option<bool> = .None
+    let cadence_ok: Option<bool> = .None
+    if per_turn_saving_units > 0.0 {
+        let n_star = max_f64(one_time_cost_units, 0.0) / per_turn_saving_units
+        breakeven_turns = .Some(n_star)
+        paid_back = .Some(requests_after.to_f64() >= n_star)
+        if turns_to_next_fold is .Some(k) {
+            cadence_ok = .Some(k.to_f64() >= n_star)
+        }
+    } else {
+        let already_paid = one_time_cost_units <= 0.0
+        paid_back = .Some(already_paid)
+        if turns_to_next_fold is .Some(_) {
+            cadence_ok = .Some(already_paid)
+        }
+    }
+
+    let net_per_req = removed_tokens.to_i64() - summary_tokens.to_i64()
+    let saved_so_far = requests_after.to_i64() * net_per_req - repay_tokens.to_i64()
+
+    FoldEconomics {
+        fold_seq: fold_seq
+        block_id: block_id.clone()
+        removed_tokens: removed_tokens
+        summary_tokens: summary_tokens
+        repay_tokens: repay_tokens
+        requests_after: requests_after
+        turns_to_next_fold: turns_to_next_fold
+        saved_so_far: saved_so_far
+        one_time_cost_units: one_time_cost_units
+        per_turn_saving_units: per_turn_saving_units
+        breakeven_turns: breakeven_turns
+        paid_back: paid_back
+        cadence_ok: cadence_ok
+    }
+}
+
+/// 12-dimension single-cause attribution taxonomy for cache misses.
+@derive(Copy, Eq, Show, std.Json)
+pub enum AttributionCause {
+    Restart
+    Model
+    Effort
+    Key
+    Prompt
+    Projection
+    Wire
+    Upstream
+    Rewind
+    ClientInsert
+    ProviderTtl
+    ProviderSide
+    Seam
+}
+
+pub fn AttributionCause.as_str(c: AttributionCause) -> str {
+    match c {
+        .Restart => "restart"
+        .Model => "model"
+        .Effort => "effort"
+        .Key => "key"
+        .Prompt => "prompt"
+        .Projection => "projection"
+        .Wire => "wire"
+        .Upstream => "upstream"
+        .Rewind => "rewind"
+        .ClientInsert => "client_insert"
+        .ProviderTtl => "provider_ttl"
+        .ProviderSide => "provider_side"
+        .Seam => "seam"
+    }
+}
+
+pub fn AttributionCause.parse(raw: str) -> Option<AttributionCause> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "restart" { return .Some(.Restart) }
+    if lower == "model" { return .Some(.Model) }
+    if lower == "effort" { return .Some(.Effort) }
+    if lower == "key" { return .Some(.Key) }
+    if lower == "prompt" { return .Some(.Prompt) }
+    if lower == "projection" { return .Some(.Projection) }
+    if lower == "wire" { return .Some(.Wire) }
+    if lower == "upstream" { return .Some(.Upstream) }
+    if lower == "rewind" { return .Some(.Rewind) }
+    if lower == "client_insert" { return .Some(.ClientInsert) }
+    if lower == "provider_ttl" { return .Some(.ProviderTtl) }
+    if lower == "provider_side" { return .Some(.ProviderSide) }
+    if lower == "seam" { return .Some(.Seam) }
+    .None
+}
+
+/// Computes a secret-safe `"sha256:<12 hex>"` fingerprint; raw credentials are never stored.
+pub fn credential_fingerprint(secret: str) -> str {
+    let hex = kite_ctx.core.sha256_hex(secret)
+    let prefix: view str = hex[0u64..12u64]
+    "sha256:${prefix}"
+}
+
+/// Computes a compact `"sha256:<16 hex>"` fingerprint for prompt/system text.
+pub fn text_fingerprint(text: str) -> str {
+    let hex = kite_ctx.core.sha256_hex(text)
+    let prefix: view str = hex[0u64..16u64]
+    "sha256:${prefix}"
+}
+
+/// Request metadata attached to each `CacheSample` for 12-dimension miss attribution.
+@derive(Eq, Show, std.Json)
+pub struct SampleMeta {
+    pub model: Option<str> = .None
+    pub provider: Option<str> = .None
+    pub cred_fp: Option<str> = .None
+    pub effort_fp: Option<str> = .None
+    pub sys_fp: Option<str> = .None
+    pub canon_sys_fp: Option<str> = .None
+    pub body_digest: Option<str> = .None
+    pub divergence_offset: Option<u64> = .None
+    pub divergence_class: Option<str> = .None
+    pub message_count: Option<u64> = .None
+    pub idle_ms: Option<i64> = .None
+    pub provider_ttl_ms: i64 = 0i64
+}
+
+pub fn SampleMeta.default() -> SampleMeta {
+    SampleMeta {
+        model: .None
+        provider: .None
+        cred_fp: .None
+        effort_fp: .None
+        sys_fp: .None
+        canon_sys_fp: .None
+        body_digest: .None
+        divergence_offset: .None
+        divergence_class: .None
+        message_count: .None
+        idle_ms: .None
+        provider_ttl_ms: 0i64
+    }
+}
+
+priv fn changed_opt_str(a: Option<str>, b: Option<str>) -> bool {
+    if a is .Some(x) {
+        if b is .Some(y) {
+            return x != y
+        }
+    }
+    false
+}
+
+/// Determines the single primary cause for a cache miss transition.
+pub fn classify_attribution(
+    prev_meta: Option<SampleMeta>,
+    cur_meta: SampleMeta,
+    cur: CacheSample,
+    decomp: SampleDecomposition
+) -> Option<AttributionCause> {
+    if decomp.missed == 0u64 && cur.input_tokens > 0u64 {
+        return .None
+    }
+
+    let hit_rate = if cur.input_tokens == 0u64 {
+        1.0
+    } else {
+        cur.cached_tokens.to_f64() / cur.input_tokens.to_f64()
+    }
+
+    if cur_meta.divergence_class is .Some(div_cls) {
+        if div_cls == "restart" { return .Some(.Restart) }
+        if div_cls == "wire" { return .Some(.Wire) }
+        if div_cls == "upstream" { return .Some(.Upstream) }
+        if div_cls == "client_insert" { return .Some(.ClientInsert) }
+        if div_cls == "provider_side" { return .Some(.ProviderSide) }
+        if div_cls == "seam" { return .Some(.Seam) }
+    }
+
+    if prev_meta is .Some(prev) {
+        if changed_opt_str(prev.model.clone(), cur_meta.model.clone()) {
+            return .Some(.Model)
+        }
+        if changed_opt_str(prev.effort_fp.clone(), cur_meta.effort_fp.clone()) {
+            return .Some(.Effort)
+        }
+        if changed_opt_str(prev.cred_fp.clone(), cur_meta.cred_fp.clone()) {
+            return .Some(.Key)
+        }
+        if changed_opt_str(prev.sys_fp.clone(), cur_meta.sys_fp.clone()) {
+            if changed_opt_str(prev.canon_sys_fp.clone(), cur_meta.canon_sys_fp.clone()) {
+                return .Some(.Prompt)
+            }
+            return .Some(.Projection)
+        }
+        if changed_opt_str(prev.provider.clone(), cur_meta.provider.clone()) {
+            return .Some(.Wire)
+        }
+        if prev.message_count is .Some(p_cnt) {
+            if cur_meta.message_count is .Some(c_cnt) {
+                if c_cnt < p_cnt {
+                    return .Some(.Rewind)
+                }
+            }
+        }
+    }
+
+    if cur_meta.divergence_offset is .Some(_) {
+        return .Some(.ClientInsert)
+    }
+
+    if cur_meta.idle_ms is .Some(idle) {
+        if cur_meta.provider_ttl_ms > 0i64 && idle >= cur_meta.provider_ttl_ms {
+            return .Some(.ProviderTtl)
+        }
+    }
+
+    if hit_rate >= COLD_TAIL_RETIRE_HIT_RATE && decomp.comp_repay == 0u64 && decomp.ttl_repay == 0u64 {
+        return .None
+    }
+
+    if prev_meta is .Some(prev) {
+        if prev.body_digest is .Some(pb) {
+            if cur_meta.body_digest is .Some(cb) {
+                if pb == cb {
+                    return .Some(.ProviderSide)
+                }
+            }
+        }
+    }
+
+    if decomp.comp_repay > 0u64 || decomp.ttl_repay > 0u64 {
+        return .Some(.Seam)
+    }
+
+    .None
+}
+
+/// Persisted cache ledger line returned by `record_cache_line`.
+@derive(Eq, Show, std.Json)
+pub struct RecordedCacheLine {
+    pub session_id: str
+    pub seq: i64
+    pub at_ms: i64
+    pub input_tokens: u64
+    pub cached_tokens: u64
+    pub output_tokens: u64
+    pub new_content: u64
+    pub comp_repay: u64
+    pub ttl_repay: u64
+    pub fold_seq: Option<u64>
+    pub model: Option<str>
+    pub provider: Option<str>
+    pub primary_cause: Option<AttributionCause>
+}
+
+/// Attribution count pair used in `CacheLedgerReport`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct AttributionCount {
+    pub cause: AttributionCause
+    pub count: u64
+}
+
+/// Session-level Grand Ledger, fold economics, attribution, and anomaly report.
+@derive(Show, std.Json)
+pub struct CacheLedgerReport {
+    pub session_id: str
+    pub total_samples: u64
+    pub total_input_tokens: u64
+    pub total_cached_tokens: u64
+    pub total_output_tokens: u64
+    pub total_new_content: u64
+    pub total_comp_repay: u64
+    pub total_ttl_repay: u64
+    pub cache_hit_pct: f64
+    pub folds: Vec<FoldEconomics>
+    pub attribution_counts: Vec<AttributionCount>
+    pub anomalies: Vec<RecordedCacheLine>
+}
+
+/// Cross-session aggregate summary from SQLite cache ledger tables.
+@derive(Show, std.Json)
+pub struct GlobalCacheLedgerSummary {
+    pub session_count: u64
+    pub total_samples: u64
+    pub total_input_tokens: u64
+    pub total_cached_tokens: u64
+    pub total_output_tokens: u64
+    pub total_new_content: u64
+    pub total_comp_repay: u64
+    pub total_ttl_repay: u64
+    pub cache_hit_pct: f64
+    pub total_folds: u64
+}
+
+priv struct LoadedLine {
+    seq: i64
+    sample: CacheSample
+    meta: SampleMeta
+}
+
+priv fn ensure_cache_ledger_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let empty: Vec<bsqlite.OwnedVal> = []
+    sql_exec(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS cache_ledger_lines (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, seq INTEGER NOT NULL, at_ms INTEGER NOT NULL, input_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, new_content INTEGER NOT NULL, comp_repay INTEGER NOT NULL, ttl_repay INTEGER NOT NULL, fold_seq INTEGER, model TEXT, provider TEXT, cred_fp TEXT, effort_fp TEXT, sys_fp TEXT, canon_sys_fp TEXT, body_digest TEXT, divergence_offset INTEGER, divergence_class TEXT, primary_cause TEXT, prov_arm TEXT)",
+        empty.view_of()
+    )?
+    sql_exec(
+        mut db,
+        "CREATE INDEX IF NOT EXISTS idx_cache_ledger_lines_session ON cache_ledger_lines(session_id, seq)",
+        empty.view_of()
+    )?
+    sql_exec(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS cache_ledger_folds (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, fold_seq INTEGER NOT NULL, block_id TEXT NOT NULL, at_ms INTEGER NOT NULL, removed_tokens INTEGER NOT NULL, summary_tokens INTEGER NOT NULL, divergence_start_tokens INTEGER NOT NULL, view_before INTEGER NOT NULL, view_after INTEGER NOT NULL, repay_tokens INTEGER NOT NULL DEFAULT 0, requests_after INTEGER NOT NULL DEFAULT 0, turns_to_next_fold INTEGER, UNIQUE(session_id, fold_seq))",
+        empty.view_of()
+    )?
+}
+
+priv fn load_latest_line(mut db: bsqlite.Database, session_id: str) -> Option<LoadedLine> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id)]
+    let rs = sql_query(
+        mut db,
+        "SELECT seq, at_ms, input_tokens, cached_tokens, output_tokens, model, provider, cred_fp, effort_fp, sys_fp, canon_sys_fp, body_digest, divergence_offset, divergence_class FROM cache_ledger_lines WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
+        p.view_of()
+    )?
+    if rs.is_empty() {
+        return .None
+    }
+    .Some(LoadedLine {
+        seq: cell_i64(rs, 0u64, 0u64)
+        sample: CacheSample {
+            at_ms: cell_i64(rs, 0u64, 1u64)
+            input_tokens: cell_u64(rs, 0u64, 2u64)
+            cached_tokens: cell_u64(rs, 0u64, 3u64)
+            output_tokens: cell_u64(rs, 0u64, 4u64)
+        }
+        meta: SampleMeta {
+            model: cell_opt_str(rs, 0u64, 5u64)
+            provider: cell_opt_str(rs, 0u64, 6u64)
+            cred_fp: cell_opt_str(rs, 0u64, 7u64)
+            effort_fp: cell_opt_str(rs, 0u64, 8u64)
+            sys_fp: cell_opt_str(rs, 0u64, 9u64)
+            canon_sys_fp: cell_opt_str(rs, 0u64, 10u64)
+            body_digest: cell_opt_str(rs, 0u64, 11u64)
+            divergence_offset: cell_opt_u64(rs, 0u64, 12u64)
+            divergence_class: cell_opt_str(rs, 0u64, 13u64)
+            message_count: .None
+            idle_ms: .None
+            provider_ttl_ms: 0i64
+        }
+    })
+}
+
+priv fn load_open_folds(mut db: bsqlite.Database, session_id: str) -> Vec<FoldEventSample> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id)]
+    let rs = sql_query(
+        mut db,
+        "SELECT fold_seq, block_id, at_ms, removed_tokens, summary_tokens, divergence_start_tokens, view_before, view_after FROM cache_ledger_folds WHERE session_id = ?1 AND turns_to_next_fold IS NULL ORDER BY fold_seq ASC",
+        p.view_of()
+    )?
+    let out: Vec<FoldEventSample> = []
+    let n = rs.len()
+    let i: u64 = 0u64
+    while i < n {
+        out.push(FoldEventSample {
+            fold_seq: cell_u64(rs, i, 0u64)
+            block_id: cell_str(rs, i, 1u64)
+            at_ms: cell_i64(rs, i, 2u64)
+            removed_tokens: cell_u64(rs, i, 3u64)
+            summary_tokens: cell_u64(rs, i, 4u64)
+            divergence_start_tokens: cell_u64(rs, i, 5u64)
+            view_before: cell_u64(rs, i, 6u64)
+            view_after: cell_u64(rs, i, 7u64)
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn load_active_cold_tail_cause(
+    mut db: bsqlite.Database,
+    session_id: str,
+    window: u64
+) -> Option<AttributionCause> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.Int(window.to_i64()),
+    ]
+    let rs = sql_query(
+        mut db,
+        "SELECT input_tokens, cached_tokens, primary_cause FROM cache_ledger_lines WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2",
+        p.view_of()
+    )?
+    let n = rs.len()
+    let i: u64 = 0u64
+    let round: u64 = 0u64
+    while i < n {
+        round += 1u64
+        let input_tokens = cell_u64(rs, i, 0u64)
+        let cached_tokens = cell_u64(rs, i, 1u64)
+        let cause_opt = cell_opt_str(rs, i, 2u64)
+        let hit_rate = if input_tokens == 0u64 {
+            1.0
+        } else {
+            cached_tokens.to_f64() / input_tokens.to_f64()
+        }
+        if hit_rate >= COLD_TAIL_RETIRE_HIT_RATE {
+            return .None
+        }
+        if cause_opt is .Some(cs) {
+            if AttributionCause.parse(cs) is .Some(cause) {
+                if round < window {
+                    return .Some(cause)
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Records one KV-cache sample, decomposes missed tokens, attributes any miss
+/// (with a 4-round cold-tail window retiring at >= 85% hit rate), updates open folds,
+/// and caps retained rows per session to `DEFAULT_LEDGER_LINE_CAP` (512).
+pub fn record_cache_line(
+    mut db: bsqlite.Database,
+    session_id: str,
+    sample: CacheSample,
+    meta: SampleMeta
+) -> RecordedCacheLine needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    ensure_cache_ledger_tables(mut db)?
+    let prev = load_latest_line(mut db, session_id)?
+    let pending_folds = load_open_folds(mut db, session_id)?
+
+    let prev_sample: Option<CacheSample> = match prev {
+        .Some(p) => .Some(p.sample)
+        .None => .None
+    }
+    let decomp = decompose_sample(prev_sample, sample, pending_folds.view_of())
+
+    let prev_meta: Option<SampleMeta> = match prev {
+        .Some(p) => .Some(p.meta.clone())
+        .None => .None
+    }
+    let direct_cause = classify_attribution(prev_meta, meta.clone(), sample, decomp)
+
+    let hit_rate = if sample.input_tokens == 0u64 {
+        1.0
+    } else {
+        sample.cached_tokens.to_f64() / sample.input_tokens.to_f64()
+    }
+
+    let primary_cause: Option<AttributionCause> = match direct_cause {
+        .Some(c) => .Some(c)
+        .None => if hit_rate >= COLD_TAIL_RETIRE_HIT_RATE {
+            .None
+        } else {
+            load_active_cold_tail_cause(mut db, session_id, COLD_TAIL_ROUNDS)?
+        }
+    }
+
+    let next_seq: i64 = match prev {
+        .Some(p) => p.seq + 1i64
+        .None => 1i64
+    }
+    let cause_str: Option<str> = match primary_cause {
+        .Some(c) => .Some(AttributionCause.as_str(c))
+        .None => .None
+    }
+
+    let insert_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.Int(next_seq),
+        bsqlite.OwnedVal.Int(sample.at_ms),
+        bsqlite.OwnedVal.Int(sample.input_tokens.to_i64()),
+        bsqlite.OwnedVal.Int(sample.cached_tokens.to_i64()),
+        bsqlite.OwnedVal.Int(sample.output_tokens.to_i64()),
+        bsqlite.OwnedVal.Int(decomp.new_content.to_i64()),
+        bsqlite.OwnedVal.Int(decomp.comp_repay.to_i64()),
+        bsqlite.OwnedVal.Int(decomp.ttl_repay.to_i64()),
+        opt_u64_param(decomp.fold_seq),
+        opt_text_param(meta.model.clone()),
+        opt_text_param(meta.provider.clone()),
+        opt_text_param(meta.cred_fp.clone()),
+        opt_text_param(meta.effort_fp.clone()),
+        opt_text_param(meta.sys_fp.clone()),
+        opt_text_param(meta.canon_sys_fp.clone()),
+        opt_text_param(meta.body_digest.clone()),
+        opt_u64_param(meta.divergence_offset),
+        opt_text_param(meta.divergence_class.clone()),
+        opt_text_param(cause_str),
+        bsqlite.OwnedVal.Null,
+    ]
+    sql_exec(
+        mut db,
+        "INSERT INTO cache_ledger_lines (session_id, seq, at_ms, input_tokens, cached_tokens, output_tokens, new_content, comp_repay, ttl_repay, fold_seq, model, provider, cred_fp, effort_fp, sys_fp, canon_sys_fp, body_digest, divergence_offset, divergence_class, primary_cause, prov_arm) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+        insert_params.view_of()
+    )?
+
+    let bump_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id)]
+    sql_exec(
+        mut db,
+        "UPDATE cache_ledger_folds SET requests_after = requests_after + 1 WHERE session_id = ?1 AND turns_to_next_fold IS NULL",
+        bump_params.view_of()
+    )?
+
+    if decomp.comp_repay > 0u64 {
+        if decomp.fold_seq is .Some(fseq) {
+            let repay_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(decomp.comp_repay.to_i64()),
+                bsqlite.OwnedVal.text(session_id),
+                bsqlite.OwnedVal.Int(fseq.to_i64()),
+            ]
+            sql_exec(
+                mut db,
+                "UPDATE cache_ledger_folds SET repay_tokens = repay_tokens + ?1 WHERE session_id = ?2 AND fold_seq = ?3",
+                repay_params.view_of()
+            )?
+        }
+    }
+
+    let cap_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.Int(DEFAULT_LEDGER_LINE_CAP.to_i64()),
+    ]
+    sql_exec(
+        mut db,
+        "DELETE FROM cache_ledger_lines WHERE session_id = ?1 AND id NOT IN (SELECT id FROM cache_ledger_lines WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2)",
+        cap_params.view_of()
+    )?
+
+    RecordedCacheLine {
+        session_id: session_id.clone()
+        seq: next_seq
+        at_ms: sample.at_ms
+        input_tokens: sample.input_tokens
+        cached_tokens: sample.cached_tokens
+        output_tokens: sample.output_tokens
+        new_content: decomp.new_content
+        comp_repay: decomp.comp_repay
+        ttl_repay: decomp.ttl_repay
+        fold_seq: decomp.fold_seq
+        model: meta.model.clone()
+        provider: meta.provider.clone()
+        primary_cause: primary_cause
+    }
+}
+
+/// Records a fold boundary and closes `turns_to_next_fold` on any prior open fold.
+pub fn record_fold_event(
+    mut db: bsqlite.Database,
+    session_id: str,
+    fold: FoldEventSample
+) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    ensure_cache_ledger_tables(mut db)?
+    let close_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.Int(fold.fold_seq.to_i64()),
+    ]
+    sql_exec(
+        mut db,
+        "UPDATE cache_ledger_folds SET turns_to_next_fold = requests_after WHERE session_id = ?1 AND turns_to_next_fold IS NULL AND fold_seq < ?2",
+        close_params.view_of()
+    )?
+    let upsert_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.Int(fold.fold_seq.to_i64()),
+        bsqlite.OwnedVal.text(fold.block_id),
+        bsqlite.OwnedVal.Int(fold.at_ms),
+        bsqlite.OwnedVal.Int(fold.removed_tokens.to_i64()),
+        bsqlite.OwnedVal.Int(fold.summary_tokens.to_i64()),
+        bsqlite.OwnedVal.Int(fold.divergence_start_tokens.to_i64()),
+        bsqlite.OwnedVal.Int(fold.view_before.to_i64()),
+        bsqlite.OwnedVal.Int(fold.view_after.to_i64()),
+    ]
+    sql_exec(
+        mut db,
+        "INSERT INTO cache_ledger_folds (session_id, fold_seq, block_id, at_ms, removed_tokens, summary_tokens, divergence_start_tokens, view_before, view_after, repay_tokens, requests_after, turns_to_next_fold) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, NULL) ON CONFLICT(session_id, fold_seq) DO UPDATE SET block_id = excluded.block_id, at_ms = excluded.at_ms, removed_tokens = excluded.removed_tokens, summary_tokens = excluded.summary_tokens, divergence_start_tokens = excluded.divergence_start_tokens, view_before = excluded.view_before, view_after = excluded.view_after",
+        upsert_params.view_of()
+    )?
+}
+
+/// Builds a session-level Grand Ledger, fold economics, attribution, and anomaly report.
+pub fn build_cache_report(
+    mut db: bsqlite.Database,
+    session_id: str,
+    profile: PriceProfile
+) -> CacheLedgerReport needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    ensure_cache_ledger_tables(mut db)?
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id)]
+    let rs = sql_query(
+        mut db,
+        "SELECT seq, at_ms, input_tokens, cached_tokens, output_tokens, new_content, comp_repay, ttl_repay, fold_seq, model, provider, primary_cause FROM cache_ledger_lines WHERE session_id = ?1 ORDER BY seq ASC",
+        p.view_of()
+    )?
+
+    let total_samples: u64 = 0u64
+    let total_input_tokens: u64 = 0u64
+    let total_cached_tokens: u64 = 0u64
+    let total_output_tokens: u64 = 0u64
+    let total_new_content: u64 = 0u64
+    let total_comp_repay: u64 = 0u64
+    let total_ttl_repay: u64 = 0u64
+    let attr_map = Map.new<str, u64>()
+    let anomalies: Vec<RecordedCacheLine> = []
+
+    let n = rs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let seq = cell_i64(rs, i, 0u64)
+        let at_ms = cell_i64(rs, i, 1u64)
+        let input_tokens = cell_u64(rs, i, 2u64)
+        let cached_tokens = cell_u64(rs, i, 3u64)
+        let output_tokens = cell_u64(rs, i, 4u64)
+        let new_content = cell_u64(rs, i, 5u64)
+        let comp_repay = cell_u64(rs, i, 6u64)
+        let ttl_repay = cell_u64(rs, i, 7u64)
+        let fold_seq = cell_opt_u64(rs, i, 8u64)
+        let model = cell_opt_str(rs, i, 9u64)
+        let provider = cell_opt_str(rs, i, 10u64)
+        let cause_str = cell_opt_str(rs, i, 11u64)
+        let primary_cause: Option<AttributionCause> = match cause_str {
+            .Some(cs) => AttributionCause.parse(cs)
+            .None => .None
+        }
+
+        total_samples += 1u64
+        total_input_tokens += input_tokens
+        total_cached_tokens += cached_tokens
+        total_output_tokens += output_tokens
+        total_new_content += new_content
+        total_comp_repay += comp_repay
+        total_ttl_repay += ttl_repay
+
+        if primary_cause is .Some(c) {
+            let key = AttributionCause.as_str(c)
+            let prev_cnt = match attr_map.get_view(key) {
+                .Some(v) => v
+                .None => 0u64
+            }
+            attr_map.insert(move key, prev_cnt + 1u64)
+        }
+
+        if primary_cause is .Some(_) || comp_repay > 0u64 || ttl_repay > 0u64 {
+            anomalies.push(RecordedCacheLine {
+                session_id: session_id.clone()
+                seq: seq
+                at_ms: at_ms
+                input_tokens: input_tokens
+                cached_tokens: cached_tokens
+                output_tokens: output_tokens
+                new_content: new_content
+                comp_repay: comp_repay
+                ttl_repay: ttl_repay
+                fold_seq: fold_seq
+                model: move model
+                provider: move provider
+                primary_cause: primary_cause
+            })
+        }
+        i += 1u64
+    }
+
+    let cache_hit_pct = if total_input_tokens == 0u64 {
+        0.0
+    } else {
+        (total_cached_tokens.to_f64() / total_input_tokens.to_f64()) * 100.0
+    }
+
+    let fold_rs = sql_query(
+        mut db,
+        "SELECT fold_seq, block_id, removed_tokens, summary_tokens, repay_tokens, requests_after, turns_to_next_fold FROM cache_ledger_folds WHERE session_id = ?1 ORDER BY fold_seq ASC",
+        p.view_of()
+    )?
+    let folds: Vec<FoldEconomics> = []
+    let fn_count = fold_rs.len()
+    let fi: u64 = 0u64
+    while fi < fn_count {
+        let fold_seq = cell_u64(fold_rs, fi, 0u64)
+        let block_id = cell_str(fold_rs, fi, 1u64)
+        let removed_tokens = cell_u64(fold_rs, fi, 2u64)
+        let summary_tokens = cell_u64(fold_rs, fi, 3u64)
+        let repay_tokens = cell_u64(fold_rs, fi, 4u64)
+        let requests_after = cell_u64(fold_rs, fi, 5u64)
+        let turns_to_next_fold = cell_opt_u64(fold_rs, fi, 6u64)
+        folds.push(compute_fold_economics(
+            removed_tokens,
+            summary_tokens,
+            repay_tokens,
+            requests_after,
+            turns_to_next_fold,
+            profile,
+            fold_seq,
+            block_id
+        ))
+        fi += 1u64
+    }
+
+    let attribution_counts: Vec<AttributionCount> = []
+    let keys = attr_map.keys_view()
+    for k in keys {
+        if AttributionCause.parse(k) is .Some(cause) {
+            if attr_map.get_view(k) is .Some(cnt) {
+                attribution_counts.push(AttributionCount {
+                    cause: cause
+                    count: cnt
+                })
+            }
+        }
+    }
+    attribution_counts.sort_by { a, b =>
+        if a.count != b.count {
+            if a.count > b.count { .Less } else { .Greater }
+        } else {
+            AttributionCause.as_str(a.cause).cmp(AttributionCause.as_str(b.cause))
+        }
+    }
+
+    CacheLedgerReport {
+        session_id: session_id.clone()
+        total_samples: total_samples
+        total_input_tokens: total_input_tokens
+        total_cached_tokens: total_cached_tokens
+        total_output_tokens: total_output_tokens
+        total_new_content: total_new_content
+        total_comp_repay: total_comp_repay
+        total_ttl_repay: total_ttl_repay
+        cache_hit_pct: cache_hit_pct
+        folds: move folds
+        attribution_counts: move attribution_counts
+        anomalies: move anomalies
+    }
+}
+
+/// Builds a global summary across all recorded cache ledger sessions.
+pub fn build_global_cache_summary(mut db: bsqlite.Database) -> GlobalCacheLedgerSummary needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    ensure_cache_ledger_tables(mut db)?
+    let empty: Vec<bsqlite.OwnedVal> = []
+    let rs = sql_query(
+        mut db,
+        "SELECT COUNT(DISTINCT session_id), COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(new_content), 0), COALESCE(SUM(comp_repay), 0), COALESCE(SUM(ttl_repay), 0) FROM cache_ledger_lines",
+        empty.view_of()
+    )?
+    let fold_rs = sql_query(mut db, "SELECT COUNT(*) FROM cache_ledger_folds", empty.view_of())?
+    let total_input = if !rs.is_empty() { cell_u64(rs, 0u64, 2u64) } else { 0u64 }
+    let total_cached = if !rs.is_empty() { cell_u64(rs, 0u64, 3u64) } else { 0u64 }
+    let cache_hit_pct = if total_input == 0u64 {
+        0.0
+    } else {
+        (total_cached.to_f64() / total_input.to_f64()) * 100.0
+    }
+    GlobalCacheLedgerSummary {
+        session_count: if !rs.is_empty() { cell_u64(rs, 0u64, 0u64) } else { 0u64 }
+        total_samples: if !rs.is_empty() { cell_u64(rs, 0u64, 1u64) } else { 0u64 }
+        total_input_tokens: total_input
+        total_cached_tokens: total_cached
+        total_output_tokens: if !rs.is_empty() { cell_u64(rs, 0u64, 4u64) } else { 0u64 }
+        total_new_content: if !rs.is_empty() { cell_u64(rs, 0u64, 5u64) } else { 0u64 }
+        total_comp_repay: if !rs.is_empty() { cell_u64(rs, 0u64, 6u64) } else { 0u64 }
+        total_ttl_repay: if !rs.is_empty() { cell_u64(rs, 0u64, 7u64) } else { 0u64 }
+        cache_hit_pct: cache_hit_pct
+        total_folds: if !fold_rs.is_empty() { cell_u64(fold_rs, 0u64, 0u64) } else { 0u64 }
+    }
+}
+
+priv fn fmt_fixed_1(v: f64) -> str {
+    let neg = v < 0.0
+    let scaled = round_nonneg_u64(abs_f64(v) * 10.0)
+    let whole = scaled / 10u64
+    let frac = scaled % 10u64
+    if neg { "-${whole}.${frac}" } else { "${whole}.${frac}" }
+}
+
+priv fn fmt_fixed_2(v: f64) -> str {
+    let neg = v < 0.0
+    let scaled = round_nonneg_u64(abs_f64(v) * 100.0)
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let f_str = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    if neg { "-${whole}.${f_str}" } else { "${whole}.${f_str}" }
+}
+
+priv fn fmt_opt_bool(b: Option<bool>) -> str {
+    match b {
+        .Some(true) => "Some(true)"
+        .Some(false) => "Some(false)"
+        .None => "None"
+    }
+}
+
+/// Formats a `CacheLedgerReport` as structured human-readable text.
+pub fn format_cache_report_text(report: CacheLedgerReport, full: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("GRAND LEDGER (session: ${report.session_id})\n")
+    out.push_str("  samples=${report.total_samples} input=${report.total_input_tokens} cached=${report.total_cached_tokens} (${fmt_fixed_1(report.cache_hit_pct)}%) output=${report.total_output_tokens}\n")
+    out.push_str("  new_content=${report.total_new_content} comp_repay=${report.total_comp_repay} ttl_repay=${report.total_ttl_repay}\n")
+
+    out.push_str("\nFOLD ECONOMICS\n")
+    if report.folds.is_empty() {
+        out.push_str("  (none)\n")
+    } else {
+        for f in report.folds.view_of() {
+            let n_star = match f.breakeven_turns {
+                .Some(v) => fmt_fixed_2(v)
+                .None => "n/a"
+            }
+            out.push_str("  #${f.fold_seq} [${f.block_id}] removed=${f.removed_tokens} summary=${f.summary_tokens} repay=${f.repay_tokens} req_after=${f.requests_after} n*=${n_star} paid_back=${fmt_opt_bool(f.paid_back)} cadence_ok=${fmt_opt_bool(f.cadence_ok)} saved=${f.saved_so_far}\n")
+        }
+    }
+
+    out.push_str("\nATTRIBUTION\n")
+    if report.attribution_counts.is_empty() {
+        out.push_str("  (none)\n")
+    } else {
+        for ac in report.attribution_counts.view_of() {
+            out.push_str("  ${AttributionCause.as_str(ac.cause)}: ${ac.count}\n")
+        }
+    }
+
+    out.push_str("\nANOMALY LINES\n")
+    if report.anomalies.is_empty() {
+        out.push_str("  (none)\n")
+    } else {
+        let total = report.anomalies.len()
+        let limit = if full || total < 10u64 { total } else { 10u64 }
+        let i: u64 = 0u64
+        while i < limit {
+            let line = report.anomalies[i].clone()
+            let cause_lbl = match line.primary_cause {
+                .Some(c) => AttributionCause.as_str(c)
+                .None => "-"
+            }
+            out.push_str("  seq=${line.seq} in=${line.input_tokens} cached=${line.cached_tokens} new=${line.new_content} comp_repay=${line.comp_repay} ttl_repay=${line.ttl_repay} cause=${cause_lbl}\n")
+            i += 1u64
+        }
+        if !full && total > limit {
+            out.push_str("  ... and ${total - limit} more (use --full)\n")
+        }
+    }
+
+    std.bytes.Bytes.into_str(move out) catch { Malformed => "" }
+}

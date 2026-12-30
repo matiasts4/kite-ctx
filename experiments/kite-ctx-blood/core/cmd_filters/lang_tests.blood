@@ -1,0 +1,246 @@
+namespace kite_ctx.core.cmd_filters_lang
+
+// Unit tests for kite_ctx.core.cmd_filters_lang (git, rust, js).
+
+priv fn must_hit(opt: Option<LangFilterHit>, _msg: str) -> LangFilterHit {
+    match opt {
+        .Some(h) => h.clone()
+        .None => {
+            assert false
+            LangFilterHit { text: "", filter_name: "", compressed: false }
+        }
+    }
+}
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    std.text.count(haystack, needle)
+}
+
+test "git_log_compacts_verbose_to_oneline" {
+    let log = "commit abcdef1234567890\nAuthor: Alice <alice@example.com>\nDate:   Mon Nov 18 01:00:00 2026 -0300\n\n    feat(ctx): add lossless pipeline\n\ncommit 1234567abcdef890\nAuthor: Bob <bob@example.com>\nDate:   Mon Nov 18 00:00:00 2026 -0300\n\n    fix(ctx): handle trailing newline\n"
+    let hit = must_hit(filter_git(["log"], log, 0i32), "expected git_log hit")
+    assert(hit.filter_name == "git_log")
+    assert(hit.text == "abcdef1 feat(ctx): add lossless pipeline (Alice)\n1234567 fix(ctx): handle trailing newline (Bob)")
+    assert(hit.compressed)
+}
+
+test "git_log_preserves_concise_multiline_body_and_strips_metadata" {
+    let log = "commit abcdef1234567890\nAuthor: Alice <alice@example.com>\nDate:   Mon Nov 18 01:00:00 2026 -0300\n\n    feat(ctx): preserve error diagnostics\n\n    - Keep --> file:line:col blocks intact\n    - Avoid dropping compiler notes\n"
+    let hit = must_hit(filter_git(["log"], log, 0i32), "expected git_log hit")
+    assert(hit.text.contains("abcdef1 feat(ctx): preserve error diagnostics (Alice)"))
+    assert(hit.text.contains("Keep --> file:line:col blocks intact"))
+    assert(hit.text.contains("Avoid dropping compiler notes"))
+    assert(!hit.text.contains("Date:"))
+    assert(!hit.text.contains("alice@example.com"))
+}
+
+test "git_status_clean_and_porcelain_v2_and_verbose" {
+    let clean_out = "On branch main\nnothing to commit, working tree clean\n"
+    let clean_hit = must_hit(filter_git(["status"], clean_out, 0i32), "expected clean status")
+    assert(clean_hit.text == "main: clean")
+
+    let v2 = "# branch.oid 1234567890abcdef\n# branch.head feat/v3\n# branch.upstream origin/feat/v3\n# branch.ab +1 -0\n1 .M N... 100644 100644 100644 abc def src/lib.rs\n1 A. N... 000000 100644 100644 000 abc src/new.rs\n2 R. N... 100644 100644 100644 abc def R100 src/renamed.rs\tsrc/old.rs\nu UU N... 100644 100644 100644 100644 abc def ghi src/conflict.rs\n? scratch.txt\n"
+    let v2_hit = must_hit(filter_git(["status", "--porcelain=v2"], v2, 0i32), "expected v2 status")
+    assert(v2_hit.text.contains("branch: feat/v3"))
+    assert(v2_hit.text.contains("A src/new.rs"))
+    assert(v2_hit.text.contains("R src/old.rs -> src/renamed.rs"))
+    assert(v2_hit.text.contains("M src/lib.rs"))
+    assert(v2_hit.text.contains("UU src/conflict.rs"))
+    assert(v2_hit.text.contains("scratch.txt"))
+    assert(!v2_hit.text.contains("branch.oid"))
+
+    let verbose = "On branch main\nChanges to be committed:\n\tcopied:     src/a.rs -> src/b.rs\n\ttypechange: scripts/run.sh\nUnmerged paths:\n\tboth modified:   src/merge.rs\n"
+    let v_hit = must_hit(filter_git(["status"], verbose, 0i32), "expected verbose status")
+    assert(v_hit.text.contains("C src/a.rs -> src/b.rs"))
+    assert(v_hit.text.contains("T scripts/run.sh"))
+    assert(v_hit.text.contains("UU src/merge.rs"))
+}
+
+test "git_status_groups_large_output_by_dir" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("## feat/test\n")
+    let i: u64 = 0u64
+    while i < 45u64 {
+        let dir = if i % 3u64 == 0u64 {
+            "src/components/views"
+        } else if i % 3u64 == 1u64 {
+            "src-tauri/src/chat"
+        } else {
+            "odd/tasks"
+        }
+        b.push_str(" M ")
+        b.push_str(dir)
+        b.push_str("/file_")
+        b.push_u64(i)
+        b.push_str(".rs\n")
+        i += 1u64
+    }
+    let raw = try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "" }
+    let hit = must_hit(filter_git(["status"], raw, 0i32), "expected grouped status")
+    assert(hit.text.contains("src/components/views/"))
+    assert(hit.text.contains("src-tauri/src/chat/"))
+    assert(hit.text.len() < raw.len())
+    assert(hit.compressed)
+}
+
+test "git_diff_folds_lockfiles_and_supports_diff_cc_and_show" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("diff --git a/package-lock.json b/package-lock.json\nindex 111..222 100644\n--- a/package-lock.json\n+++ b/package-lock.json\n@@ -1,5 +1,180 @@\n")
+    let i: u64 = 0u64
+    while i < 180u64 {
+        b.push_str("+    \"pkg-")
+        b.push_u64(i)
+        b.push_str("\": { \"version\": \"1.0.")
+        b.push_u64(i)
+        b.push_str("\" },\n")
+        i += 1u64
+    }
+    b.push_str("diff --git a/src/app.rs b/src/app.rs\nindex 333..444 100644\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -1,2 +1,2 @@\n-old()\n+new()\n")
+    let raw = try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "" }
+    let hit = must_hit(filter_git(["diff"], raw, 0i32), "expected git_diff hit")
+    assert(hit.filter_name == "git_diff")
+    assert(hit.text.contains("folded generated/lockfile diff"))
+    assert(hit.text.contains("+new()"))
+    assert(!hit.text.contains("index 333..444"))
+    assert(hit.text.len() * 2u64 < raw.len())
+
+    let cc = "diff --cc src/merge.rs\nindex 444,555..666\n--- a/src/merge.rs\n+++ b/src/merge.rs\n@@@ -1,2 -1,2 +1,2 @@@\n++merged()\n"
+    let show_hit = must_hit(filter_git(["show", "HEAD"], cc, 0i32), "expected git_show hit")
+    assert(show_hit.filter_name == "git_show")
+    assert(show_hit.text.contains("++merged()"))
+}
+
+test "git_transfer_and_branch_compact_noise" {
+    let push_raw = "Enumerating objects: 10, done.\nCounting objects: 100% (10/10), done.\nCompressing objects: 100% (6/6), done.\nWriting objects: 100% (6/6), 1.2 KiB | 1.2 MiB/s, done.\nremote: Resolving deltas: 100% (2/2), completed with 2 local objects.\nTo github.com:org/repo.git\n   abc1234..def5678  main -> main\n"
+    let push_hit = must_hit(filter_git(["push", "origin", "main"], push_raw, 0i32), "expected git_transfer")
+    assert(push_hit.filter_name == "git_transfer")
+    assert(!push_hit.text.contains("Enumerating objects:"))
+    assert(!push_hit.text.contains("remote: Resolving deltas:"))
+    assert(push_hit.text.contains("main -> main"))
+
+    let br_b = std.bytes.Bytes.new()
+    br_b.push_str("* main\n+ feat/wt\n")
+    let i: u64 = 0u64
+    while i < 40u64 {
+        br_b.push_str("  branch-")
+        br_b.push_u64(i)
+        br_b.push_str("\n")
+        i += 1u64
+    }
+    let br_raw = try { std.bytes.Bytes.into_str(move br_b)? } catch { std.Malformed { .. } => "" }
+    let br_hit = must_hit(filter_git(["branch"], br_raw, 0i32), "expected git_branch")
+    assert(br_hit.text.contains("* main"))
+    assert(br_hit.text.contains("+ feat/wt"))
+    assert(br_hit.text.contains("more branches"))
+}
+
+test "cargo_test_strips_passing_and_keeps_failures_and_nextest" {
+    let raw_pass = "   Compiling serde v1.0.229\n   Compiling kite-ctx v0.1.0\n     Running unittests src/lib.rs\nrunning 3 tests\ntest alpha ... ok\ntest beta ... ok\ntest gamma ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+    let pass_hit = must_hit(filter_cargo(["test"], raw_pass, 0i32), "expected cargo_test pass")
+    assert(pass_hit.filter_name == "cargo_test")
+    assert(pass_hit.text == "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s")
+
+    let raw_fail = "   Compiling kite-ctx v0.1.0\nrunning 2 tests\ntest alpha ... ok\ntest beta ... FAILED\n\nfailures:\n\n---- beta stdout ----\nthread 'beta' panicked at src/lib.rs:42: assertion failed\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored\n"
+    let fail_hit = must_hit(filter_cargo(["test"], raw_fail, 101i32), "expected cargo_test fail")
+    assert(fail_hit.text.contains("test beta ... FAILED"))
+    assert(fail_hit.text.contains("panicked at src/lib.rs:42"))
+    assert(!fail_hit.text.contains("test alpha ... ok"))
+    assert(!fail_hit.text.contains("Compiling kite-ctx"))
+
+    let nextest_raw = "   Compiling kite-ctx v0.2.0\n    Finished `test` profile [unoptimized] target(s) in 0.40s\n    Starting 2 tests across 1 binary\n        PASS [   0.004s] kite-ctx tests::passes\n        FAIL [   0.012s] kite-ctx tests::fails_loudly\n--- STDOUT:              kite-ctx tests::fails_loudly ---\ndebug line from stdout\n--- STDERR:              kite-ctx tests::fails_loudly ---\nthread 'tests::fails_loudly' panicked at src/lib.rs:42:5:\n  left: 1\n right: 2\n------------\n     Summary [   0.020s] 2 tests run: 1 passed, 1 failed, 0 skipped\nerror: test run failed\n"
+    let nx_hit = must_hit(filter_cargo(["nextest", "run"], nextest_raw, 100i32), "expected nextest hit")
+    assert(!nx_hit.text.contains("PASS ["))
+    assert(nx_hit.text.contains("FAIL [   0.012s] kite-ctx tests::fails_loudly"))
+    assert(nx_hit.text.contains("debug line from stdout"))
+    assert(nx_hit.text.contains("Summary [   0.020s]"))
+}
+
+test "cargo_build_check_clippy_dedup_warnings_and_keep_errors" {
+    let raw = "   Compiling kite-ctx v0.1.0\nwarning: unused variable: `tmp`\n  --> src/lib.rs:12:9\n   |\n12 |     let tmp = 1\n   |         ^^^ help: prefix with `_tmp`\n\nwarning: unused variable: `tmp`\n  --> src/lib.rs:12:9\n   |\n12 |     let tmp = 1\n   |         ^^^ help: prefix with `_tmp`\n\nerror[E0308]: mismatched types\n  --> src/main.rs:44:12\n   |\n44 |     return 42\n   |            ^^ expected `()`, found integer\n\nnote: required by return type\nhelp: remove the return value\n\nwarning: `kite-code` (bin \"kite-code\") generated 2 warnings\nerror: could not compile `kite-code` (bin \"kite-code\") due to 1 previous error\n"
+    let hit = must_hit(filter_cargo(["check"], raw, 101i32), "expected cargo_build hit")
+    assert(hit.filter_name == "cargo_build")
+    assert(hit.text.contains("error[E0308]: mismatched types"))
+    assert(hit.text.contains("expected `()`, found integer"))
+    assert(count_occurrences(hit.text, "unused variable: `tmp`") == 1u64)
+    assert(!hit.text.contains("generated 2 warnings"))
+
+    let note_pos = match find_pos(hit.text, "note: required by return type") { .Some(p) => p, .None => 99999u64 }
+    let warn_pos = match find_pos(hit.text, "WARN src/lib.rs:12:9") { .Some(p) => p, .None => 0u64 }
+    assert(note_pos < warn_pos)
+}
+
+test "cargo_clippy_and_clean_build" {
+    let ok_raw = "   Checking kite-ctx v0.1.0\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.12s\n"
+    let ok_hit = must_hit(filter_cargo(["clippy"], ok_raw, 0i32), "expected clippy hit")
+    assert(ok_hit.filter_name == "cargo_build")
+    assert(ok_hit.text == "Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.12s")
+    assert(ok_hit.compressed)
+}
+
+test "vitest_json_and_text_and_jest_filters" {
+    let json_raw = "{\"numTotalTests\":3,\"numPassedTests\":2,\"numFailedTests\":1,\"testResults\":[{\"name\":\"src/a.test.ts\",\"assertionResults\":[{\"status\":\"passed\",\"fullName\":\"adds\"},{\"status\":\"failed\",\"fullName\":\"subtracts\",\"failureMessages\":[\"expected 2 to be 3\"]}]}]}"
+    let j_hit = must_hit(filter_js_test(json_raw, 1i32), "expected vitest_json")
+    assert(j_hit.filter_name == "vitest_json")
+    assert(j_hit.text.contains("tests: 3 total | 2 passed | 1 failed"))
+    assert(j_hit.text.contains("FAIL src/a.test.ts :: subtracts: expected 2 to be 3"))
+
+    let pass_stderr = "stdout | src/foo.test.ts > handles error\nstderr | src/foo.test.ts > handles error\nError: simulated upstream rejection\n    at handler (src/foo.ts:12:9)\n ✓ src/foo.test.ts (8)\n Test Files  1 passed (1)\n      Tests  8 passed (8)\n"
+    let p_hit = must_hit(filter_js_test(pass_stderr, 0i32), "expected vitest pass")
+    assert(!p_hit.text.contains("simulated upstream rejection"))
+    assert(p_hit.text.contains("Tests  8 passed (8)"))
+
+    let fail_noise = " FAIL  src/bar.test.ts > renders dialog\nAssertionError: expected 1 to equal 2\n    at src/bar.test.ts:45:12\n    at runTest (node_modules/@vitest/runner/dist/index.js:120:5)\n    at processTicks (node_modules/vitest/dist/chunks/runtime.js:44:2)\nIgnored nodes: comments, script, style\n<body>\n  <div>\n    <span>1</span>\n    <span>2</span>\n    <span>3</span>\n    <span>4</span>\n    <span>5</span>\n    <span>6</span>\n    <span>7</span>\n    <span>8</span>\n    <span>9</span>\n    <span>10</span>\n    <span>11</span>\n    <span>12</span>\n    <span>13</span>\n  </div>\n</body>\n Test Files  1 failed (1)\n"
+    let f_hit = must_hit(filter_js_test(fail_noise, 1i32), "expected vitest fail")
+    assert(f_hit.text.contains("AssertionError: expected 1 to equal 2"))
+    assert(f_hit.text.contains("2 node_modules frames omitted"))
+    assert(f_hit.text.contains("DOM lines omitted"))
+
+    let jest_raw = "PASS src/ok.test.ts\n  ● Suite › handles missing payload\n    TypeError: Cannot read properties of undefined\n      at src/bad.test.ts:12:9\nTest Suites: 1 failed, 1 passed, 2 total\nTests:       1 failed, 3 passed, 4 total\n"
+    let jest_hit = must_hit(filter_js_test(jest_raw, 1i32), "expected jest hit")
+    assert(jest_hit.text.contains("● Suite › handles missing payload"))
+    assert(jest_hit.text.contains("TypeError: Cannot read properties"))
+}
+
+test "tsc_groups_classic_and_pretty_unix_and_windows_paths" {
+    let raw = "src/app.ts:12:5 - error TS2322: Type 'number' is not assignable to type 'string'.\nsrc/app.ts(22,7): error TS2339: Property 'foo' does not exist.\nC:\\repo\\src\\win.ts:8:3 - error TS2304: Cannot find name 'Bar'.\nFound 3 errors in 2 files.\n"
+    let hit = must_hit(filter_npx(["tsc", "--noEmit"], raw, 2i32), "expected tsc hit")
+    assert(hit.filter_name == "tsc")
+    assert(hit.text.contains("src/app.ts (2):"))
+    assert(hit.text.contains("  12:5 error TS2322:"))
+    assert(hit.text.contains("  22,7 error TS2339:"))
+    assert(hit.text.contains("C:\\repo\\src\\win.ts (1):"))
+    assert(hit.text.contains("  8:3 error TS2304:"))
+}
+
+test "playwright_eslint_vite_and_pkg_runner" {
+    let pw = "Running 2 tests using 1 worker\n  1) [chromium] › auth.spec.ts:14:5 › rejects\n    Error: expected status \"passed\" but step failed during redirect\n    at auth.spec.ts:16:11\n  1 failed\n  1 passed (3.2s)\n"
+    let pw_hit = must_hit(filter_playwright(pw, 1i32), "expected playwright hit")
+    assert(pw_hit.filter_name == "playwright")
+    let dp = match find_pos(pw_hit.text, "expected status \"passed\" but step failed") { .Some(p) => p, .None => 99999u64 }
+    let sp = match find_pos(pw_hit.text, "1 failed") { .Some(p) => p, .None => 0u64 }
+    assert(dp < sp)
+
+    let clean_lint = "Checking formatting...\n"
+    let l_hit = must_hit(filter_eslint_prettier(clean_lint, 0i32), "expected lint clean")
+    assert(l_hit.text == "clean")
+
+    let vite_raw = "transforming (120) src/main.tsx\nrendering chunks (4)\ncomputing gzip size...\ndist/assets/index.js   412.50 kB │ gzip: 120.00 kB\nbuilt in 1.23s\n"
+    let v_hit = must_hit(filter_pkg_runner(["run", "build"], vite_raw, 0i32), "expected vite build hit")
+    assert(v_hit.filter_name == "js_build")
+    assert(!v_hit.text.contains("transforming"))
+    assert(!v_hit.text.contains("dist/assets/index.js"))
+    assert(v_hit.text.contains("built in 1.23s"))
+
+    let pnpm_raw = "Progress: resolved 10, reused 10\nPackages: +2\nnpm notice New minor version available\ndone\n"
+    let pkg_hit = must_hit(filter_pkg_runner(["install"], pnpm_raw, 0i32), "expected js_pkg hit")
+    assert(pkg_hit.filter_name == "js_pkg")
+    assert(!pkg_hit.text.contains("Progress:"))
+    assert(!pkg_hit.text.contains("npm notice"))
+    assert(pkg_hit.text.contains("done"))
+}
+
+test "ansi_sequences_are_stripped_before_filtering" {
+    let colored = "\u{001b}[32mOn branch main\u{001b}[0m\nnothing to commit, working tree clean\n"
+    let hit = must_hit(filter_git(["status"], colored, 0i32), "expected ansi status hit")
+    assert(hit.text == "main: clean")
+}

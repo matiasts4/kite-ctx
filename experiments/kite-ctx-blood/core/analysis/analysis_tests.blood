@@ -1,0 +1,364 @@
+namespace kite_ctx.core.analysis
+
+// Unit tests for pure analysis modules: dom_grab, free_ride, cache_diff.
+
+// ---------------------------------------------------------------------------
+// cache_diff tests
+// ---------------------------------------------------------------------------
+
+test "cache_diff classifies strict, json tail, tail fields, and prefix stable miss" {
+    let prev = "{\"system\":\"s\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    let next_json_tail = "{\"system\":\"s\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"ok\"}]}"
+    let next_tail_fields = "{\"system\":\"s\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"ok\"}],\"max_tokens\":512}"
+    let strict_next = "${prev} "
+
+    let d_strict = diff_request_pair(prev, strict_next, .None, .None, 0u64, false)
+    assert d_strict.category == PairCategory.PureAppend
+    assert d_strict.append_kind == .Some(AppendKind.Strict)
+    assert d_strict.extra_bytes == 1i64
+
+    let d_json_tail = diff_request_pair(prev, next_json_tail, .None, .None, 1u64, false)
+    assert d_json_tail.category == PairCategory.PureAppend
+    assert d_json_tail.append_kind == .Some(AppendKind.JsonTail)
+
+    let d_tail_fields = diff_request_pair(prev, next_tail_fields, .None, .None, 2u64, false)
+    assert d_tail_fields.category == PairCategory.PureAppend
+    assert d_tail_fields.append_kind == .Some(AppendKind.TailFields)
+
+    let d_miss = diff_request_pair(prev, next_json_tail, .None, .None, 3u64, true)
+    assert d_miss.category == PairCategory.PrefixStableMiss
+    assert d_miss.append_kind == .Some(AppendKind.JsonTail)
+}
+
+test "cache_diff detects mid-stream rewrite with message index and attribution" {
+    let prev_in = "{\"system\":\"s\",\"messages\":[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":\"b\"}]}"
+    let next_in_clean = "{\"system\":\"s\",\"messages\":[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":\"b\"},{\"role\":\"user\",\"content\":\"c\"}]}"
+    let next_out_mutated = "{\"system\":\"s\",\"messages\":[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":\"B-MUTATED\"},{\"role\":\"user\",\"content\":\"c\"}]}"
+
+    let d_runtime = diff_request_pair(
+        prev_in, next_out_mutated, .Some(prev_in.clone()), .Some(next_in_clean), 0u64, false,
+    )
+    assert d_runtime.category == PairCategory.MidStreamRewrite
+    assert d_runtime.attribution == DiffAttribution.Runtime
+    let .Some(div) = d_runtime.divergence else {
+        assert false
+        return
+    }
+    assert div.message_index == .Some(1u64)
+    assert div.offset > 0u64
+    assert prev_in.byte(div.offset) == 98u8
+    assert next_out_mutated.byte(div.offset) == 66u8
+
+    let d_host = diff_request_pair(
+        prev_in, next_out_mutated, .Some(prev_in.clone()), .Some(next_out_mutated.clone()), 1u64, false,
+    )
+    assert d_host.category == PairCategory.MidStreamRewrite
+    assert d_host.attribution == DiffAttribution.Host
+}
+
+test "cache_diff analyze_request_pairs summarizes sequence" {
+    let p1 = "{\"system\":\"s\",\"messages\":[{\"role\":\"user\",\"content\":\"one\"}]}"
+    let p2 = "{\"system\":\"s\",\"messages\":[{\"role\":\"user\",\"content\":\"one\"},{\"role\":\"assistant\",\"content\":\"two\"}]}"
+    let p3 = "{\"system\":\"s\",\"messages\":[{\"role\":\"user\",\"content\":\"ONE-EDITED\"},{\"role\":\"assistant\",\"content\":\"two\"}]}"
+
+    let pairs: Vec<(str, str)> = [(p1, p2.clone()), (p2, p3)]
+    let report = analyze_request_pairs(pairs)
+    assert report.total_pairs == 2u64
+    assert report.pure_append == 1u64
+    assert report.mid_stream_rewrite == 1u64
+    assert report.prefix_stable_miss == 0u64
+    if report.pairs.get_view(1u64) is .Some(second) {
+        if second.divergence is .Some(d) {
+            assert d.message_index == .Some(0u64)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// dom_grab tests
+// ---------------------------------------------------------------------------
+
+test "dom_grab allowlists 16 css props and normalizes camelCase" {
+    let styles: Map<str, str> = Map.new()
+    styles.insert("display", "flex")
+    styles.insert("flexDirection", "column")
+    styles.insert("backgroundColor", "rgb(10, 12, 16)")
+    styles.insert("gridTemplateColumns", "1fr 1fr")
+    styles.insert("fontSize", "14px")
+    styles.insert("boxShadow", "0 4px 12px black")
+    styles.insert("zIndex", "99")
+    styles.insert("cursor", "pointer")
+
+    let allowed = allowed_computed_style_props()
+    assert allowed.len() == 16u64
+
+    let filtered = filter_computed_styles(styles)
+    assert filtered.len() == 5u64
+    assert filtered.get_view_str("display") == .Some("flex")
+    assert filtered.get_view_str("flex-direction") == .Some("column")
+    assert filtered.get_view_str("background-color") == .Some("rgb(10, 12, 16)")
+    assert filtered.get_view_str("grid-template-columns") == .Some("1fr 1fr")
+    assert filtered.get_view_str("font-size") == .Some("14px")
+    assert !filtered.contains("box-shadow")
+    assert !filtered.contains("z-index")
+    assert !filtered.contains("cursor")
+}
+
+fn repeat_str(s: str, n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() * n)
+    let i: u64 = 0u64
+    while i < n {
+        b.push_str(s)
+        i += 1u64
+    }
+    try {
+        std.bytes.Bytes.into_str(move b)?
+    } catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+test "dom_grab elides svg style and script subtrees" {
+    let init_data = repeat_str("a", 80u64)
+    let path_data = repeat_str("M10 10 ", 20u64)
+    let html = "<div><script>window.__INIT__ = '${init_data}';</script><style>.x { color: red; padding: 12px; margin: 4px; background: #fff; }</style><svg viewBox=\"0 0 24 24\"><path d=\"${path_data}\"/></svg><span>Keep me</span></div>"
+    let elided = elide_dom_noise(html, true)
+    assert elided.contains("<script [elided:")
+    assert elided.contains("<style [elided:")
+    assert elided.contains("<svg [elided:")
+    assert elided.contains("<span>Keep me</span>")
+    assert !elided.contains("window.__INIT__")
+}
+
+test "dom_grab redacts secrets passwords and optional emails" {
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("type", "password")
+    attrs.insert("value", "hunter2-secret")
+    attrs.insert("data-token", "tok_live_123456")
+    attrs.insert("id", "login-input")
+
+    let input = DomGrabInput.default()
+    input.tag = "input"
+    input.aria_name = .Some("Bearer sk-ant-api03-secretvalue1234567890")
+    input.text_preview = .Some("Contact dev@example.com for help")
+    input.outer_html = "<input type=\"password\" value=\"supersecret123\" data-note=\"Bearer eyJhbGciOiJIUzI1NiJ9.abcdef.ghijkl\" />"
+    input.attributes = attrs
+
+    let keep_email = normalize_dom_grab(input, DomGrabConfig.default())
+    assert keep_email.attributes.get_view_str("value") == .Some("[REDACTED]")
+    assert keep_email.attributes.get_view_str("data-token") == .Some("[REDACTED]")
+    assert keep_email.attributes.get_view_str("id") == .Some("login-input")
+    assert !keep_email.outer_html.contains("supersecret123")
+    assert !keep_email.outer_html.contains("eyJhbGciOiJIUzI1NiJ9")
+    if keep_email.text_preview is .Some(tp) {
+        assert tp.contains("dev@example.com")
+    } else {
+        assert false
+    }
+
+    let strip_cfg = DomGrabConfig.default()
+    strip_cfg.redact_emails = true
+    let redacted = normalize_dom_grab(input, strip_cfg)
+    assert redacted.text_preview == .Some("Contact [REDACTED_EMAIL] for help")
+}
+
+test "dom_grab caps outer_html at 1536 bytes and spills via CcrSink" {
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("<section>")
+    let i: u64 = 0u64
+    while i < 80u64 {
+        b.push_str("<p>paragraph-${i} Bearer tok_secret_${i} payload content</p>")
+        i += 1u64
+    }
+    b.push_str("</section>")
+    let body = std.bytes.Bytes.into_str(move b)?
+
+    let input = DomGrabInput.default()
+    input.tag = "section"
+    input.outer_html = body
+
+    let normalized = provide { kite_ctx.core.PureHashCcrSink } {
+        normalize_dom_grab_ccr(input, DomGrabConfig.default())
+    }
+    assert normalized.spill.truncated
+    assert normalized.outer_html.len() <= DEFAULT_DOM_GRAB_MAX_HTML_BYTES
+    let .Some(h) = normalized.spill.ccr_hash else {
+        assert false
+        return
+    }
+    assert normalized.outer_html.contains("<<ccr:${h}>>")
+}
+
+// ---------------------------------------------------------------------------
+// free_ride tests
+// ---------------------------------------------------------------------------
+
+fn mk_msg(
+    id: str,
+    role: FoldRole,
+    ct: FoldContentType,
+    text: str,
+    tool_name: Option<str>,
+    tool_call_id: Option<str>,
+) -> FoldMessage {
+    FoldMessage {
+        id: id.clone()
+        role: role
+        content_type: ct
+        text: text.clone()
+        tool_name: tool_name.clone()
+        tool_call_id: tool_call_id.clone()
+    }
+}
+
+test "free_ride cache economics provider ttls" {
+    let ant = CacheEconomics.for_provider("anthropic")
+    assert ant.ttl_secs == 300.0
+    assert ant.write_factor == 1.25
+    assert ant.read_factor == 0.10
+
+    let oai = CacheEconomics.for_provider("openai")
+    assert oai.ttl_secs == 600.0
+
+    let gem = CacheEconomics.for_provider("gemini")
+    assert gem.ttl_secs == 3600.0
+}
+
+test "free_ride hot prefix never mutates and keeps zero comp_repay" {
+    let clock = SessionTtlClock.new()
+    let cfg = FreeRideConfig.default()
+    let latch = ViewLatchState.default()
+    let messages: Vec<FoldMessage> = [
+        mk_msg("sys", FoldRole.System, FoldContentType.Text, "You are Kite.", .None, .None),
+    ]
+    let now_ms: i64 = 1000000i64
+    let payload = repeat_str("x", 9000u64)
+    let turn: u64 = 0u64
+    while turn < 10u64 {
+        messages.push(mk_msg("u${turn}", FoldRole.User, FoldContentType.Text, "Turn ${turn}", .None, .None))
+        messages.push(mk_msg("tr${turn}", FoldRole.Tool, FoldContentType.ToolResult, payload, .Some("read_file"), .Some("c${turn}")))
+        let out = evaluate_and_apply_free_ride(mut clock, "s-hot", messages, mut latch, now_ms, cfg)
+        assert out.temperature == PrefixTemperature.Hot
+        assert !out.compacted
+        assert out.comp_repay_tokens == 0u64
+        assert out.messages.len() == messages.len()
+        now_ms += 15000i64
+        turn += 1u64
+    }
+    let stats = SessionTtlClock.stats(clock)
+    assert stats.hot_turns_preserved == 10u64
+    assert stats.cold_boundary_compactions == 0u64
+    assert stats.total_comp_repay_tokens == 0u64
+}
+
+test "free_ride cold boundary compacts with zero comp_repay and preserves anchors" {
+    let clock = SessionTtlClock.new()
+    let cfg = FreeRideConfig.default()
+    let latch = ViewLatchState.default()
+    latch.entries.insert("m00001", ViewLatchEntry { text: .Some("latched"), hidden: false })
+
+    let messages: Vec<FoldMessage> = [
+        mk_msg("sys", FoldRole.System, FoldContentType.Text, "System prompt.", .None, .None),
+    ]
+    let think_pad = repeat_str("z", 2600u64)
+    let body_pad = repeat_str("source payload line\n", 180u64)
+    let i: u64 = 0u64
+    while i < 30u64 {
+        let cid = "c${i}"
+        let line_no = i + 10u64
+        let anchor = "ANCHOR: src/mod_${i}.rs:${line_no} keep invariant_${i}"
+        messages.push(mk_msg("r${i}", FoldRole.Assistant, FoldContentType.Reasoning, "think ${i}: ${think_pad}", .None, .None))
+        messages.push(mk_msg("tc${i}", FoldRole.Assistant, FoldContentType.ToolCall, "read src/mod_${i}.rs", .Some("read_file"), .Some(cid.clone())))
+        messages.push(mk_msg("tr${i}", FoldRole.Tool, FoldContentType.ToolResult, "${anchor}\n${body_pad}", .Some("read_file"), .Some(cid)))
+        i += 1u64
+    }
+    messages.push(mk_msg("tail_u", FoldRole.User, FoldContentType.Text, "Continue.", .None, .None))
+
+    let t0: i64 = 10000000i64
+    let warm = evaluate_and_apply_free_ride(mut clock, "s-cold", messages, mut latch, t0, cfg)
+    assert !warm.compacted
+
+    let cold = provide { kite_ctx.core.PureHashCcrSink } {
+        evaluate_and_apply_free_ride_ccr(mut clock, "s-cold", messages, mut latch, t0 + 360000i64, cfg)
+    }
+    assert cold.temperature == PrefixTemperature.ColdBoundary
+    assert cold.compacted
+    assert cold.idle_secs == 360u64
+    assert cold.comp_repay_tokens == 0u64
+    assert cold.reduction_pct >= 60.0
+    assert cold.reasoning_dropped >= 28u64
+    assert cold.tool_results_masked >= 28u64
+    assert latch.entries.is_empty()
+    assert cold.ccr_handles.len() >= 28u64
+}
+
+test "free_ride emergency window guard triggers at 90 pct even when hot" {
+    let clock = SessionTtlClock.new()
+    let cfg = FreeRideConfig {
+        provider: "anthropic"
+        ttl_secs_override: .None
+        window_tokens: 1000u64
+        emergency_ratio: 0.90
+        min_tokens_to_compact: 100u64
+        preserve_recent_messages: 1u64
+        reasoning_drop_threshold_chars: 2048u64
+        min_tool_result_chars_to_mask: 200u64
+    }
+    let latch = ViewLatchState.default()
+    let big = repeat_str("a", 3800u64)
+    let messages: Vec<FoldMessage> = [
+        mk_msg("tr1", FoldRole.Tool, FoldContentType.ToolResult, "ERROR: src/lib.rs:42 boom\n${big}", .Some("bash"), .Some("c1")),
+        mk_msg("u1", FoldRole.User, FoldContentType.Text, "Fix it", .None, .None),
+    ]
+    let t0: i64 = 5000000i64
+    let _ = evaluate_and_apply_free_ride(mut clock, "s-em", messages, mut latch, t0, cfg)
+    let res = evaluate_and_apply_free_ride(mut clock, "s-em", messages, mut latch, t0 + 5000i64, cfg)
+    assert res.temperature == PrefixTemperature.EmergencyWindowGuard
+    assert res.compacted
+    assert res.tool_results_masked == 1u64
+    assert SessionTtlClock.stats(clock).emergency_compactions == 1u64
+}
+
+test "free_ride json wire helper masks aged tool results on cold boundary only" {
+    let clock = SessionTtlClock.new()
+    let cfg = FreeRideConfig {
+        provider: "anthropic"
+        ttl_secs_override: .None
+        window_tokens: 200000u64
+        emergency_ratio: 0.90
+        min_tokens_to_compact: 500u64
+        preserve_recent_messages: 1u64
+        reasoning_drop_threshold_chars: 100u64
+        min_tool_result_chars_to_mask: 200u64
+    }
+    let t_pad = repeat_str("t", 400u64)
+    let d_pad = repeat_str("data ", 500u64)
+    let m_pad = repeat_str("match ", 200u64)
+    let m0 = std.json.Value.parse("{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"${t_pad}\"},{\"type\":\"text\",\"text\":\"Checking.\"}]}")?
+    let m1 = std.json.Value.parse("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_1\",\"content\":\"DECISION: src/main.rs:99 keep\\n${d_pad}\"}]}")?
+    let m2 = std.json.Value.parse("{\"role\":\"tool\",\"name\":\"grep\",\"content\":\"ERROR: src/foo.rs:12 missing\\n${m_pad}\"}")?
+    let m3 = std.json.Value.parse("{\"role\":\"user\",\"content\":\"What next?\"}")?
+    let msgs: Vec<std.json.Value> = [move m0, move m1, move m2, move m3]
+    let t0: i64 = 1000000i64
+    let r0 = compact_json_messages_if_cold(mut clock, "s-wire", "anthropic", mut msgs, t0, cfg)
+    assert r0 is .None
+    let r1 = compact_json_messages_if_cold(mut clock, "s-wire", "anthropic", mut msgs, t0 + 20000i64, cfg)
+    assert r1 is .None
+    let .Some(summary) = compact_json_messages_if_cold(mut clock, "s-wire", "anthropic", mut msgs, t0 + 350000i64, cfg) else {
+        assert false
+        return
+    }
+    assert summary.temperature == PrefixTemperature.ColdBoundary
+    assert summary.comp_repay_tokens == 0u64
+    assert summary.reasoning_dropped == 1u64
+    assert summary.tool_results_masked == 2u64
+    if msgs.get_view(2u64) is .Some(g) {
+        assert g.encode().contains("ERROR: src/foo.rs:12 missing")
+    } else {
+        assert false
+    }
+}

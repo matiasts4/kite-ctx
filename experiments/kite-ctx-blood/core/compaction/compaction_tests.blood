@@ -1,0 +1,393 @@
+namespace kite_ctx.core.compaction
+
+priv fn r_msg(id: str, len: u64) -> ReasoningMessageView {
+    ReasoningMessageView {
+        id: id.clone()
+        role: "assistant"
+        is_reasoning: true
+        is_tool_call: false
+        is_tool_result: false
+        tool_call_id: .None
+        text_len: len
+    }
+}
+
+priv fn a_msg(id: str, len: u64) -> ReasoningMessageView {
+    ReasoningMessageView {
+        id: id.clone()
+        role: "assistant"
+        is_reasoning: false
+        is_tool_call: false
+        is_tool_result: false
+        tool_call_id: .None
+        text_len: len
+    }
+}
+
+priv fn tc_msg(id: str, call_id: str) -> ReasoningMessageView {
+    ReasoningMessageView {
+        id: id.clone()
+        role: "assistant"
+        is_reasoning: false
+        is_tool_call: true
+        is_tool_result: false
+        tool_call_id: .Some(call_id.clone())
+        text_len: 32u64
+    }
+}
+
+priv fn tr_msg(id: str, call_id: str) -> ReasoningMessageView {
+    ReasoningMessageView {
+        id: id.clone()
+        role: "user"
+        is_reasoning: false
+        is_tool_call: false
+        is_tool_result: true
+        tool_call_id: .Some(call_id.clone())
+        text_len: 64u64
+    }
+}
+
+priv fn f_msg(id: str, role: FoldRole, text: str) -> FoldMessage {
+    FoldMessage {
+        id: id.clone()
+        role: role
+        content_type: .Text
+        text: text.clone()
+        tool_name: .None
+        tool_call_id: .None
+    }
+}
+
+priv fn c_item(id: str, kind: str, text: str, tool_name: Option<str>, failed: bool) -> CompactableItem {
+    CompactableItem {
+        id: id.clone()
+        kind: kind.clone()
+        text: text.clone()
+        tool_name: tool_name.clone()
+        failed: failed
+    }
+}
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push_str(s)
+        i += 1u64
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed { .. } => ""
+    }
+}
+
+test "reasoning_drop drops closed rounds and spares inflight round" {
+    let msgs: Vec<ReasoningMessageView> = [
+        r_msg("r1a", 1200u64),
+        r_msg("r1b", 1200u64),
+        a_msg("a1", 40u64),
+        tc_msg("tc1", "c1"),
+        tr_msg("tr1", "c1"),
+        r_msg("r2", 5000u64),
+        tc_msg("tc2", "c2"),
+        tr_msg("tr2", "c2"),
+    ]
+    let drops = plan_closed_round_reasoning_drops(msgs, ReasoningDropConfig.default())
+    assert drops.contains("r1a")
+    assert drops.contains("r1b")
+    assert !drops.contains("r2")
+    assert !drops.contains("a1")
+}
+
+test "reasoning_drop respects strict_echo and enabled kill switches" {
+    let msgs: Vec<ReasoningMessageView> = [
+        r_msg("r1", 4096u64),
+        tc_msg("tc1", "c1"),
+        tr_msg("tr1", "c1"),
+        a_msg("final", 20u64),
+    ]
+    let strict_cfg = ReasoningDropConfig { enabled: true, threshold_chars: 2048u64, tail: false, strict_echo: true }
+    assert plan_closed_round_reasoning_drops(msgs, strict_cfg).is_empty()
+
+    let disabled_cfg = ReasoningDropConfig { enabled: false, threshold_chars: 2048u64, tail: false, strict_echo: false }
+    assert plan_closed_round_reasoning_drops(msgs, disabled_cfg).is_empty()
+}
+
+test "reasoning_drop respects threshold and tail option" {
+    let msgs: Vec<ReasoningMessageView> = [
+        r_msg("r_small", 2048u64),
+        tc_msg("tc1", "c1"),
+        tr_msg("tr1", "c1"),
+        r_msg("r_tail", 3000u64),
+        a_msg("a_mid", 50u64),
+        a_msg("a_final", 50u64),
+    ]
+    let no_tail = plan_closed_round_reasoning_drops(msgs, ReasoningDropConfig.default())
+    assert no_tail.is_empty()
+
+    let tail_cfg = ReasoningDropConfig { enabled: true, threshold_chars: 2048u64, tail: true, strict_echo: false }
+    let with_tail = plan_closed_round_reasoning_drops(msgs, tail_cfg)
+    assert with_tail.contains("r_tail")
+    assert !with_tail.contains("r_small")
+}
+
+test "view_latch replays latched bytes across quiet turns ignoring drift" {
+    let pre: Vec<FoldMessage> = [
+        f_msg("u1", .User, "hello"),
+        f_msg("a1", .Assistant, "original long output"),
+    ]
+    let post1: Vec<FoldMessage> = [
+        f_msg("u1", .User, "hello"),
+        f_msg("a1", .Assistant, "rewritten v1"),
+    ]
+    let refs = Map.new<str, str>()
+    refs.insert("u1", "m00001")
+    refs.insert("a1", "m00002")
+    let digest = view_latch_config_digest(true, true, 4096u64)
+    let latch = ViewLatchState.default()
+
+    let out1 = apply_view_latch(pre, post1, refs, mut latch, digest)
+    assert out1[1u64].text == "rewritten v1"
+
+    let pre2: Vec<FoldMessage> = [
+        f_msg("u1", .User, "hello"),
+        f_msg("a1", .Assistant, "original long output"),
+        f_msg("u2", .User, "follow up"),
+    ]
+    let post2: Vec<FoldMessage> = [
+        f_msg("u1", .User, "hello (drifted)"),
+        f_msg("u2", .User, "follow up"),
+    ]
+    refs.insert("u2", "m00003")
+    let out2 = apply_view_latch(pre2, post2, refs, mut latch, digest)
+    assert out2.len() == 3u64
+    assert out2[0u64].text == "hello"
+    assert out2[1u64].text == "rewritten v1"
+    assert out2[2u64].text == "follow up"
+}
+
+test "view_latch reset and config digest change release latched entries" {
+    let pre: Vec<FoldMessage> = [f_msg("u1", .User, "raw")]
+    let post1: Vec<FoldMessage> = [f_msg("u1", .User, "v1")]
+    let post2: Vec<FoldMessage> = [f_msg("u1", .User, "v2")]
+    let post3: Vec<FoldMessage> = [f_msg("u1", .User, "v3")]
+    let refs = Map.new<str, str>()
+    refs.insert("u1", "m00001")
+    let d1 = view_latch_config_digest(true, true, 4096u64)
+    let d2 = view_latch_config_digest(true, false, 4096u64)
+    let latch = ViewLatchState.default()
+
+    let out1 = apply_view_latch(pre, post1, refs, mut latch, d1)
+    assert out1[0u64].text == "v1"
+
+    reset_view_latches(mut latch)
+    let out2 = apply_view_latch(pre, post2, refs, mut latch, d1)
+    assert out2[0u64].text == "v2"
+
+    let out3 = apply_view_latch(pre, post3, refs, mut latch, d2)
+    assert out3[0u64].text == "v3"
+    assert latch.config_digest == d2
+}
+
+test "view_latch keeps hidden messages hidden on quiet turns" {
+    let pre: Vec<FoldMessage> = [
+        f_msg("u1", .User, "keep"),
+        f_msg("t1", .Tool, "drop me"),
+    ]
+    let post1: Vec<FoldMessage> = [f_msg("u1", .User, "keep")]
+    let refs = Map.new<str, str>()
+    refs.insert("u1", "m00001")
+    refs.insert("t1", "m00002")
+    let digest = view_latch_config_digest(true, true, 1024u64)
+    let latch = ViewLatchState.default()
+
+    let out1 = apply_view_latch(pre, post1, refs, mut latch, digest)
+    assert out1.len() == 1u64
+
+    let out2 = apply_view_latch(pre, pre, refs, mut latch, digest)
+    assert out2.len() == 1u64
+    assert out2[0u64].id == "u1"
+}
+
+test "tool_output_cap passthrough under cap and empty input" {
+    let raw = "ok: 3 checks passed\nwarning: none\n"
+    let res = cap_tool_output_default(raw, "mcp_status", true)
+    assert !res.truncated
+    assert res.text == raw
+    assert res.raw_bytes == raw.len()
+    assert res.capped_bytes == raw.len()
+    assert res.ccr_hash == .None
+    assert res.tokens_saved == 0u64
+
+    let empty = cap_tool_output_default("", " ", false)
+    assert !empty.truncated
+    assert empty.text == ""
+    assert empty.summary.contains("tool_output_cap(tool)")
+}
+
+test "tool_output_cap truncates over 16kb and spills deterministic ccr marker" {
+    let body = repeat_str("row-verbose diagnostic payload line padding for tool output cap verification\n", 450u64)
+    let raw = "HEAD_ANCHOR: tool execution started\n${body}TAIL_ANCHOR: tool execution complete"
+    assert raw.len() > DEFAULT_TOOL_OUTPUT_CAP_BYTES * 2u64
+
+    let res = cap_tool_output_default(raw, "mcp_search", true)
+    assert res.truncated
+    assert res.capped_bytes <= DEFAULT_TOOL_OUTPUT_CAP_BYTES
+    assert res.tokens_saved > 0u64
+    assert res.text.contains("HEAD_ANCHOR: tool execution started")
+    assert res.text.contains("TAIL_ANCHOR: tool execution complete")
+    assert res.ccr_hash is .Some(_)
+    if res.ccr_hash is .Some(hash) {
+        assert res.text.contains("<<ccr:${hash}>>")
+        assert res.summary.contains(hash)
+    }
+
+    let no_ccr = cap_tool_output_default(raw, "native_exec", false)
+    assert no_ccr.truncated
+    assert no_ccr.ccr_hash == .None
+    assert no_ccr.summary.contains("no CCR store")
+}
+
+test "tool_output_cap redacts secrets and preserves utf8 boundaries" {
+    let secret_bearer = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload123.sig456"
+    let secret_key = "api_key=sk-testsecretkeyvalue1234567890"
+    let short_raw = "header: ${secret_bearer}\n${secret_key}\n"
+
+    let cfg = ToolOutputCapConfig {
+        max_bytes: DEFAULT_TOOL_OUTPUT_CAP_BYTES
+        head_ratio: GENERAL_HEAD_RATIO
+        tool_name: "redacted_inline"
+        redact_secrets: true
+    }
+    let redacted = cap_tool_output(short_raw, cfg, true)
+    assert !redacted.truncated
+    assert !redacted.text.contains("sig456")
+    assert !redacted.text.contains("sk-testsecretkeyvalue1234567890")
+    assert redacted.text.contains("[REDACTED]")
+
+    let utf8_body = repeat_str("日本語テスト出力行\n", 1200u64)
+    let utf8_raw = "inicio 🚀\n${utf8_body}fin ✅"
+    let utf8_cfg = ToolOutputCapConfig {
+        max_bytes: 2048u64
+        head_ratio: 0.4
+        tool_name: "utf8_tool"
+        redact_secrets: false
+    }
+    let ures = cap_tool_output(utf8_raw, utf8_cfg, false)
+    assert ures.truncated
+    assert ures.capped_bytes <= 2048u64
+    assert ures.text.contains("inicio 🚀")
+    assert ures.text.contains("fin ✅")
+}
+
+test "terminal_context strips ansi osc csi bel and collapses spinners" {
+    let raw = "\x1b]0;build-window\x07\x1b[32mPASS\x1b[0m \x1b[1;34msrc/lib.rs\x1b[0m\r\n\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\x07\n"
+    let cleaned = strip_terminal_escapes(raw)
+    assert cleaned == "PASS src/lib.rs\nlink\n"
+
+    let prog = "Downloading 10%\rDownloading 50%\rDownloading 100%\n⠋ Compiling crate\n⠙ Compiling crate\n⠹ Compiling crate\nDownloading [=>   ] 20%\nDownloading [==>  ] 60%\nDownloading [====>] 100%\n\n\n\nDone!"
+    let res = normalize_terminal_context_default(prog, false)
+    assert !res.truncated
+    assert res.text == "Downloading 100%\n⠹ Compiling crate\nDownloading [====>] 100%\n\nDone!"
+    assert res.collapsed_lines >= 6u64
+}
+
+test "terminal_context caps at 6144 bytes with ccr marker and utf8 safety" {
+    let lines = repeat_str("step-001: compiling module payload segment with diagnostic details padding\n", 220u64)
+    let raw = "HEAD_MARKER: cargo build --release\n${lines}TAIL_MARKER: error[E0599] method not found in ContextEngine"
+    let res = normalize_terminal_context_default(raw, true)
+    assert res.truncated
+    assert res.normalized_bytes <= DEFAULT_TERMINAL_CONTEXT_MAX_BYTES
+    assert res.text.contains("HEAD_MARKER: cargo build --release")
+    assert res.text.contains("TAIL_MARKER: error[E0599] method not found in ContextEngine")
+    if res.ccr_hash is .Some(hash) {
+        assert res.text.contains("<<ccr:${hash}>>")
+    } else {
+        assert false
+    }
+
+    let empty = normalize_terminal_context_default("", false)
+    assert empty.text == ""
+    assert !empty.truncated
+}
+
+test "thread_compactor handles empty and short threads" {
+    let cfg = ThreadCompactionConfig.default()
+    let empty_items: Vec<CompactableItem> = []
+    let empty = compact_thread_items(empty_items, .None, cfg, false)
+    assert empty.kept_tail_from_index == 0u64
+    assert empty.tokens_before == 0u64
+    assert empty.tokens_after == 0u64
+    assert empty.checkpoint_markdown.is_empty()
+
+    let short_items: Vec<CompactableItem> = [
+        c_item("u1", "user", "Fix the bug", .None, false),
+        c_item("a1", "assistant", "Done!", .None, false),
+    ]
+    let sres = compact_thread_items(short_items, .None, cfg, false)
+    assert sres.kept_tail_from_index == 0u64
+    assert sres.tokens_after == sres.tokens_before
+    assert !sres.made_meaningful_reduction()
+}
+
+test "thread_compactor drops reasoning spills ccr and preserves en es corrections" {
+    let big_body = repeat_str("verbose build output line ", 60u64)
+    let big_log = "Reading src/chat/runtime.rs and src/lib.rs\n${big_body}\nFATAL: assertion failed at line 42"
+    let items: Vec<CompactableItem> = [
+        c_item("u1", "user", "Implement session compaction cleanly", .None, false),
+        c_item("r1", "reasoning", "Internal scratchpad reasoning that should be dropped", .None, false),
+        c_item("t1", "tool", big_log, .Some("cargo_test"), true),
+        c_item("u2", "user", "No, actually use deterministic extraction instead of LLM", .None, false),
+        c_item("u3", "user", "En vez de borrar mensajes, mantené el historial intacto", .None, false),
+        c_item("r2", "thinking", "Another closed-round thinking block", .None, false),
+        c_item("u4", "user", "Now wire the IPC command", .None, false),
+        c_item("a4", "assistant", "Wiring it now.", .None, false),
+    ]
+    let cfg = ThreadCompactionConfig {
+        keep_recent_turns: 1u64
+        max_checkpoint_chars: 6000u64
+        max_tool_preview_chars: 180u64
+    }
+    let res = compact_thread_items(items, .Some("Focus on IPC"), cfg, true)
+    assert res.kept_tail_from_index == 6u64
+    assert res.dropped_reasoning_blocks == 2u64
+    assert res.masked_tool_outputs == 1u64
+    assert res.preserved_corrections == 2u64
+    assert res.ccr_hashes.len() == 1u64
+    assert res.tokens_after < res.tokens_before
+    assert res.made_meaningful_reduction()
+
+    let md = res.checkpoint_markdown
+    assert md.contains("## Focus")
+    assert md.contains("## Objective")
+    assert md.contains("## User Corrections & Constraints")
+    assert md.contains("## Touched Files & Tool Receipts")
+    assert md.contains("## Open Errors & Unresolved Issues")
+    assert md.contains("src/chat/runtime.rs")
+    assert !md.contains("Internal scratchpad reasoning")
+    assert md.contains("<<ccr:${res.ccr_hashes[0u64]}>>")
+}
+
+test "thread_compactor compacts heavy tool threads with few user turns" {
+    let items: Vec<CompactableItem> = []
+    let turn: u64 = 0u64
+    while turn < 3u64 {
+        items.push(c_item("u${turn}", "user", "Investigate voice mode issue turn ${turn}", .None, false))
+        let step: u64 = 0u64
+        while step < 20u64 {
+            items.push(c_item("r${turn}-${step}", "reasoning", repeat_str("analysis ", 20u64), .None, false))
+            items.push(c_item("t${turn}-${step}", "tool", "Reading src/voice/turn_${turn}.rs\n${repeat_str("tool payload line ", 40u64)}", .Some("read_file"), false))
+            step += 1u64
+        }
+        items.push(c_item("a${turn}", "assistant", "Summary for turn ${turn}.", .None, false))
+        turn += 1u64
+    }
+    let res = compact_thread_items(items, .None, ThreadCompactionConfig.default(), true)
+    assert res.kept_tail_from_index > 0u64
+    assert res.tokens_after < res.tokens_before
+    assert res.masked_tool_outputs > 0u64
+    assert res.dropped_reasoning_blocks > 0u64
+    assert !res.checkpoint_markdown.trim_view().is_empty()
+}

@@ -1,0 +1,452 @@
+namespace kite_ctx.store.fold
+
+/// Category of volatile prompt tokens that can break provider KV prefix caches.
+@derive(Copy, Eq, Show, std.Json)
+pub enum VolatileCategory {
+    Uuid
+    IsoTimestamp
+    RelativeTimestamp
+    JwtToken
+    HexHash
+    DomVolatileAttr
+}
+
+/// Non-mutating warning describing a volatile span found inside a system prompt.
+@derive(Eq, Show, std.Json)
+pub struct VolatileFinding {
+    pub category: VolatileCategory
+    pub start: u64
+    pub end: u64
+    pub matched: str
+    pub suggestion: str
+}
+
+/// Provider-specific prompt caching economics.
+@derive(Show)
+pub struct CacheEconomics {
+    pub provider: str
+    pub write_factor: f64
+    pub read_factor: f64
+    pub ttl_secs: f64
+}
+
+pub fn CacheEconomics.for_provider(provider: str) -> CacheEconomics {
+    let low = std.text.ascii_lower_str(provider.trim())
+    match low {
+        "anthropic" => CacheEconomics { provider: "anthropic", write_factor: 1.25, read_factor: 0.10, ttl_secs: 300.0 }
+        "claude" => CacheEconomics { provider: "anthropic", write_factor: 1.25, read_factor: 0.10, ttl_secs: 300.0 }
+        "bedrock" => CacheEconomics { provider: "anthropic", write_factor: 1.25, read_factor: 0.10, ttl_secs: 300.0 }
+        "openai" => CacheEconomics { provider: "openai", write_factor: 1.0, read_factor: 0.50, ttl_secs: 600.0 }
+        "codex" => CacheEconomics { provider: "openai", write_factor: 1.0, read_factor: 0.50, ttl_secs: 600.0 }
+        "gemini" => CacheEconomics { provider: "gemini", write_factor: 1.0, read_factor: 0.10, ttl_secs: 3600.0 }
+        "google" => CacheEconomics { provider: "gemini", write_factor: 1.0, read_factor: 0.10, ttl_secs: 3600.0 }
+        "antigravity" => CacheEconomics { provider: "gemini", write_factor: 1.0, read_factor: 0.10, ttl_secs: 3600.0 }
+        _ => CacheEconomics { provider: "generic", write_factor: 1.0, read_factor: 0.50, ttl_secs: 300.0 }
+    }
+}
+
+/// Result of `plan_live_zone`, `plan_voice_window`, `plan_thread_window`, or `plan_browser_window`.
+@derive(Eq, Show, std.Json)
+pub struct LiveZonePlan {
+    pub session_id: str
+    pub frozen_message_count: u64
+    pub live_start_index: u64
+    pub prefix_hit: bool
+    pub allow_compaction: bool
+}
+
+/// Break-even evaluation result for mutating an already-cached historical message slot.
+@derive(Show, std.Json)
+pub struct NetCostDecision {
+    pub allow_mutation: bool
+    pub benefit: f64
+    pub penalty: f64
+    pub p_alive: f64
+}
+
+priv fn collect_regex_findings(mut out: Vec<VolatileFinding>, pattern: str, text: str, category: VolatileCategory, suggestion: str) {
+    let m = regex.Matcher.compile(pattern, .{}) catch {
+        _ => return
+    }
+    let at: u64 = 0u64
+    while at <= text.len() {
+        let .Some(sp) = regex.find_at(m, text, at) else {
+            break
+        }
+        let s: view str = text[sp.lo..sp.hi]
+        out.push(VolatileFinding {
+            category: category
+            start: sp.lo
+            end: sp.hi
+            matched: s.to_owned()
+            suggestion: suggestion.clone()
+        })
+        if sp.hi > at {
+            at = sp.hi
+        } else {
+            at += 1u64
+        }
+    }
+}
+
+/// Structural (non-mutating) scanner detecting volatile tokens in a system prompt.
+pub fn scan_volatile_tokens(system_prompt: str) -> Vec<VolatileFinding> {
+    let findings: Vec<VolatileFinding> = []
+
+    collect_regex_findings(
+        mut findings,
+        "\\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\b",
+        system_prompt,
+        .Uuid,
+        "Move per-session UUID out of static system prompt prefix into dynamic tail message",
+    )
+    collect_regex_findings(
+        mut findings,
+        "\\b\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:?\\d{2})?\\b",
+        system_prompt,
+        .IsoTimestamp,
+        "Move wall-clock timestamp into trailing user/context turn to preserve prefix KV cache",
+    )
+    collect_regex_findings(
+        mut findings,
+        "(?i)\\b(?:hace\\s+\\d+\\s*(?:s|seg|segundos?|m|min|minutos?|h|hr|hrs|horas?|d|d[ií]as?)|\\d+\\s*(?:s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)\\s+ago)\\b",
+        system_prompt,
+        .RelativeTimestamp,
+        "Move relative timestamp out of static system prompt prefix into dynamic tail context",
+    )
+    collect_regex_findings(
+        mut findings,
+        "\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b",
+        system_prompt,
+        .JwtToken,
+        "Strip ephemeral bearer token from prompt text",
+    )
+    collect_regex_findings(
+        mut findings,
+        "\\b(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\\b",
+        system_prompt,
+        .HexHash,
+        "Relocate volatile digest out of static system prefix",
+    )
+    collect_regex_findings(
+        mut findings,
+        "(?i)(?::r[0-9a-zA-Z]{1,8}:|\\bmui-[0-9a-zA-Z_-]{3,}\\b|\\?t=\\d{10,16}\\b|\\b(?:nonce|csrf[_-]?token|xsrf[_-]?token|_token)\\s*[=:]\\s*[\"']?[A-Za-z0-9+/=_-]{8,}[\"']?)",
+        system_prompt,
+        .DomVolatileAttr,
+        "Strip ephemeral DOM attribute (CSRF/nonce/React-MUI ID/Vite cache-buster) from cached prefix",
+    )
+
+    findings.sort_by { a, b => a.start.cmp(b.start) }
+    findings
+}
+
+/// Net-cost break-even formula:
+/// `delta_t * (w + r * (R - 1)) > p_alive * (w - r) * (S + delta_t)`.
+pub fn evaluate_net_cost(provider: str, delta_tokens: u64, suffix_tokens: u64, remaining_turns: u64, idle_secs: f64) -> NetCostDecision {
+    let econ = CacheEconomics.for_provider(provider)
+    let dt = delta_tokens.to_f64()
+    let s = suffix_tokens.to_f64()
+    let rt = if remaining_turns < 1u64 { 1.0 } else { remaining_turns.to_f64() }
+    let idle = if idle_secs < 0.0 { 0.0 } else { idle_secs }
+    let raw_p = 1.0 - (idle / econ.ttl_secs)
+    let p_alive = if raw_p < 0.0 { 0.0 } else { raw_p }
+
+    let benefit = dt * (econ.write_factor + econ.read_factor * (rt - 1.0))
+    let penalty = p_alive * (econ.write_factor - econ.read_factor) * (s + dt)
+    NetCostDecision {
+        allow_mutation: benefit > penalty
+        benefit: benefit
+        penalty: penalty
+        p_alive: p_alive
+    }
+}
+
+priv fn join_slice(items: [str], start: u64, end: u64) -> str {
+    let out: Vec<str> = []
+    let i = start
+    while i < end && i < items.len() {
+        out.push(items[i].clone())
+        i += 1u64
+    }
+    std.text.join(out, "|")
+}
+
+priv fn load_kv_row(mut db: bsqlite.Database, session_id: str) -> Option<(i64, str, i64)> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id)]
+    let rows = db.query_params("SELECT frozen_message_count, last_prefix_hash, last_turn_at FROM kv_sessions WHERE session_id = ?1", params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    let fc = match rows.rows[0u64].vals[0u64].as_i64() {
+        .Some(v) => v
+        .None => 0i64
+    }
+    let h = match rows.rows[0u64].vals[1u64].as_str() {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+    let ts = match rows.rows[0u64].vals[2u64].as_i64() {
+        .Some(v) => v
+        .None => 0i64
+    }
+    .Some((fc, move h, ts))
+}
+
+priv fn upsert_kv_row(mut db: bsqlite.Database, session_id: str, provider: str, frozen_count: u64, prefix_hash: str, now: i64, hit_delta: i64) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id)
+        bsqlite.OwnedVal.text(provider)
+        bsqlite.OwnedVal.Int(frozen_count.to_i64())
+        bsqlite.OwnedVal.text(prefix_hash)
+        bsqlite.OwnedVal.Int(now)
+        bsqlite.OwnedVal.Int(hit_delta)
+    ]
+    let sql = "INSERT INTO kv_sessions (session_id, provider, frozen_message_count, last_prefix_hash, last_turn_at, total_cached_tokens, prefix_hits) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6) ON CONFLICT(session_id) DO UPDATE SET provider = excluded.provider, frozen_message_count = excluded.frozen_message_count, last_prefix_hash = excluded.last_prefix_hash, last_turn_at = excluded.last_turn_at, prefix_hits = kv_sessions.prefix_hits + excluded.prefix_hits"
+    let _ = db.exec_params(sql, params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+}
+
+/// Compute how many prefix messages are frozen (already cached upstream) vs live delta.
+pub fn plan_live_zone(mut db: bsqlite.Database, session_id: str, provider: str, message_hashes: [str]) -> LiveZonePlan needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = kite_ctx.store.now_unix_secs()
+    let total = message_hashes.len()
+    let current_full_hash = kite_ctx.core.sha256_hex(join_slice(message_hashes, 0u64, total))
+
+    let prior = load_kv_row(mut db, session_id)?
+    let frozen_count: u64 = 0u64
+    let prefix_hit = false
+
+    if prior is .Some(p) {
+        let prev_len = if p.0 > 0i64 { p.0.to_u64() } else { 0u64 }
+        if prev_len > total { prev_len = total }
+        if prev_len > 0u64 {
+            let cur_prefix_hash = kite_ctx.core.sha256_hex(join_slice(message_hashes, 0u64, prev_len))
+            if cur_prefix_hash == p.1 {
+                frozen_count = prev_len
+                prefix_hit = true
+            }
+        }
+    }
+
+    let hit_i64: i64 = if prefix_hit { 1i64 } else { 0i64 }
+    upsert_kv_row(mut db, session_id, provider, total, current_full_hash, now, hit_i64)?
+
+    LiveZonePlan {
+        session_id: session_id.clone()
+        frozen_message_count: frozen_count
+        live_start_index: frozen_count
+        prefix_hit: prefix_hit
+        allow_compaction: false
+    }
+}
+
+/// Batch-frozen prefix planner for voice turns.
+pub fn plan_voice_window(mut db: bsqlite.Database, provider: str, static_prefix_hash: str, turn_hashes: [str], max_live_turns: u64, idle_secs: u64) -> LiveZonePlan needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = kite_ctx.store.now_unix_secs()
+    let low_prov = std.text.ascii_lower_str(provider.trim())
+    let session_id = "voice:${low_prov}:${static_prefix_hash}"
+    let live_cap = if max_live_turns < 1u64 { 1u64 } else { max_live_turns }
+    let total = turn_hashes.len()
+
+    let prior = load_kv_row(mut db, session_id)?
+    let base_frozen: u64 = 0u64
+    let prefix_hit = false
+    if prior is .Some(p) {
+        let prev_len = if p.0 > 0i64 { p.0.to_u64() } else { 0u64 }
+        if prev_len > total { prev_len = total }
+        if prev_len > 0u64 {
+            let cur_hash = kite_ctx.core.sha256_hex(join_slice(turn_hashes, 0u64, prev_len))
+            if cur_hash == p.1 {
+                base_frozen = prev_len
+                prefix_hit = true
+            }
+        } else if total > 0u64 && p.1 == kite_ctx.core.sha256_hex("") {
+            prefix_hit = true
+        }
+    }
+
+    let econ = CacheEconomics.for_provider(provider)
+    let cache_expired = idle_secs.to_f64() >= econ.ttl_secs
+
+    let frozen_turn_count: u64 = 0u64
+    let allow_compaction = false
+    if total <= live_cap {
+        frozen_turn_count = if base_frozen < total { base_frozen } else { total }
+    } else if cache_expired {
+        let target = total - live_cap
+        frozen_turn_count = target
+        allow_compaction = target > base_frozen
+    } else {
+        let overflow = total - live_cap
+        let batch_frozen = (overflow / live_cap) * live_cap
+        let target = if base_frozen > batch_frozen { base_frozen } else { batch_frozen }
+        if target > total { target = total }
+        frozen_turn_count = target
+        allow_compaction = target > base_frozen
+    }
+
+    let frozen_hash = kite_ctx.core.sha256_hex(join_slice(turn_hashes, 0u64, frozen_turn_count))
+    let hit_i64: i64 = if prefix_hit { 1i64 } else { 0i64 }
+    upsert_kv_row(mut db, session_id, provider, frozen_turn_count, frozen_hash, now, hit_i64)?
+
+    LiveZonePlan {
+        session_id: move session_id
+        frozen_message_count: frozen_turn_count
+        live_start_index: frozen_turn_count
+        prefix_hit: prefix_hit
+        allow_compaction: allow_compaction
+    }
+}
+
+/// Batch-frozen sliding-window planner for thread history (`assemble_thread_context`).
+pub fn plan_thread_window(mut db: bsqlite.Database, session_id: str, provider: str, item_hashes: [str], max_live_items: u64, batch_size: u64) -> LiveZonePlan needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = kite_ctx.store.now_unix_secs()
+    let total = item_hashes.len()
+    let live_cap = if max_live_items < 1u64 { 1u64 } else { max_live_items }
+    let batch = if batch_size < 1u64 { 1u64 } else { batch_size }
+    let kv_key = "thread:${session_id}"
+
+    let prior = load_kv_row(mut db, kv_key)?
+    let econ = CacheEconomics.for_provider(provider)
+    let cache_expired = match prior {
+        .Some(p) => {
+            let elapsed = if now > p.2 { now - p.2 } else { 0i64 }
+            elapsed.to_f64() >= econ.ttl_secs
+        }
+        .None => false
+    }
+
+    let window_start: u64 = if total <= live_cap {
+        0u64
+    } else if cache_expired {
+        total - live_cap
+    } else {
+        let overflow = total - live_cap
+        let batch_start = (overflow / batch) * batch
+        match prior {
+            .Some(p) => {
+                let prev = if p.0 > 0i64 { p.0.to_u64() } else { 0u64 }
+                if prev <= total && (total - prev) < live_cap + batch {
+                    if prev > batch_start { prev } else { batch_start }
+                } else {
+                    batch_start
+                }
+            }
+            .None => batch_start
+        }
+    }
+
+    let prefix_hit = false
+    if prior is .Some(p) {
+        let prev = if p.0 > 0i64 { p.0.to_u64() } else { 0u64 }
+        if !cache_expired && prev == window_start {
+            let colon_pos = p.1.find(":") catch { _ => std.u64.MAX }
+            if colon_pos < p.1.len() {
+                let len_str = p.1[0u64..colon_pos].clone()
+                let prev_hash = p.1[(colon_pos + 1u64)..p.1.len()].clone()
+                let prev_len = std.text.parse_u64(len_str) catch {
+                    std.Malformed => 0u64
+                    std.Overflow => 0u64
+                }
+                if prev_len > 0u64 && window_start + prev_len <= total {
+                    let cur_hash = kite_ctx.core.sha256_hex(join_slice(item_hashes, window_start, window_start + prev_len))
+                    if cur_hash == prev_hash {
+                        prefix_hit = true
+                    }
+                }
+            }
+        }
+    }
+
+    let sent_len = if total > window_start { total - window_start } else { 0u64 }
+    let sent_len_s = ""
+    std.text.push_u64(mut sent_len_s, sent_len)
+    let cur_slice_hash = kite_ctx.core.sha256_hex(join_slice(item_hashes, window_start, total))
+    let stored_meta = "${sent_len_s}:${cur_slice_hash}"
+    let hit_i64: i64 = if prefix_hit { 1i64 } else { 0i64 }
+    upsert_kv_row(mut db, kv_key, provider, window_start, stored_meta, now, hit_i64)?
+
+    LiveZonePlan {
+        session_id: session_id.clone()
+        frozen_message_count: window_start
+        live_start_index: window_start
+        prefix_hit: prefix_hit
+        allow_compaction: false
+    }
+}
+
+/// Batch-frozen prefix planner for long browser action/snapshot loops.
+pub fn plan_browser_window(mut db: bsqlite.Database, session_id: str, provider: str, turn_hashes: [str], max_live_turns: u64, batch_size: u64, idle_secs: u64) -> LiveZonePlan needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = kite_ctx.store.now_unix_secs()
+    let kv_key = "browser:${session_id}"
+    let live_cap = if max_live_turns < 1u64 { 1u64 } else { max_live_turns }
+    let batch = if batch_size < 1u64 { 1u64 } else { batch_size }
+    let total = turn_hashes.len()
+
+    let prior = load_kv_row(mut db, kv_key)?
+    let base_frozen: u64 = 0u64
+    let prefix_hit = false
+    if prior is .Some(p) {
+        let prev_len = if p.0 > 0i64 { p.0.to_u64() } else { 0u64 }
+        if prev_len > total { prev_len = total }
+        if prev_len > 0u64 {
+            let cur_hash = kite_ctx.core.sha256_hex(join_slice(turn_hashes, 0u64, prev_len))
+            if cur_hash == p.1 {
+                base_frozen = prev_len
+                prefix_hit = true
+            }
+        } else if total > 0u64 && p.1 == kite_ctx.core.sha256_hex("") {
+            prefix_hit = true
+        }
+    }
+
+    let econ = CacheEconomics.for_provider(provider)
+    let cache_expired = idle_secs.to_f64() >= econ.ttl_secs
+
+    let frozen_turn_count: u64 = 0u64
+    let allow_compaction = false
+    if total <= live_cap {
+        frozen_turn_count = if base_frozen < total { base_frozen } else { total }
+    } else if cache_expired {
+        let target = total - live_cap
+        frozen_turn_count = target
+        allow_compaction = target > base_frozen
+    } else {
+        let overflow = total - live_cap
+        let batch_frozen = (overflow / batch) * batch
+        let target = if base_frozen > batch_frozen { base_frozen } else { batch_frozen }
+        if target > total { target = total }
+        frozen_turn_count = target
+        allow_compaction = target > base_frozen
+    }
+
+    let frozen_hash = kite_ctx.core.sha256_hex(join_slice(turn_hashes, 0u64, frozen_turn_count))
+    let hit_i64: i64 = if prefix_hit { 1i64 } else { 0i64 }
+    upsert_kv_row(mut db, kv_key, provider, frozen_turn_count, frozen_hash, now, hit_i64)?
+
+    LiveZonePlan {
+        session_id: move kv_key
+        frozen_message_count: frozen_turn_count
+        live_start_index: frozen_turn_count
+        prefix_hit: prefix_hit
+        allow_compaction: allow_compaction
+    }
+}
+
+/// Read accumulated `prefix_hits` for a session key from `kv_sessions`.
+pub fn kv_prefix_hits(mut db: bsqlite.Database, session_id: str) -> i64 needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id)]
+    let rows = db.query_params("SELECT prefix_hits FROM kv_sessions WHERE session_id = ?1", params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rows.is_empty() {
+        return 0i64
+    }
+    match rows.rows[0u64].vals[0u64].as_i64() {
+        .Some(v) => v
+        .None => 0i64
+    }
+}

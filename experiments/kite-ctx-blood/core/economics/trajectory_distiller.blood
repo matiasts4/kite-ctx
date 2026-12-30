@@ -1,0 +1,821 @@
+namespace kite_ctx.core.economics
+
+// Closed-loop post-turn trajectory distillation for background skill & memory review.
+// Compresses multi-turn tool transcripts into a bounded episode representation
+// (`<= DEFAULT_DISTILLED_EPISODE_MAX_CHARS`) while preserving `<tool_call>`/`<tool_result>`
+// pairing, error-recovery transitions, viewed skill references, and user-correction cues.
+
+pub const DEFAULT_DISTILLED_EPISODE_MAX_CHARS: u64 = 6_000u64
+
+@derive(Eq, Show, std.Json)
+pub struct EpisodeToolCall {
+    pub name: str
+    pub args_summary: str = ""
+    pub output: str = ""
+    pub is_error: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EpisodeTurnInput {
+    pub role: str
+    pub text: str = ""
+    pub tool_calls: Vec<EpisodeToolCall> = []
+    pub is_error: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DistilledEpisode {
+    pub text: str
+    pub total_tool_calls: u64
+    pub error_recoveries: u64
+    pub viewed_skills: Vec<str>
+    pub user_correction_detected: bool
+    pub truncated: bool
+}
+
+priv const USER_CORRECTION_PATTERN: str = "(?i)(?:\\bno,?\\s+actually\\b|\\bactually,?\\s+no\\b|\\bwait,?\\s+no\\b|\\b(?:don['’]t|do\\s+not)\\s+(?:do|use)\\b|\\bstop\\s+(?:doing|using)\\b|\\binstead\\s+of\\b|\\brather\\s+than\\b|\\bnever\\s+(?:do|use)\\b|\\b(?:that['’]?s|that\\s+is|you['’]?re|you\\s+are)\\s+wrong\\b|\\bwrong\\s+approach\\b|\\bnot\\s+like\\s+that\\b|\\bnot\\s+what\\s+i\\s+(?:asked|wanted)\\b|\\byou\\s+forgot\\s+to\\b|\\balways\\s+use\\b|\\bcorrige\\b|\\bcorregir\\b|\\ben\\s+vez\\s+de\\b|\\ben\\s+lugar\\s+de\\b|\\bno\\s+(?:hagas|uses)\\b|\\bnunca\\s+(?:hagas|uses)\\b|\\bdeja\\s+de\\s+(?:hacer|usar)\\b|\\bsiempre\\s+(?:usa|utiliza|haz)\\b|\\busa\\s+siempre\\b|\\bprefiero\\s+que\\b|\\bno,?\\s+en\\s+realidad\\b|\\ben\\s+realidad\\s+no\\b|\\bespera,?\\s+no\\b|\\bas[ií]\\s+no\\b|\\beso\\s+est[aá]\\s+mal\\b|\\b(?:est[aá]|es)\\s+incorrect[oa]\\b|\\bequivocad[oa]\\b)"
+priv const CLOSING_TOOL_TAG_PATTERN: str = "(?i)</\\s*(tool_call|tool_result)\\b"
+
+priv fn compile_re(pattern: str) -> Option<regex.Matcher> {
+    try {
+        .Some(regex.Matcher.compile(pattern, .{})?)
+    } catch {
+        regex.Refused { .. } => .None
+    }
+}
+
+priv fn is_ws_char(c: u32) -> bool {
+    c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32
+}
+
+priv fn collapse_whitespace(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pos: u64 = 0u64
+    let n = s.len()
+    let in_ws = false
+    let wrote_any = false
+    while pos < n {
+        let dec = std.text.decode_char(s, pos)
+        let ch_end = pos + dec.len
+        if is_ws_char(dec.c) {
+            if wrote_any {
+                in_ws = true
+            }
+        } else {
+            if in_ws {
+                out.push_byte(' ')
+                in_ws = false
+            }
+            let seg: view str = s[pos..ch_end]
+            out.push_str(seg)
+            wrote_any = true
+        }
+        pos = ch_end
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed => s.to_owned()
+    }
+}
+
+/// Detects English and Spanish user-correction cues in conversational text.
+pub fn detect_user_correction(text: str) -> bool {
+    let trimmed: view str = text.trim_view()
+    if trimmed.is_empty() {
+        return false
+    }
+    let normalized = collapse_whitespace(trimmed)
+    let .Some(m) = compile_re(USER_CORRECTION_PATTERN) else {
+        return false
+    }
+    regex.is_match(m, normalized)
+}
+
+priv fn is_user_role(role: str) -> bool {
+    let norm = std.text.ascii_lower_str(role.trim())
+    norm == "user" || norm == "human"
+}
+
+priv fn normalize_viewed_skills(viewed_skills: [str]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < viewed_skills.len() {
+        let trimmed: view str = viewed_skills[i].trim_view()
+        if !trimmed.is_empty() {
+            let owned = trimmed.to_owned()
+            if seen.insert(owned.clone()) {
+                out.push(move owned)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn escape_xml_attr(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pos: u64 = 0u64
+    let n = raw.len()
+    while pos < n {
+        let dec = std.text.decode_char(raw, pos)
+        let ch_end = pos + dec.len
+        if dec.c == 38u32 {
+            out.push_str("&amp;")
+        } else if dec.c == 34u32 {
+            out.push_str("&quot;")
+        } else if dec.c == 60u32 {
+            out.push_str("&lt;")
+        } else if dec.c == 62u32 {
+            out.push_str("&gt;")
+        } else if dec.c == 13u32 || dec.c == 10u32 {
+            out.push_byte(32u8)
+        } else {
+            let seg: view str = raw[pos..ch_end]
+            out.push_str(seg)
+        }
+        pos = ch_end
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed => raw.clone()
+    }
+}
+
+priv fn sanitize_tool_tag_breakouts(raw: str) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    let .Some(m) = compile_re(CLOSING_TOOL_TAG_PATTERN) else {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pos: u64 = 0u64
+    let n = raw.len()
+    while pos <= n {
+        let hit = regex.find_at(m, raw, pos)
+        match hit {
+            .Some(span) => {
+                if span.lo > pos {
+                    let seg: view str = raw[pos..span.lo]
+                    out.push_str(seg)
+                }
+                if span.hi > span.lo + 1u64 {
+                    out.push_str("&lt;")
+                    let after_lt: view str = raw[span.lo + 1u64..span.hi]
+                    out.push_str(after_lt)
+                    pos = span.hi
+                } else {
+                    if pos >= n {
+                        break
+                    }
+                    let dec = std.text.decode_char(raw, pos)
+                    let ch_end = pos + dec.len
+                    let seg: view str = raw[pos..ch_end]
+                    out.push_str(seg)
+                    pos = ch_end
+                }
+            }
+            .None => {
+                if pos < n {
+                    let rest: view str = raw[pos..n]
+                    out.push_str(rest)
+                }
+                break
+            }
+        }
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed => raw.clone()
+    }
+}
+
+priv fn compress_tool_output_stage1(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let looks_json = (trimmed.starts_with("[") && trimmed.ends_with("]"))
+        || (trimmed.starts_with("{") && trimmed.ends_with("}"))
+    if looks_json {
+        let crushed_opt: Option<kite_ctx.core.CrushResult> = try {
+            .Some(kite_ctx.core.SmartCrusher.default().crush_pure(trimmed)?)
+        } catch {
+            _ => .None
+        }
+        if crushed_opt is .Some(crushed) {
+            if crushed.stage != "passthrough" && !crushed.output.is_empty() {
+                return sanitize_tool_tag_breakouts(crushed.output)
+            }
+        }
+    }
+    sanitize_tool_tag_breakouts(trimmed)
+}
+
+priv fn count_chars(s: view str) -> u64 {
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    let n = s.len()
+    while pos < n {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        count += 1u64
+    }
+    count
+}
+
+priv fn take_chars(s: view str, max_chars: u64) -> str {
+    let taken: u64 = 0u64
+    let pos: u64 = 0u64
+    let n = s.len()
+    while pos < n && taken < max_chars {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        taken += 1u64
+    }
+    let slice: view str = s[0u64..pos]
+    slice.to_owned()
+}
+
+priv fn truncate_chars_exact(s: str, max_chars: u64) -> str {
+    if count_chars(s) <= max_chars {
+        return s.clone()
+    }
+    if max_chars == 0u64 {
+        return ""
+    }
+    if max_chars <= 3u64 {
+        return take_chars(s, max_chars)
+    }
+    let out = take_chars(s, max_chars - 3u64)
+    out.push("...")
+    out
+}
+
+priv fn fold_text(s: str, max_chars: u64, is_error: bool) -> str {
+    if count_chars(s) <= max_chars {
+        return s.clone()
+    }
+    if max_chars == 0u64 {
+        return ""
+    }
+    let ratio = if is_error {
+        kite_ctx.core.budget.FAILURE_HEAD_RATIO
+    } else {
+        kite_ctx.core.budget.GENERAL_HEAD_RATIO
+    }
+    let folded = kite_ctx.core.budget.truncate_utf8_head_tail(s, max_chars, ratio, .None)
+    if count_chars(folded) <= max_chars {
+        folded
+    } else {
+        truncate_chars_exact(folded, max_chars)
+    }
+}
+
+priv struct PreparedToolCall {
+    name: str
+    args_summary: str
+    output: str
+    is_error: bool
+    in_recovery_chain: bool
+}
+
+priv struct PreparedTurn {
+    index: u64
+    role: str
+    text: str
+    is_error: bool
+    is_user_correction: bool
+    in_recovery_chain: bool
+    tool_calls: Vec<PreparedToolCall>
+}
+
+@derive(Copy)
+priv struct CapProfile {
+    routine_output_chars: u64
+    priority_output_chars: u64
+    text_chars: u64
+    args_chars: u64
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn sat_sub(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0u64 }
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn CapProfile.scaled_for_budget(c: CapProfile, max_chars: u64) -> CapProfile {
+    let generous = max_u64(sat_sub(max_chars, 64u64), 32u64)
+    let half = max_u64(max_chars / 2u64, 24u64)
+    let third = max_u64(max_chars / 3u64, 20u64)
+    CapProfile {
+        routine_output_chars: min_u64(c.routine_output_chars, generous)
+        priority_output_chars: min_u64(c.priority_output_chars, generous)
+        text_chars: min_u64(c.text_chars, half)
+        args_chars: min_u64(c.args_chars, third)
+    }
+}
+
+priv fn render_turn(turn: PreparedTurn, caps: Option<CapProfile>, include_routine_tools: bool) -> str {
+    let lines: Vec<str> = []
+    let role_trimmed: view str = turn.role.trim_view()
+    let role_label = if role_trimmed.is_empty() { "turn" } else { role_trimmed.to_owned() }
+    let tag = if turn.is_user_correction {
+        "[${role_label} (correction)]"
+    } else if turn.is_error {
+        "[${role_label} (error)]"
+    } else {
+        "[${role_label}]"
+    }
+    lines.push(move tag)
+
+    if !turn.text.is_empty() {
+        let rendered_text = match caps {
+            .Some(c) => {
+                let limit = if turn.is_user_correction || turn.in_recovery_chain {
+                    c.priority_output_chars
+                } else {
+                    c.text_chars
+                }
+                fold_text(turn.text, limit, turn.is_error)
+            }
+            .None => turn.text.clone()
+        }
+        if !rendered_text.is_empty() {
+            lines.push(move rendered_text)
+        }
+    }
+
+    let omitted_routine: u64 = 0u64
+    let i: u64 = 0u64
+    while i < turn.tool_calls.len() {
+        let tc = turn.tool_calls[i]
+        if !include_routine_tools && !tc.in_recovery_chain && !tc.is_error {
+            omitted_routine += 1u64
+            i += 1u64
+            continue
+        }
+        if omitted_routine > 0u64 {
+            lines.push("... [omitted ${omitted_routine} routine tool calls] ...")
+            omitted_routine = 0u64
+        }
+        let tc_name_trimmed: view str = tc.name.trim_view()
+        let name_attr = escape_xml_attr(if tc_name_trimmed.is_empty() { "tool" } else { tc_name_trimmed.to_owned() })
+        let args_body = match caps {
+            .Some(c) => fold_text(tc.args_summary, c.args_chars, false)
+            .None => tc.args_summary.clone()
+        }
+        let out_body = match caps {
+            .Some(c) => {
+                let out_cap = if tc.in_recovery_chain || tc.is_error {
+                    c.priority_output_chars
+                } else {
+                    c.routine_output_chars
+                }
+                fold_text(tc.output, out_cap, tc.is_error)
+            }
+            .None => tc.output.clone()
+        }
+        let ok_attr = if tc.is_error { "false" } else { "true" }
+        lines.push("<tool_call name=\"${name_attr}\">${args_body}</tool_call>")
+        lines.push("<tool_result name=\"${name_attr}\" ok=\"${ok_attr}\">${out_body}</tool_result>")
+        i += 1u64
+    }
+    if omitted_routine > 0u64 {
+        lines.push("... [omitted ${omitted_routine} routine tool calls] ...")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn render_episode(
+    turns: [PreparedTurn],
+    kept_mask: [bool],
+    viewed_skills: [str],
+    total_tool_calls: u64,
+    error_recoveries: u64,
+    user_correction_detected: bool,
+    caps: Option<CapProfile>,
+    include_routine_tools: bool,
+    include_banner: bool,
+) -> str {
+    let blocks: Vec<str> = []
+    let header: Vec<str> = []
+
+    if viewed_skills.len() > 0u64 {
+        let joined_skills = std.text.join(viewed_skills.to_vec(), ", ")
+        header.push("viewed_skills: ${joined_skills}")
+    }
+    if include_banner && (turns.len() > 0u64 || total_tool_calls > 0u64) {
+        let corr_str = if user_correction_detected { "true" } else { "false" }
+        header.push("[episode] tool_calls=${total_tool_calls} error_recoveries=${error_recoveries} user_correction=${corr_str}")
+    }
+    if header.len() > 0u64 {
+        blocks.push(std.text.join(header, "\n"))
+    }
+
+    let omitted_turns: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < turns.len() {
+        if !kept_mask[idx] {
+            omitted_turns += 1u64
+            idx += 1u64
+            continue
+        }
+        if omitted_turns > 0u64 {
+            blocks.push("... [omitted ${omitted_turns} turns] ...")
+            omitted_turns = 0u64
+        }
+        blocks.push(render_turn(turns[idx], caps, include_routine_tools))
+        idx += 1u64
+    }
+    if omitted_turns > 0u64 {
+        blocks.push("... [omitted ${omitted_turns} turns] ...")
+    }
+    std.text.join(blocks, "\n\n")
+}
+
+priv fn has_error_tool_call(turn: PreparedTurn) -> bool {
+    let i: u64 = 0u64
+    while i < turn.tool_calls.len() {
+        if turn.tool_calls[i].is_error {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn turn_priority(turn: PreparedTurn, total_turns: u64) -> u64 {
+    if turn.in_recovery_chain || turn.is_user_correction {
+        4u64
+    } else if turn.index == 0u64 || turn.index + 1u64 == total_turns {
+        3u64
+    } else if turn.is_error || has_error_tool_call(turn) {
+        2u64
+    } else if turn.tool_calls.len() > 0u64 {
+        1u64
+    } else {
+        0u64
+    }
+}
+
+priv struct PendingError {
+    turn_idx: u64
+    call_idx: Option<u64>
+}
+
+priv struct DropItem {
+    prio: u64
+    dist: u64
+    idx: u64
+}
+
+/// Distills raw conversation turns and tool invocations into a compact, budget-enforced episode.
+pub fn distill_trajectory(
+    turns: [EpisodeTurnInput],
+    viewed_skills: [str],
+    max_chars: u64,
+) -> DistilledEpisode {
+    let effective_max_chars = if max_chars == 0u64 {
+        DEFAULT_DISTILLED_EPISODE_MAX_CHARS
+    } else {
+        max_chars
+    }
+    let norm_skills = normalize_viewed_skills(viewed_skills)
+
+    let total_tool_calls: u64 = 0u64
+    let error_recoveries: u64 = 0u64
+    let user_correction_detected = false
+
+    let prepared: Vec<PreparedTurn> = []
+    let pending_errors: Vec<PendingError> = []
+
+    let t_idx: u64 = 0u64
+    while t_idx < turns.len() {
+        let turn = turns[t_idx]
+        let is_user_correction = is_user_role(turn.role) && detect_user_correction(turn.text)
+        if is_user_correction {
+            user_correction_detected = true
+        }
+
+        let prepared_calls: Vec<PreparedToolCall> = []
+        let turn_had_tool_error = false
+        let turn_in_recovery = false
+
+        let c_idx: u64 = 0u64
+        while c_idx < turn.tool_calls.len() {
+            let tc = turn.tool_calls[c_idx]
+            total_tool_calls += 1u64
+            let call_in_recovery = false
+            if tc.is_error {
+                turn_had_tool_error = true
+                pending_errors.push(PendingError {
+                    turn_idx: t_idx
+                    call_idx: .Some(c_idx)
+                })
+            } else if pending_errors.len() > 0u64 {
+                error_recoveries += 1u64
+                call_in_recovery = true
+                turn_in_recovery = true
+                let pe_idx: u64 = 0u64
+                while pe_idx < pending_errors.len() {
+                    let pe = pending_errors[pe_idx]
+                    if pe.turn_idx == t_idx {
+                        if pe.call_idx is .Some(err_c) {
+                            if err_c < prepared_calls.len() {
+                                prepared_calls[err_c].in_recovery_chain = true
+                            }
+                        }
+                    } else if pe.turn_idx < prepared.len() {
+                        prepared[pe.turn_idx].in_recovery_chain = true
+                        if pe.call_idx is .Some(err_c) {
+                            if err_c < prepared[pe.turn_idx].tool_calls.len() {
+                                prepared[pe.turn_idx].tool_calls[err_c].in_recovery_chain = true
+                            }
+                        }
+                    }
+                    pe_idx += 1u64
+                }
+                pending_errors.clear()
+            }
+
+            prepared_calls.push(PreparedToolCall {
+                name: tc.name.clone()
+                args_summary: sanitize_tool_tag_breakouts(tc.args_summary.trim())
+                output: compress_tool_output_stage1(tc.output)
+                is_error: tc.is_error
+                in_recovery_chain: call_in_recovery
+            })
+            c_idx += 1u64
+        }
+
+        if turn.is_error && !turn_had_tool_error {
+            pending_errors.push(PendingError {
+                turn_idx: t_idx
+                call_idx: .None
+            })
+        }
+
+        prepared.push(PreparedTurn {
+            index: t_idx
+            role: turn.role.clone()
+            text: sanitize_tool_tag_breakouts(turn.text.trim())
+            is_error: turn.is_error
+            is_user_correction: is_user_correction
+            in_recovery_chain: turn_in_recovery
+            tool_calls: move prepared_calls
+        })
+        t_idx += 1u64
+    }
+
+    let all_kept = Vec.filled(prepared.len(), true)
+    let full = render_episode(
+        prepared,
+        all_kept,
+        norm_skills,
+        total_tool_calls,
+        error_recoveries,
+        user_correction_detected,
+        .None,
+        true,
+        true,
+    )
+
+    if count_chars(full) <= effective_max_chars {
+        return DistilledEpisode {
+            text: full
+            total_tool_calls: total_tool_calls
+            error_recoveries: error_recoveries
+            viewed_skills: norm_skills
+            user_correction_detected: user_correction_detected
+            truncated: false
+        }
+    }
+
+    // Stage A: Fold verbose tool outputs and prose across all turns.
+    let stage_a_profiles: Vec<CapProfile> = [
+        CapProfile { routine_output_chars: 3_600u64, priority_output_chars: 4_500u64, text_chars: 2_000u64, args_chars: 400u64 },
+        CapProfile { routine_output_chars: 1_400u64, priority_output_chars: 2_200u64, text_chars: 1_000u64, args_chars: 300u64 },
+        CapProfile { routine_output_chars: 480u64, priority_output_chars: 900u64, text_chars: 400u64, args_chars: 160u64 },
+        CapProfile { routine_output_chars: 160u64, priority_output_chars: 360u64, text_chars: 160u64, args_chars: 100u64 },
+    ]
+
+    let pa_i: u64 = 0u64
+    while pa_i < stage_a_profiles.len() {
+        let caps = stage_a_profiles[pa_i].scaled_for_budget(effective_max_chars)
+        let candidate = render_episode(
+            prepared,
+            all_kept,
+            norm_skills,
+            total_tool_calls,
+            error_recoveries,
+            user_correction_detected,
+            .Some(caps),
+            true,
+            true,
+        )
+        if count_chars(candidate) <= effective_max_chars {
+            return DistilledEpisode {
+                text: candidate
+                total_tool_calls: total_tool_calls
+                error_recoveries: error_recoveries
+                viewed_skills: norm_skills
+                user_correction_detected: user_correction_detected
+                truncated: true
+            }
+        }
+        pa_i += 1u64
+    }
+
+    // Stage B: Prune lower-priority turns from the middle outward while keeping recovery pairs.
+    let kept_mask = Vec.filled(prepared.len(), true)
+    let mid_idx = prepared.len() / 2u64
+    let drop_order: Vec<DropItem> = []
+    let d_i: u64 = 0u64
+    while d_i < prepared.len() {
+        let prio = turn_priority(prepared[d_i], prepared.len())
+        let dist = abs_diff_u64(prepared[d_i].index, mid_idx)
+        drop_order.push(DropItem { prio: prio, dist: dist, idx: prepared[d_i].index })
+        d_i += 1u64
+    }
+    drop_order.sort_by { a, b =>
+        if a.prio < b.prio {
+            Ordering.Less
+        } else if a.prio > b.prio {
+            Ordering.Greater
+        } else if a.dist < b.dist {
+            Ordering.Less
+        } else if a.dist > b.dist {
+            Ordering.Greater
+        } else if a.idx < b.idx {
+            Ordering.Less
+        } else if a.idx > b.idx {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    let stage_b_caps = stage_a_profiles[3u64].scaled_for_budget(effective_max_chars)
+    let db_i: u64 = 0u64
+    while db_i < drop_order.len() {
+        let item = drop_order[db_i]
+        if item.prio >= 4u64 {
+            db_i += 1u64
+            continue
+        }
+        kept_mask[item.idx] = false
+        let candidate = render_episode(
+            prepared,
+            kept_mask,
+            norm_skills,
+            total_tool_calls,
+            error_recoveries,
+            user_correction_detected,
+            .Some(stage_b_caps),
+            true,
+            true,
+        )
+        if count_chars(candidate) <= effective_max_chars {
+            return DistilledEpisode {
+                text: candidate
+                total_tool_calls: total_tool_calls
+                error_recoveries: error_recoveries
+                viewed_skills: norm_skills
+                user_correction_detected: user_correction_detected
+                truncated: true
+            }
+        }
+        db_i += 1u64
+    }
+
+    // Stage C: Drop routine tool calls inside kept turns and tighten caps progressively.
+    let tight_profiles: Vec<CapProfile> = [
+        CapProfile { routine_output_chars: 120u64, priority_output_chars: 240u64, text_chars: 120u64, args_chars: 64u64 },
+        CapProfile { routine_output_chars: 64u64, priority_output_chars: 120u64, text_chars: 64u64, args_chars: 32u64 },
+        CapProfile { routine_output_chars: 32u64, priority_output_chars: 64u64, text_chars: 32u64, args_chars: 16u64 },
+    ]
+
+    let tp_i: u64 = 0u64
+    while tp_i < tight_profiles.len() {
+        let caps = tight_profiles[tp_i].scaled_for_budget(effective_max_chars)
+        let candidate = render_episode(
+            prepared,
+            kept_mask,
+            norm_skills,
+            total_tool_calls,
+            error_recoveries,
+            user_correction_detected,
+            .Some(caps),
+            false,
+            true,
+        )
+        if count_chars(candidate) <= effective_max_chars {
+            return DistilledEpisode {
+                text: candidate
+                total_tool_calls: total_tool_calls
+                error_recoveries: error_recoveries
+                viewed_skills: norm_skills
+                user_correction_detected: user_correction_detected
+                truncated: true
+            }
+        }
+        tp_i += 1u64
+    }
+
+    // Prune middle priority-4 turns while keeping the earliest and latest priority-4 turns.
+    let p4_drop_order: Vec<DropItem> = []
+    let p4_scan: u64 = 0u64
+    while p4_scan < prepared.len() {
+        if kept_mask[p4_scan] && turn_priority(prepared[p4_scan], prepared.len()) >= 4u64 {
+            p4_drop_order.push(DropItem {
+                prio: 4u64
+                dist: abs_diff_u64(p4_scan, mid_idx)
+                idx: p4_scan
+            })
+        }
+        p4_scan += 1u64
+    }
+    p4_drop_order.sort_by { a, b =>
+        if a.dist < b.dist {
+            Ordering.Less
+        } else if a.dist > b.dist {
+            Ordering.Greater
+        } else if a.idx < b.idx {
+            Ordering.Less
+        } else if a.idx > b.idx {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let drop_limit = sat_sub(p4_drop_order.len(), 2u64)
+    let p4_caps = tight_profiles[1u64].scaled_for_budget(effective_max_chars)
+    let p4_i: u64 = 0u64
+    while p4_i < drop_limit {
+        kept_mask[p4_drop_order[p4_i].idx] = false
+        let candidate = render_episode(
+            prepared,
+            kept_mask,
+            norm_skills,
+            total_tool_calls,
+            error_recoveries,
+            user_correction_detected,
+            .Some(p4_caps),
+            false,
+            true,
+        )
+        if count_chars(candidate) <= effective_max_chars {
+            return DistilledEpisode {
+                text: candidate
+                total_tool_calls: total_tool_calls
+                error_recoveries: error_recoveries
+                viewed_skills: norm_skills
+                user_correction_detected: user_correction_detected
+                truncated: true
+            }
+        }
+        p4_i += 1u64
+    }
+
+    // Stage D: Drop banner / hard UTF-8 char-boundary backstop.
+    let no_banner = render_episode(
+        prepared,
+        kept_mask,
+        norm_skills,
+        total_tool_calls,
+        error_recoveries,
+        user_correction_detected,
+        .Some(tight_profiles[2u64].scaled_for_budget(effective_max_chars)),
+        false,
+        false,
+    )
+    let final_text = if count_chars(no_banner) <= effective_max_chars {
+        no_banner
+    } else {
+        truncate_chars_exact(no_banner, effective_max_chars)
+    }
+
+    DistilledEpisode {
+        text: final_text
+        total_tool_calls: total_tool_calls
+        error_recoveries: error_recoveries
+        viewed_skills: norm_skills
+        user_correction_detected: user_correction_detected
+        truncated: true
+    }
+}

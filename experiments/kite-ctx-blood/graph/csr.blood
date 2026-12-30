@@ -1,0 +1,307 @@
+namespace kite_ctx.graph
+
+// Compact Compressed Sparse Row (CSR) adjacency graph with forward and reverse slices.
+
+@derive(Copy, Eq, Ord, Show)
+pub enum EdgeKind {
+    Imports
+    Calls
+    Implements
+    Inherits
+    TypeRef
+    Tests
+}
+
+pub fn EdgeKind.to_u8(k: EdgeKind) -> u8 {
+    match k {
+        .Imports => 0u8
+        .Calls => 1u8
+        .Implements => 2u8
+        .Inherits => 3u8
+        .TypeRef => 4u8
+        .Tests => 5u8
+    }
+}
+
+pub fn EdgeKind.from_u8(v: u8) -> Option<EdgeKind> {
+    match v {
+        0u8 => .Some(.Imports)
+        1u8 => .Some(.Calls)
+        2u8 => .Some(.Implements)
+        3u8 => .Some(.Inherits)
+        4u8 => .Some(.TypeRef)
+        5u8 => .Some(.Tests)
+        _ => .None
+    }
+}
+
+pub fn EdgeKind.as_str(k: EdgeKind) -> str {
+    match k {
+        .Imports => "imports"
+        .Calls => "calls"
+        .Implements => "implements"
+        .Inherits => "inherits"
+        .TypeRef => "type_ref"
+        .Tests => "tests"
+    }
+}
+
+@derive(Copy, Eq, Ord, Show)
+pub struct EdgeRecord {
+    pub src: u32
+    pub dst: u32
+    pub kind: EdgeKind
+}
+
+pub struct CsrAdjacency {
+    pub offsets: Vec<u32>
+    pub targets: Vec<u32>
+    pub kinds: Vec<u8>
+}
+
+pub fn CsrAdjacency.empty(node_count: u64) -> CsrAdjacency {
+    CsrAdjacency {
+        offsets: Vec.filled<u32>(node_count + 1u64, 0u32)
+        targets: []
+        kinds: []
+    }
+}
+
+priv fn cmp_triple(a: (u32, u32, u8), b: (u32, u32, u8)) -> Ordering {
+    if a.0 != b.0 {
+        return a.0.cmp(b.0)
+    }
+    if a.2 != b.2 {
+        return a.2.cmp(b.2)
+    }
+    a.1.cmp(b.1)
+}
+
+pub fn CsrAdjacency.build(node_count: u64, edges: [(u32, u32, u8)]) -> CsrAdjacency {
+    let filtered: Vec<(u32, u32, u8)> = []
+    let i: u64 = 0u64
+    while i < edges.len() {
+        let e = edges[i]
+        if e.0.to_u64() < node_count && e.1.to_u64() < node_count {
+            filtered.push(e)
+        }
+        i += 1u64
+    }
+    filtered.sort_by { a, b => cmp_triple(a, b) }
+
+    // Deduplicate sorted triples
+    let deduped: Vec<(u32, u32, u8)> = []
+    let j: u64 = 0u64
+    while j < filtered.len() {
+        let cur = filtered[j]
+        if deduped.len() == 0u64 {
+            deduped.push(cur)
+        } else {
+            let prev = deduped[deduped.len() - 1u64]
+            if prev.0 != cur.0 || prev.1 != cur.1 || prev.2 != cur.2 {
+                deduped.push(cur)
+            }
+        }
+        j += 1u64
+    }
+
+    let offsets = Vec.filled<u32>(node_count + 1u64, 0u32)
+    let k: u64 = 0u64
+    while k < deduped.len() {
+        let s = deduped[k].0.to_u64()
+        offsets[s + 1u64] = offsets[s + 1u64] + 1u32
+        k += 1u64
+    }
+    let idx: u64 = 1u64
+    while idx <= node_count {
+        offsets[idx] = offsets[idx] + offsets[idx - 1u64]
+        idx += 1u64
+    }
+
+    let targets: Vec<u32> = []
+    let kinds: Vec<u8> = []
+    let m: u64 = 0u64
+    while m < deduped.len() {
+        let e = deduped[m]
+        targets.push(e.1)
+        kinds.push(e.2)
+        m += 1u64
+    }
+
+    CsrAdjacency {
+        offsets: move offsets
+        targets: move targets
+        kinds: move kinds
+    }
+}
+
+pub fn CsrAdjacency.node_count(adj: CsrAdjacency) -> u64 {
+    if adj.offsets.len() == 0u64 {
+        return 0u64
+    }
+    adj.offsets.len() - 1u64
+}
+
+pub fn CsrAdjacency.edge_count(adj: CsrAdjacency) -> u64 {
+    adj.targets.len()
+}
+
+pub fn CsrAdjacency.degree(adj: CsrAdjacency, node: u32) -> u64 {
+    let idx = node.to_u64()
+    if idx + 1u64 >= adj.offsets.len() {
+        return 0u64
+    }
+    (adj.offsets[idx + 1u64] - adj.offsets[idx]).to_u64()
+}
+
+pub fn CsrAdjacency.neighbors(adj: CsrAdjacency, node: u32) -> Vec<(u32, EdgeKind)> {
+    let out: Vec<(u32, EdgeKind)> = []
+    let idx = node.to_u64()
+    if idx + 1u64 >= adj.offsets.len() {
+        return out
+    }
+    let start = adj.offsets[idx].to_u64()
+    let end = adj.offsets[idx + 1u64].to_u64()
+    if end > adj.targets.len() {
+        end = adj.targets.len()
+    }
+    if end > adj.kinds.len() {
+        end = adj.kinds.len()
+    }
+    let p = start
+    while p < end {
+        let ek = EdgeKind.from_u8(adj.kinds[p])
+        if ek is .Some(kind) {
+            out.push((adj.targets[p], kind))
+        }
+        p += 1u64
+    }
+    out
+}
+
+pub fn CsrAdjacency.approx_bytes(adj: CsrAdjacency) -> u64 {
+    24u64 + adj.offsets.len() * 4u64 + adj.targets.len() * 4u64 + adj.kinds.len()
+}
+
+pub fn CsrAdjacency.write_binary(adj: CsrAdjacency, mut out: std.bytes.Bytes) {
+    write_u32_le(mut out, adj.offsets.len().to_u32())
+    let i: u64 = 0u64
+    while i < adj.offsets.len() {
+        write_u32_le(mut out, adj.offsets[i])
+        i += 1u64
+    }
+    write_u32_le(mut out, adj.targets.len().to_u32())
+    let j: u64 = 0u64
+    while j < adj.targets.len() {
+        write_u32_le(mut out, adj.targets[j])
+        j += 1u64
+    }
+    write_u32_le(mut out, adj.kinds.len().to_u32())
+    let k: u64 = 0u64
+    while k < adj.kinds.len() {
+        out.push_byte(adj.kinds[k])
+        k += 1u64
+    }
+}
+
+pub fn CsrAdjacency.read_binary(data: [u8], mut pos: u64) -> CsrAdjacency fails { Malformed } {
+    let off_len = read_u32_le(data, mut pos)?.to_u64()
+    if pos > data.len() || off_len > (data.len() - pos) / 4u64 {
+        fail Malformed { at: pos }
+    }
+    let offsets: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < off_len {
+        offsets.push(read_u32_le(data, mut pos)?)
+        i += 1u64
+    }
+    let tgt_len = read_u32_le(data, mut pos)?.to_u64()
+    if pos > data.len() || tgt_len > (data.len() - pos) / 4u64 {
+        fail Malformed { at: pos }
+    }
+    let targets: Vec<u32> = []
+    let j: u64 = 0u64
+    while j < tgt_len {
+        targets.push(read_u32_le(data, mut pos)?)
+        j += 1u64
+    }
+    let kind_len = read_u32_le(data, mut pos)?.to_u64()
+    if pos + kind_len > data.len() || tgt_len != kind_len {
+        fail Malformed { at: pos }
+    }
+    let kinds: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < kind_len {
+        kinds.push(data[pos + k])
+        k += 1u64
+    }
+    pos += kind_len
+    CsrAdjacency {
+        offsets: move offsets
+        targets: move targets
+        kinds: move kinds
+    }
+}
+
+pub struct CsrGraph {
+    pub forward: CsrAdjacency
+    pub reverse: CsrAdjacency
+}
+
+pub fn CsrGraph.empty(node_count: u64) -> CsrGraph {
+    CsrGraph {
+        forward: CsrAdjacency.empty(node_count)
+        reverse: CsrAdjacency.empty(node_count)
+    }
+}
+
+pub fn CsrGraph.build(node_count: u64, edges: [EdgeRecord]) -> CsrGraph {
+    let fwd: Vec<(u32, u32, u8)> = []
+    let rev: Vec<(u32, u32, u8)> = []
+    let i: u64 = 0u64
+    while i < edges.len() {
+        let e = edges[i]
+        let k = e.kind.to_u8()
+        fwd.push((e.src, e.dst, k))
+        rev.push((e.dst, e.src, k))
+        i += 1u64
+    }
+    CsrGraph {
+        forward: CsrAdjacency.build(node_count, fwd)
+        reverse: CsrAdjacency.build(node_count, rev)
+    }
+}
+
+pub fn CsrGraph.out_edges(g: CsrGraph, node: u32) -> Vec<(u32, EdgeKind)> {
+    g.forward.neighbors(node)
+}
+
+pub fn CsrGraph.in_edges(g: CsrGraph, node: u32) -> Vec<(u32, EdgeKind)> {
+    g.reverse.neighbors(node)
+}
+
+pub fn CsrGraph.edge_count(g: CsrGraph) -> u64 {
+    g.forward.edge_count()
+}
+
+pub fn CsrGraph.node_count(g: CsrGraph) -> u64 {
+    g.forward.node_count()
+}
+
+pub fn CsrGraph.approx_bytes(g: CsrGraph) -> u64 {
+    g.forward.approx_bytes() + g.reverse.approx_bytes()
+}
+
+pub fn CsrGraph.write_binary(g: CsrGraph, mut out: std.bytes.Bytes) {
+    g.forward.write_binary(mut out)
+    g.reverse.write_binary(mut out)
+}
+
+pub fn CsrGraph.read_binary(data: [u8], mut pos: u64) -> CsrGraph fails { Malformed } {
+    let forward = CsrAdjacency.read_binary(data, mut pos)?
+    let reverse = CsrAdjacency.read_binary(data, mut pos)?
+    CsrGraph {
+        forward: move forward
+        reverse: move reverse
+    }
+}

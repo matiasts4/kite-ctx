@@ -1,0 +1,596 @@
+namespace kite_ctx.store.memory_sess
+
+pub const AMBIGUOUS_CHILD_SCAN_CAP: u64 = 64u64
+pub const USER_SELECTED_AMBIGUOUS_REASON: str = "user_selected_after_ambiguous_project"
+
+/// Normalize an arbitrary string into a canonical `[a-z0-9-]` project slug
+/// (falling back to `"default-workspace"` if empty).
+pub fn normalize_project_slug(raw: str) -> str {
+    let lowered = std.text.ascii_lower_str(raw)
+    let out = std.bytes.Bytes.with_capacity(lowered.len())
+    let prev_dash = false
+    let at: u64 = 0u64
+    let n = lowered.len()
+    while at < n {
+        let dec = std.text.decode_char(lowered, at)
+        let ch = dec.c
+        if (ch >= 97u32 && ch <= 122u32) || (ch >= 48u32 && ch <= 57u32) {
+            out.push_str(lowered[at..(at + dec.len)])
+            prev_dash = false
+        } else if !out.is_empty() && !prev_dash {
+            out.push_byte(45u8)
+            prev_dash = true
+        }
+        at += dec.len
+    }
+    let s = std.bytes.Bytes.into_str(move out) catch { _ => "" }
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 45u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        "default-workspace"
+    } else {
+        s[0u64..end].clone()
+    }
+}
+
+/// Extract a canonical repository slug from a git remote URL (HTTPS or SSH).
+pub fn parse_git_remote_repo_slug(remote_url: str) -> Option<str> {
+    let trimmed = remote_url.trim_view()
+    let end = trimmed.len()
+    while end > 0u64 && trimmed.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let base: view str = trimmed[0u64..end]
+    let last_sep: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < base.len() {
+        let b = base.byte(i)
+        if b == 47u8 || b == 58u8 {
+            last_sep = .Some(i)
+        }
+        i += 1u64
+    }
+    let seg_start = match last_sep {
+        .Some(idx) => idx + 1u64
+        .None => 0u64
+    }
+    let seg = base[seg_start..base.len()].trim()
+    if seg.is_empty() {
+        return .None
+    }
+    let lower_seg = std.text.ascii_lower_str(seg)
+    let without_git = if lower_seg.ends_with(".git") {
+        seg[0u64..(seg.len() - 4u64)].clone()
+    } else {
+        move seg
+    }
+    let slug = normalize_project_slug(without_git)
+    if slug == "default-workspace" {
+        .None
+    } else {
+        .Some(move slug)
+    }
+}
+
+priv fn trim_path_seps(p: str) -> str {
+    let end = p.len()
+    while end > 1u64 {
+        let b = p.byte(end - 1u64)
+        if b == 47u8 || b == 92u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    // Avoid stripping root slash on Windows drive roots like "C:\"
+    if end == 2u64 && p.len() >= 3u64 && p.byte(1u64) == 58u8 {
+        return p[0u64..3u64].clone()
+    }
+    p[0u64..end].clone()
+}
+
+priv fn path_join(base: str, leaf: str) -> str {
+    let b = trim_path_seps(base)
+    if b.is_empty() {
+        return leaf.clone()
+    }
+    let last = b.byte(b.len() - 1u64)
+    if last == 47u8 || last == 92u8 {
+        "${b}${leaf}"
+    } else {
+        let sep = if b.contains("\\") { "\\" } else { "/" }
+        "${b}${sep}${leaf}"
+    }
+}
+
+priv fn path_parent(p: str) -> Option<str> {
+    let clean = trim_path_seps(p)
+    let n = clean.len()
+    if n == 0u64 {
+        return .None
+    }
+    // Check root paths ("/", "C:\")
+    if n == 1u64 && (clean.byte(0u64) == 47u8 || clean.byte(0u64) == 92u8) {
+        return .None
+    }
+    if n == 3u64 && clean.byte(1u64) == 58u8 && (clean.byte(2u64) == 47u8 || clean.byte(2u64) == 92u8) {
+        return .None
+    }
+    let last_sep: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        let b = clean.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = .Some(i)
+        }
+        i += 1u64
+    }
+    let .Some(idx) = last_sep else {
+        return .None
+    }
+    if idx == 0u64 {
+        return .Some(clean[0u64..1u64].clone())
+    }
+    if idx == 2u64 && clean.byte(1u64) == 58u8 {
+        return .Some(clean[0u64..3u64].clone())
+    }
+    .Some(clean[0u64..idx].clone())
+}
+
+priv fn path_file_name(p: str) -> str {
+    let clean = trim_path_seps(p)
+    let n = clean.len()
+    if n == 0u64 {
+        return ""
+    }
+    if n == 1u64 && (clean.byte(0u64) == 47u8 || clean.byte(0u64) == 92u8) {
+        return ""
+    }
+    if n == 3u64 && clean.byte(1u64) == 58u8 && (clean.byte(2u64) == 47u8 || clean.byte(2u64) == 92u8) {
+        return ""
+    }
+    let last_sep: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        let b = clean.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = .Some(i)
+        }
+        i += 1u64
+    }
+    match last_sep {
+        .Some(idx) => clean[(idx + 1u64)..n].clone()
+        .None => clean
+    }
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => false
+    }
+}
+
+priv fn fs_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .Dir
+    } catch {
+        _ => false
+    }
+}
+
+priv fn fs_is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .File
+    } catch {
+        _ => false
+    }
+}
+
+priv fn fs_resolve_or_self(path: str) -> str needs { std.sys.Fs } {
+    if !fs_exists(path) {
+        return path.clone()
+    }
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        _ => path.clone()
+    }
+}
+
+priv fn find_git_root(base_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = base_dir.clone()
+    let depth: u64 = 0u64
+    while depth < 64u64 {
+        let dot_git = path_join(cur, ".git")
+        if fs_exists(dot_git) {
+            return .Some(move cur)
+        }
+        let .Some(parent) = path_parent(cur) else {
+            return .None
+        }
+        if parent == cur {
+            return .None
+        }
+        cur = move parent
+        depth += 1u64
+    }
+    .None
+}
+
+priv fn parse_git_config_origin_url(config_text: str) -> Option<str> {
+    let in_origin = false
+    let at: u64 = 0u64
+    let n = config_text.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(config_text, mut at)
+        let line = config_text[start..end].trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") {
+            continue
+        }
+        if line.starts_with("[") {
+            let lower = std.text.ascii_lower_str(line)
+            in_origin = lower.contains("remote \"origin\"")
+            continue
+        }
+        if in_origin {
+            let lower = std.text.ascii_lower_str(line)
+            if lower.starts_with("url") {
+                let maybe_eq: Option<u64> = try {
+                    let idx = line.find("=")?
+                    .Some(idx)
+                } catch {
+                    _ => .None
+                }
+                if maybe_eq is .Some(eq_idx) {
+                    let url = line[(eq_idx + 1u64)..line.len()].trim()
+                    if !url.is_empty() {
+                        return parse_git_remote_repo_slug(url)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn read_git_remote_origin(git_root: str) -> Option<str> needs { std.sys.Fs } {
+    let dot_git = path_join(git_root, ".git")
+    let cfg_path = if fs_is_dir(dot_git) {
+        path_join(dot_git, "config")
+    } else if fs_is_file(dot_git) {
+        // Worktree `.git` file pointing to `gitdir: <path>`
+        let content = try {
+            std.sys.Fs.read_text(dot_git)?
+        } catch {
+            _ => return .None
+        }
+        let trimmed = content.trim_view()
+        if !trimmed.starts_with("gitdir:") {
+            return .None
+        }
+        let rel = trimmed[7u64..trimmed.len()].trim()
+        let git_dir = if rel.starts_with("/") || (rel.len() >= 2u64 && rel.byte(1u64) == 58u8) {
+            move rel
+        } else {
+            path_join(git_root, rel)
+        }
+        path_join(git_dir, "config")
+    } else {
+        return .None
+    }
+    let text = try {
+        std.sys.Fs.read_text(cfg_path)?
+    } catch {
+        _ => return .None
+    }
+    parse_git_config_origin_url(text)
+}
+
+priv fn scan_direct_child_git_repos(parent_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(parent_dir)?
+    } catch {
+        _ => return []
+    }
+    let seen = Set.new<str>()
+    let repos: Vec<str> = []
+    let i: u64 = 0u64
+    let cap = if entries.len() < AMBIGUOUS_CHILD_SCAN_CAP { entries.len() } else { AMBIGUOUS_CHILD_SCAN_CAP }
+    while i < cap {
+        let entry: view std.sys.DirEntry = entries[i]
+        if entry.kind is .Dir {
+            let child_path = path_join(parent_dir, entry.name)
+            if fs_exists(path_join(child_path, ".git")) {
+                let slug = match read_git_remote_origin(child_path) {
+                    .Some(rs) => move rs
+                    .None => normalize_project_slug(entry.name)
+                }
+                if slug != "default-workspace" && seen.insert(slug.clone()) {
+                    repos.push(move slug)
+                }
+            }
+        }
+        i += 1u64
+    }
+    repos.sort()
+    move repos
+}
+
+/// Derive a canonical normalized `[a-z0-9-]` project slug from `dir` (preferring git root
+/// basename when inside a git worktree, otherwise `dir` basename, falling back to `"default-workspace"`).
+pub fn derive_project_key(dir: str) -> str needs { std.sys.Fs } {
+    if dir.trim_view().is_empty() {
+        return "default-workspace"
+    }
+    let resolved = fs_resolve_or_self(dir)
+    let base_dir = if fs_is_file(resolved) {
+        match path_parent(resolved) {
+            .Some(p) => move p
+            .None => move resolved
+        }
+    } else {
+        move resolved
+    }
+    let raw = match find_git_root(base_dir) {
+        .Some(root) => path_file_name(root)
+        .None => path_file_name(base_dir)
+    }
+    normalize_project_slug(raw)
+}
+
+/// Returns `true` when `project_key` exists in any active observation, session, or prompt row.
+pub fn project_exists_in_db(mut db: bsqlite.Database, project_key: str) -> bool needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(project_key)]
+    let rows = db.query_params(
+        "SELECT EXISTS(SELECT 1 FROM pm_observations WHERE project_key = ?1 AND deleted_at IS NULL UNION ALL SELECT 1 FROM pm_sessions WHERE project_key = ?1 UNION ALL SELECT 1 FROM pm_prompts WHERE project_key = ?1)",
+        params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rows.is_empty() {
+        return false
+    }
+    cell_i64(rows, 0u64, 0u64) != 0i64
+}
+
+priv fn find_existing_db_project_key(mut db: bsqlite.Database, candidate: str) -> Option<str> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let trimmed = candidate.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if project_exists_in_db(mut db, trimmed)? {
+        return .Some(move trimmed)
+    }
+    let normalized = normalize_project_slug(trimmed)
+    if normalized != trimmed && project_exists_in_db(mut db, normalized)? {
+        return .Some(move normalized)
+    }
+    .None
+}
+
+/// Resolve a canonical project key from `cwd` (`git_remote` -> `git_root` -> `dir_basename`).
+/// When `cwd` is a non-git parent directory containing >= 2 direct child git repositories,
+/// returns `project_source = "ambiguous"` and persists a 15-minute recovery token in `pm_recovery_tokens`.
+pub fn resolve_project(
+    mut db: bsqlite.Database,
+    cwd: str,
+) -> kite_ctx.core.memory.ProjectResolution needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    if cwd.trim_view().is_empty() {
+        return kite_ctx.core.memory.ProjectResolution {
+            cwd: ""
+            project: .None
+            project_source: "none"
+            available_projects: []
+            recovery_token: .None
+            known_in_db: false
+        }
+    }
+
+    let resolved_path = fs_resolve_or_self(cwd)
+    let base_dir = if fs_is_file(resolved_path) {
+        match path_parent(resolved_path) {
+            .Some(p) => move p
+            .None => move resolved_path
+        }
+    } else {
+        move resolved_path
+    }
+
+    // 1. Inside a git repo -> git_remote -> git_root
+    if find_git_root(base_dir) is .Some(git_root) {
+        let (slug, source) = match read_git_remote_origin(git_root) {
+            .Some(remote_slug) => (move remote_slug, "git_remote")
+            .None => (normalize_project_slug(path_file_name(git_root)), "git_root")
+        }
+        let known_in_db = project_exists_in_db(mut db, slug)?
+        return kite_ctx.core.memory.ProjectResolution {
+            cwd: move base_dir
+            project: .Some(move slug)
+            project_source: move source
+            available_projects: []
+            recovery_token: .None
+            known_in_db: known_in_db
+        }
+    }
+
+    // 2. Non-git directory -> check direct child git repos for multi-repo workspace ambiguity
+    if fs_is_dir(base_dir) {
+        let child_repos = scan_direct_child_git_repos(base_dir)
+        if child_repos.len() >= 2u64 {
+            let now = kite_ctx.store.now_unix_secs()
+            let seq = next_change_seq(mut db)?
+            let token = kite_ctx.core.memory.next_recovery_token(base_dir, now, 0u32, seq.to_u64())
+            let expires_at = now + kite_ctx.core.memory.RECOVERY_TOKEN_TTL_SECS
+            let avail_json = std.json.encode(child_repos)
+
+            let del_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now)]
+            let _ = db.exec_params("DELETE FROM pm_recovery_tokens WHERE expires_at < ?1", del_params.view_of()) catch { _ => 0i64 }
+
+            let ins_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(token),
+                bsqlite.OwnedVal.text(base_dir),
+                bsqlite.OwnedVal.text(avail_json),
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.Int(expires_at),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO pm_recovery_tokens (token, cwd, available_projects_json, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                ins_params.view_of(),
+            ) catch {
+                e => fail kite_ctx.store.map_sql_err(e)
+            }
+
+            return kite_ctx.core.memory.ProjectResolution {
+                cwd: move base_dir
+                project: .None
+                project_source: "ambiguous"
+                available_projects: move child_repos
+                recovery_token: .Some(move token)
+                known_in_db: false
+            }
+        }
+    }
+
+    // 3. Single folder fallback -> dir_basename
+    let raw_name = path_file_name(base_dir)
+    let slug = normalize_project_slug(raw_name)
+    if raw_name.trim_view().is_empty() || slug == "default-workspace" {
+        return kite_ctx.core.memory.ProjectResolution {
+            cwd: move base_dir
+            project: .None
+            project_source: "none"
+            available_projects: []
+            recovery_token: .None
+            known_in_db: false
+        }
+    }
+    let known_in_db = project_exists_in_db(mut db, slug)?
+    kite_ctx.core.memory.ProjectResolution {
+        cwd: move base_dir
+        project: .Some(move slug)
+        project_source: "dir_basename"
+        available_projects: []
+        recovery_token: .None
+        known_in_db: known_in_db
+    }
+}
+
+/// Resolve and validate the target project key for write operations.
+pub fn resolve_write_project(
+    mut db: bsqlite.Database,
+    cwd: Option<str>,
+    explicit_project: Option<str>,
+    project_choice_reason: Option<str>,
+    recovery_token: Option<str>,
+) -> str needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let explicit = trim_opt_non_empty(explicit_project)
+    let token = trim_opt_non_empty(recovery_token)
+    let reason = trim_opt_non_empty(project_choice_reason)
+
+    // Branch 1: Explicit recovery token after ambiguous project detection
+    if token is .Some(tok) {
+        let valid_reason = match reason {
+            .Some(r) => r == USER_SELECTED_AMBIGUOUS_REASON
+            .None => false
+        }
+        if !valid_reason {
+            fail kite_ctx.core.CtxError.InvalidInput {
+                message: "recovery_token requires project_choice_reason='${USER_SELECTED_AMBIGUOUS_REASON}'"
+            }
+        }
+        let .Some(chosen) = explicit else {
+            fail kite_ctx.core.CtxError.InvalidInput {
+                message: "explicit_project is required when supplying recovery_token"
+            }
+        }
+        let now = kite_ctx.store.now_unix_secs()
+        let q_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(tok)]
+        let rows = db.query_params(
+            "SELECT available_projects_json, expires_at FROM pm_recovery_tokens WHERE token = ?1",
+            q_params.view_of(),
+        ) catch {
+            e => fail kite_ctx.store.map_sql_err(e)
+        }
+        if rows.is_empty() {
+            fail kite_ctx.core.CtxError.InvalidInput { message: "invalid or unknown recovery_token" }
+        }
+        let json_str = cell_str(rows, 0u64, 0u64)
+        let expires_at = cell_i64(rows, 0u64, 1u64)
+        if expires_at < now {
+            fail kite_ctx.core.CtxError.InvalidInput {
+                message: "recovery_token has expired; call resolve_project again"
+            }
+        }
+        let available: Vec<str> = std.json.decode<Vec<str>>(json_str) catch {
+            _ => fail kite_ctx.core.CtxError.Json { message: "corrupted available_projects_json in pm_recovery_tokens" }
+        }
+        let chosen_norm = normalize_project_slug(chosen)
+        let i: u64 = 0u64
+        while i < available.len() {
+            let p: view str = available[i]
+            if p == chosen || p == chosen_norm {
+                return p.to_owned()
+            }
+            i += 1u64
+        }
+        let joined = std.text.join(available, ", ")
+        fail kite_ctx.core.CtxError.InvalidInput {
+            message: "selected project '${chosen}' is not in available_projects (${joined})"
+        }
+    }
+
+    // Branch 2: Backed by cwd
+    if cwd is .Some(cwd_path) {
+        if !cwd_path.trim_view().is_empty() {
+            let res = resolve_project(mut db, cwd_path)?
+            if res.project_source == "ambiguous" {
+                let joined = std.text.join(res.available_projects, ", ")
+                let tok_str = res.recovery_token.unwrap_or("")
+                fail kite_ctx.core.CtxError.InvalidInput {
+                    message: "ambiguous_project: multiple repositories found (${joined}); choose one with recovery_token '${tok_str}' and project_choice_reason='${USER_SELECTED_AMBIGUOUS_REASON}'"
+                }
+            }
+            if res.project is .Some(detected) {
+                match explicit {
+                    .None => return move detected
+                    .Some(exp) => {
+                        let exp_norm = normalize_project_slug(exp)
+                        if exp == detected || exp_norm == detected {
+                            return move detected
+                        }
+                        if find_existing_db_project_key(mut db, exp)? is .Some(existing) {
+                            return move existing
+                        }
+                        fail kite_ctx.core.CtxError.InvalidInput {
+                            message: "unbacked project '${exp}' does not match detected cwd project '${detected}' and does not exist in memory store"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Branch 3: No usable cwd -> allow ONLY existing known DB projects
+    if explicit is .Some(exp) {
+        if find_existing_db_project_key(mut db, exp)? is .Some(existing) {
+            return move existing
+        }
+        fail kite_ctx.core.CtxError.InvalidInput {
+            message: "unbacked project '${exp}' cannot be created without a verified cwd or recovery_token"
+        }
+    }
+
+    fail kite_ctx.core.CtxError.InvalidInput {
+        message: "cannot resolve project: provide a valid cwd or an existing explicit_project"
+    }
+}

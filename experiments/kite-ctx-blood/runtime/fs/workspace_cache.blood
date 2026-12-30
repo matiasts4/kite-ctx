@@ -1,0 +1,538 @@
+namespace kite_ctx.runtime.fs
+
+// Bounded saturating-CLOCK RAM workspace file cache + deterministic tree fingerprinting.
+// Mirrors Rust `kite_ctx::workspace_cache`.
+
+pub const MAX_CACHE_CONTENT_BYTES: u64 = 67_108_864u64
+pub const MAX_SINGLE_CACHED_FILE_BYTES: u64 = 524_288u64
+pub const CACHE_SHARD_COUNT: u64 = 16u64
+pub const MAX_CLOCK_REF: u8 = 3u8
+pub const BINARY_SENTINEL_COST_BYTES: u64 = 256u64
+pub const MAX_CACHED_TREE_ENTRIES: u64 = 250_000u64
+
+priv const BINARY_SAMPLE_LIMIT: u64 = 8192u64
+
+/// Detect whether `sample` contains binary NUL bytes while sparing UTF-16 LE/BE BOM text.
+pub fn is_binary_sample(sample: [u8]) -> bool {
+    let n = sample.len()
+    if n == 0u64 {
+        return false
+    }
+    if n >= 2u64 {
+        let b0 = sample[0u64]
+        let b1 = sample[1u64]
+        // UTF-16 LE BOM (not UTF-32 LE BOM 0xFF 0xFE 0x00 0x00)
+        if b0 == 0xFFu8 && b1 == 0xFEu8 {
+            let is_utf32_le = n >= 4u64 && sample[2u64] == 0x00u8 && sample[3u64] == 0x00u8
+            if !is_utf32_le {
+                return false
+            }
+        }
+        // UTF-16 BE BOM
+        if b0 == 0xFEu8 && b1 == 0xFFu8 {
+            return false
+        }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if sample[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Cached directory walk entry matching Rust `CachedFileEntry`.
+@derive(Eq, Show)
+pub struct CachedFileEntry {
+    pub abs_path: str
+    pub rel_path: str
+    pub file_name: str
+    pub ext_lower: str
+    pub is_dir: bool
+    pub is_file: bool
+    pub is_symlink: bool
+}
+
+/// Deterministic fingerprint of a workspace directory tree.
+@derive(Eq, Show, std.Json)
+pub struct TreeFingerprint {
+    pub root: str
+    pub entry_count: u64
+    pub hash: str
+}
+
+/// Result of `WorkspaceCache.read_for_search`.
+pub enum SearchReadResult {
+    Bytes { data: Vec<u8> }
+    SkipBinary
+    StreamFromDisk
+}
+
+/// Runtime cache metrics.
+@derive(Eq, Show, std.Json)
+pub struct WorkspaceCacheStats {
+    pub enabled: bool
+    pub cached_trees: u64
+    pub cached_files: u64
+    pub content_bytes: u64
+    pub max_content_bytes: u64
+    pub tree_hits: u64
+    pub tree_misses: u64
+    pub content_hits: u64
+    pub content_misses: u64
+}
+
+priv struct ContentSlot {
+    key: str
+    data: Vec<u8>
+    is_binary_sentinel: bool
+    cost_bytes: u64
+    ref_count: u8
+    mtime_ns: i64
+    file_len: u64
+}
+
+/// Bounded saturating-CLOCK RAM file cache with mtime+length invalidation and tree cache.
+pub struct WorkspaceCache {
+    enabled: bool
+    max_content_bytes: u64
+    total_content_bytes: u64
+    slots: Vec<ContentSlot>
+    index: Map<str, u64>
+    hand: u64
+    trees: Map<str, TreeFingerprint>
+    tree_hits: u64
+    tree_misses: u64
+    content_hits: u64
+    content_misses: u64
+}
+
+/// Normalize a path into a canonical cache key (strips verbatim prefixes, lowercases on Windows).
+pub fn normalize_cache_key(path: str) -> str {
+    let flavor = std.path.host_flavor()
+    let stripped = strip_verbatim_prefix(path, false)
+    let norm = std.path.normalize_in(flavor, stripped)
+    if flavor is .Windows {
+        let slashed = norm.replace("\\", "/")
+        std.text.ascii_lower_str(slashed)
+    } else {
+        norm
+    }
+}
+
+priv fn tree_key(root: str, hidden: bool, no_ignore: bool, max_depth: Option<u64>) -> str {
+    let rk = normalize_cache_key(root)
+    let d = match max_depth {
+        .Some(v) => "$v"
+        .None => "none"
+    }
+    "$rk|$hidden|$no_ignore|$d"
+}
+
+/// Walk a workspace root deterministically using `walk.Walk`.
+pub fn walk_tree_entries(
+    root: str,
+    hidden: bool,
+    no_ignore: bool,
+    max_depth: Option<u64>
+) -> Vec<CachedFileEntry> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let opts = walk.Options.from_strs([root.clone()])
+    opts.hidden = hidden
+    opts.no_ignore = no_ignore
+    opts.max_depth = max_depth
+    opts.sorted = true
+    let w = walk.Walk.new(move opts)
+    let out: Vec<CachedFileEntry> = []
+    while w.next() is .Some(entry) {
+        let abs = entry.path.to_str_lossy()
+        let rel = entry.rel.to_str_lossy().replace("\\", "/")
+        let name = entry.name.to_str_lossy()
+        let ext = match std.path.extension_view_in(flavor, name) {
+            .Some(e) => std.text.ascii_lower_str(e.to_owned())
+            .None => ""
+        }
+        let is_dir = entry.kind is .Dir
+        let is_file = entry.kind is .File
+        let is_symlink = entry.kind is .Symlink
+        out.push(CachedFileEntry {
+            abs_path: abs
+            rel_path: rel
+            file_name: name
+            ext_lower: ext
+            is_dir: is_dir
+            is_file: is_file
+            is_symlink: is_symlink
+        })
+        if out.len() >= MAX_CACHED_TREE_ENTRIES {
+            break
+        }
+    }
+    out
+}
+
+/// Compute a deterministic BLAKE3 fingerprint of a workspace tree (relative paths, sizes, mtimes).
+pub fn fingerprint_workspace_tree(
+    root: str,
+    hidden: bool,
+    no_ignore: bool,
+    max_depth: Option<u64>
+) -> TreeFingerprint needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let exists = std.sys.Fs.exists(root) catch {
+        e => fail kite_ctx.core.CtxError.Io { message: "cannot access root $root: ${e.kind}" }
+    }
+    if !exists {
+        fail kite_ctx.core.CtxError.NotFound { message: "workspace root does not exist: $root" }
+    }
+    let entries = walk_tree_entries(root, hidden, no_ignore, max_depth)
+    let buf = std.bytes.Bytes.with_capacity(entries.len() * 64u64)
+    buf.push_str("tree_fp_v1\n")
+    for e in entries {
+        buf.push_str(e.rel_path)
+        buf.push_byte(0u8)
+        if e.is_file {
+            buf.push_str("F:")
+            let st = std.sys.Fs.stat(e.abs_path) catch {
+                _ => std.sys.Stat {
+                    kind: .Other
+                    len: 0u64
+                    modified: std.time.Timestamp { ns: 0i64 }
+                    inode: 0u64
+                }
+            }
+            buf.push_u64(st.len)
+            buf.push_byte(58u8)
+            buf.push_i64(st.modified.ns)
+        } else if e.is_dir {
+            buf.push_str("D")
+        } else if e.is_symlink {
+            buf.push_str("L")
+        } else {
+            buf.push_str("O")
+        }
+        buf.push_byte(10u8)
+    }
+    let digest = kite_ctx.core.blake3_hex(buf.view_of())
+    TreeFingerprint {
+        root: normalize_cache_key(root)
+        entry_count: entries.len()
+        hash: digest
+    }
+}
+
+pub fn WorkspaceCache.new() -> WorkspaceCache {
+    WorkspaceCache.with_capacity(true, MAX_CACHE_CONTENT_BYTES)
+}
+
+pub fn WorkspaceCache.with_capacity(enabled: bool, max_content_bytes: u64) -> WorkspaceCache {
+    WorkspaceCache {
+        enabled: enabled
+        max_content_bytes: max_content_bytes
+        total_content_bytes: 0u64
+        slots: []
+        index: Map.new<str, u64>()
+        hand: 0u64
+        trees: Map.new<str, TreeFingerprint>()
+        tree_hits: 0u64
+        tree_misses: 0u64
+        content_hits: 0u64
+        content_misses: 0u64
+    }
+}
+
+pub fn WorkspaceCache.is_enabled(c: WorkspaceCache) -> bool {
+    c.enabled
+}
+
+pub fn WorkspaceCache.set_enabled(mut c: WorkspaceCache, val: bool) {
+    c.enabled = val
+    if !val {
+        c.clear_all()
+    }
+}
+
+pub fn WorkspaceCache.clear_all(mut c: WorkspaceCache) {
+    c.slots.clear()
+    c.index = Map.new<str, u64>()
+    c.hand = 0u64
+    c.total_content_bytes = 0u64
+    c.trees = Map.new<str, TreeFingerprint>()
+}
+
+priv fn WorkspaceCache.single_file_cap(c: WorkspaceCache) -> u64 {
+    if MAX_SINGLE_CACHED_FILE_BYTES < c.max_content_bytes {
+        MAX_SINGLE_CACHED_FILE_BYTES
+    } else {
+        c.max_content_bytes
+    }
+}
+
+priv fn WorkspaceCache.remove_at(mut c: WorkspaceCache, idx: u64) -> u64 {
+    let last_idx = c.slots.len() - 1u64
+    let removed_key = c.slots[idx].key.clone()
+    let freed = c.slots[idx].cost_bytes
+    let _ = c.index.remove(removed_key)
+
+    if idx < last_idx {
+        let moved = c.slots.pop() catch { _ => return freed }
+        let moved_key = moved.key.clone()
+        c.slots[idx] = move moved
+        c.index.insert(moved_key, idx)
+    } else {
+        let _ = c.slots.pop() catch { _ => return freed }
+    }
+    if c.slots.is_empty() || c.hand >= c.slots.len() {
+        c.hand = 0u64
+    }
+    if c.total_content_bytes >= freed {
+        c.total_content_bytes -= freed
+    } else {
+        c.total_content_bytes = 0u64
+    }
+    freed
+}
+
+priv fn WorkspaceCache.remove_key(mut c: WorkspaceCache, key: str) {
+    let found: Option<u64> = match c.index.get_view_str(key) {
+        .Some(idx_v) => .Some(idx_v)
+        .None => .None
+    }
+    if found is .Some(idx) {
+        let _ = c.remove_at(idx)
+    }
+}
+
+priv fn WorkspaceCache.evict_one_clock(mut c: WorkspaceCache) -> u64 {
+    if c.slots.is_empty() {
+        return 0u64
+    }
+    let max_steps = c.slots.len() * (MAX_CLOCK_REF.to_u64() + 1u64) + 1u64
+    let step: u64 = 0u64
+    while step < max_steps {
+        if c.hand >= c.slots.len() {
+            c.hand = 0u64
+        }
+        let cur_ref = c.slots[c.hand].ref_count
+        if cur_ref == 0u8 {
+            return c.remove_at(c.hand)
+        }
+        c.slots[c.hand].ref_count = cur_ref - 1u8
+        c.hand = (c.hand + 1u64) % c.slots.len()
+        step += 1u64
+    }
+    0u64
+}
+
+priv fn WorkspaceCache.insert_slot(mut c: WorkspaceCache, move slot: ContentSlot) {
+    let cost = slot.cost_bytes
+    if !c.enabled || cost > c.max_content_bytes {
+        return
+    }
+    let slot_key = slot.key.clone()
+    let existing: Option<u64> = match c.index.get_view_str(slot_key) {
+        .Some(idx_v) => .Some(idx_v)
+        .None => .None
+    }
+    if existing is .Some(idx) {
+        let _ = c.remove_at(idx)
+    }
+    while c.total_content_bytes + cost > c.max_content_bytes {
+        if c.evict_one_clock() == 0u64 {
+            return
+        }
+    }
+    let new_idx = c.slots.len()
+    c.total_content_bytes += cost
+    c.index.insert(slot_key, new_idx)
+    c.slots.push(move slot)
+}
+
+priv fn WorkspaceCache.lookup_valid(mut c: WorkspaceCache, key: str, orig_path: str) -> Option<(bool, Vec<u8>)> needs { std.sys.Fs } {
+    if !c.enabled {
+        return .None
+    }
+    let idx_opt: Option<u64> = match c.index.get_view_str(key) {
+        .Some(idx_v) => .Some(idx_v)
+        .None => .None
+    }
+    let .Some(idx) = idx_opt else { return .None }
+
+    let st = std.sys.Fs.stat(orig_path) catch {
+        _ => {
+            c.remove_key(key)
+            return .None
+        }
+    }
+    if st.len != c.slots[idx].file_len || st.modified.ns != c.slots[idx].mtime_ns {
+        c.remove_key(key)
+        return .None
+    }
+    if c.slots[idx].ref_count < MAX_CLOCK_REF {
+        c.slots[idx].ref_count += 1u8
+    }
+    .Some((c.slots[idx].is_binary_sentinel, c.slots[idx].data.clone()))
+}
+
+/// Read raw bytes from disk through the bounded CLOCK cache (validating mtime + size).
+pub fn WorkspaceCache.read_file_cached(mut c: WorkspaceCache, path: str) -> Vec<u8> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let key = normalize_cache_key(path)
+    if c.lookup_valid(key, path) is .Some((is_bin, data)) {
+        if !is_bin {
+            c.content_hits += 1u64
+            return data
+        }
+    }
+    c.content_misses += 1u64
+    let st = std.sys.Fs.stat(path) catch {
+        e => fail kite_ctx.core.CtxError.Io { message: "cannot stat $path: ${e.kind}" }
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        e => fail kite_ctx.core.CtxError.Io { message: "cannot read $path: ${e.kind}" }
+    }
+    if c.enabled && bytes.len() <= c.single_file_cap() {
+        let cost = if bytes.len() == 0u64 { 1u64 } else { bytes.len() }
+        let slot = ContentSlot {
+            key: key
+            data: bytes.clone()
+            is_binary_sentinel: false
+            cost_bytes: cost
+            ref_count: 1u8
+            mtime_ns: st.modified.ns
+            file_len: st.len
+        }
+        c.insert_slot(move slot)
+    }
+    bytes
+}
+
+/// Read a file for search: caches binary sentinel (cost 256B), streams oversized files from disk.
+pub fn WorkspaceCache.read_for_search(mut c: WorkspaceCache, path: str) -> SearchReadResult needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let key = normalize_cache_key(path)
+    if c.lookup_valid(key, path) is .Some((is_bin, data)) {
+        c.content_hits += 1u64
+        if is_bin {
+            return .SkipBinary
+        }
+        let sample_len = if data.len() < BINARY_SAMPLE_LIMIT { data.len() } else { BINARY_SAMPLE_LIMIT }
+        if is_binary_sample(data[0u64..sample_len]) {
+            return .SkipBinary
+        }
+        return .Bytes { data: data }
+    }
+    c.content_misses += 1u64
+    let st = std.sys.Fs.stat(path) catch {
+        e => fail kite_ctx.core.CtxError.Io { message: "cannot stat $path: ${e.kind}" }
+    }
+    let cap = if c.enabled { c.single_file_cap() } else { MAX_SINGLE_CACHED_FILE_BYTES }
+    if st.len > cap {
+        return .StreamFromDisk
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        e => fail kite_ctx.core.CtxError.Io { message: "cannot read $path: ${e.kind}" }
+    }
+    if bytes.len() > cap {
+        return .StreamFromDisk
+    }
+    let sample_len = if bytes.len() < BINARY_SAMPLE_LIMIT { bytes.len() } else { BINARY_SAMPLE_LIMIT }
+    if is_binary_sample(bytes[0u64..sample_len]) {
+        if c.enabled {
+            let slot = ContentSlot {
+                key: key
+                data: []
+                is_binary_sentinel: true
+                cost_bytes: BINARY_SENTINEL_COST_BYTES
+                ref_count: 1u8
+                mtime_ns: st.modified.ns
+                file_len: st.len
+            }
+            c.insert_slot(move slot)
+        }
+        return .SkipBinary
+    }
+    if c.enabled {
+        let cost = if bytes.len() == 0u64 { 1u64 } else { bytes.len() }
+        let slot = ContentSlot {
+            key: key
+            data: bytes.clone()
+            is_binary_sentinel: false
+            cost_bytes: cost
+            ref_count: 1u8
+            mtime_ns: st.modified.ns
+            file_len: st.len
+        }
+        c.insert_slot(move slot)
+    }
+    .Bytes { data: bytes }
+}
+
+/// Get or compute a cached tree fingerprint for `root`.
+pub fn WorkspaceCache.get_or_fingerprint_tree(
+    mut c: WorkspaceCache,
+    root: str,
+    hidden: bool,
+    no_ignore: bool,
+    max_depth: Option<u64>
+) -> TreeFingerprint needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let tk = tree_key(root, hidden, no_ignore, max_depth)
+    if c.enabled {
+        if c.trees.get_view_str(tk) is .Some(fp) {
+            c.tree_hits += 1u64
+            return fp.to_owned()
+        }
+    }
+    c.tree_misses += 1u64
+    let fp = fingerprint_workspace_tree(root, hidden, no_ignore, max_depth)?
+    if c.enabled {
+        c.trees.insert(tk, fp.clone())
+    }
+    fp
+}
+
+/// Invalidate cached file (and trees when created/deleted).
+pub fn WorkspaceCache.invalidate_file_mutation(mut c: WorkspaceCache, path: str, created_or_deleted: bool) {
+    let key = normalize_cache_key(path)
+    if created_or_deleted {
+        c.trees = Map.new<str, TreeFingerprint>()
+        let idx: u64 = 0u64
+        while idx < c.slots.len() {
+            if c.slots[idx].key == key || c.slots[idx].key.starts_with(key) {
+                let _ = c.remove_at(idx)
+            } else {
+                idx += 1u64
+            }
+        }
+    } else {
+        c.remove_key(key)
+    }
+}
+
+/// Invalidate cached files and trees under `prefix`.
+pub fn WorkspaceCache.invalidate_tree(mut c: WorkspaceCache, prefix: str) {
+    let key = normalize_cache_key(prefix)
+    c.trees = Map.new<str, TreeFingerprint>()
+    let idx: u64 = 0u64
+    while idx < c.slots.len() {
+        if c.slots[idx].key.starts_with(key) {
+            let _ = c.remove_at(idx)
+        } else {
+            idx += 1u64
+        }
+    }
+}
+
+/// Return current cache counters.
+pub fn WorkspaceCache.stats(c: WorkspaceCache) -> WorkspaceCacheStats {
+    WorkspaceCacheStats {
+        enabled: c.enabled
+        cached_trees: c.trees.len()
+        cached_files: c.slots.len()
+        content_bytes: c.total_content_bytes
+        max_content_bytes: c.max_content_bytes
+        tree_hits: c.tree_hits
+        tree_misses: c.tree_misses
+        content_hits: c.content_hits
+        content_misses: c.content_misses
+    }
+}

@@ -1,0 +1,208 @@
+namespace kite_ctx.core
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push_str(s)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn trim_end_str(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end]
+}
+
+// ---------------------------------------------------------------------------
+// Oracle parity tests (oracle/wave1_vectors.json)
+// ---------------------------------------------------------------------------
+
+test "oracle_ansi_and_repeats_log" {
+    let input = "\x1b[32mINFO\x1b[0m boot start\n\x1b[33mWARN\x1b[0m retrying connection\n\x1b[33mWARN\x1b[0m retrying connection\n\x1b[33mWARN\x1b[0m retrying connection\n\x1b[33mWARN\x1b[0m retrying connection\n\x1b[33mWARN\x1b[0m retrying connection\n\x1b[31mERROR\x1b[0m timeout after 30s\n"
+    let rust_output = "INFO boot start\nWARN retrying connection\n... (repeated 5 times)\nERROR timeout after 30s\n\n"
+    let actual = compact_lossless(input, .Log)
+    assert trim_end_str(actual) == trim_end_str(rust_output)
+}
+
+test "oracle_grep_grouped" {
+    let input = "src/core/a.rs:10:pub fn alpha() {}\nsrc/core/a.rs:25:pub fn beta() {}\nsrc/core/b.rs:5:pub fn gamma() {}\nsrc/core/b.rs:42:pub fn delta() {}\n"
+    let rust_output = "src/core/a.rs\n10:pub fn alpha() {}\n25:pub fn beta() {}\nsrc/core/b.rs\n5:pub fn gamma() {}\n42:pub fn delta() {}\n\n"
+    let actual = compact_lossless(input, .Grep)
+    assert trim_end_str(actual) == trim_end_str(rust_output)
+}
+
+test "oracle_paths_grouped" {
+    let input = "src/components/ui/Button.tsx\nsrc/components/ui/Input.tsx\nsrc/components/ui/Dialog.tsx\nsrc/components/ui/Card.tsx\nsrc/lib/utils/format.ts\nsrc/lib/utils/parse.ts\n"
+    let rust_output = "src/components/ui/\nButton.tsx\nInput.tsx\nDialog.tsx\nCard.tsx\nsrc/lib/utils/\nformat.ts\nparse.ts\n\n"
+    let actual = compact_lossless(input, .Paths)
+    assert trim_end_str(actual) == trim_end_str(rust_output)
+}
+
+test "oracle_diff_compacted" {
+    let input = "diff --git a/src/lib.rs b/src/lib.rs\nindex 1234567..89abcdef 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,4 +1,4 @@\n fn main() {\n-    println!(\"old\");\n+    println!(\"new\");\n }\n"
+    let rust_output = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,4 +1,4 @@\n fn main() {\n-    println!(\"old\");\n+    println!(\"new\");\n }\n\n"
+    let actual = compact_lossless(input, .Diff)
+    assert trim_end_str(actual) == trim_end_str(rust_output)
+}
+
+test "oracle_dom_svg_style_elision" {
+    let input = "<!DOCTYPE html><html><head><style>body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } body { color: red; } </style></head><body><svg viewBox=\"0 0 100 100\"><path d=\"M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 M10 10 L20 20 \"/></svg><button>Click me</button></body></html>"
+    let rust_output = "<!DOCTYPE html><html><head><style [elided: 435 chars]/></head><body><svg [elided: 325 chars]/><button>Click me</button></body></html>\n"
+    let detected = detect_content_kind(input)
+    assert detected == .Dom
+    let actual = compact_lossless(input, detected)
+    assert trim_end_str(actual) == trim_end_str(rust_output)
+}
+
+// ---------------------------------------------------------------------------
+// Core unit tests mirrored from Rust `kite-ctx/src/lossless.rs`
+// ---------------------------------------------------------------------------
+
+test "strips_ansi_and_collapses_runs_reversibly" {
+    let line = "\x1b[32m[2026-11-18] INFO worker heartbeat accepted\x1b[0m\n"
+    let raw = repeat_str(line, 5u64)
+    let compressed = compact_lossless(raw, .Log)
+    assert compressed.contains("... (repeated 5 times)")
+    assert !compressed.contains("\x1b[")
+    assert expand_runs(compressed) == repeat_str("[2026-11-18] INFO worker heartbeat accepted\n", 5u64)
+}
+
+test "avoids_expanding_short_runs_when_marker_is_longer" {
+    let raw = "ok\nok\nok\n"
+    assert compact_lossless(raw, .Log) == raw
+}
+
+test "folds_repeated_multiline_blocks_reversibly" {
+    let original = "name: alpha\nimage: rust:1.88\nmemory: 128Mi\ncpu: 100m\nname: beta\nimage: rust:1.88\nmemory: 128Mi\ncpu: 100m\n"
+    let folded = fold_repeated_blocks(original)
+    assert folded.contains("... (repeats 3 lines from 4 lines back)")
+    assert unfold_repeated_blocks(folded) == original
+}
+
+test "groups_grep_by_file_and_directory_reversibly" {
+    let same_file = "src/lib.rs:10:pub mod lossless;\nsrc/lib.rs:11:pub mod crusher;\nsrc/lib.rs:12:pub mod ledger;\n"
+    let file_folded = compact_lossless(same_file, .Grep)
+    assert file_folded.starts_with("src/lib.rs\n10:pub mod lossless;")
+    assert search_unheading(file_folded) == same_file
+
+    let same_dir = "src/components/telemetry/A.tsx:5:export const A = 1;\nsrc/components/telemetry/B.tsx:8:export const B = 2;\nsrc/components/telemetry/C.tsx:9:export const C = 3;\n"
+    let dir_folded = compact_lossless(same_dir, .Grep)
+    assert dir_folded.starts_with("src/components/telemetry/\nA.tsx:5:")
+    assert search_dir_unheading(dir_folded) == same_dir
+}
+
+test "skips_timestamp_lines_during_search_heading" {
+    let log = "2026-11-18 14:30:00 [INFO] a\n2026-11-18 14:30:01 [INFO] b\n"
+    assert search_heading(log) == log
+}
+
+test "strips_diff_index_and_folds_paths" {
+    let diff = "diff --git a/a.rs b/a.rs\nindex 1111111..2222222 100644\n--- a/a.rs\n+++ a/a.rs\n"
+    let stripped = compact_lossless(diff, .Diff)
+    assert !stripped.contains("index 1111111..2222222")
+
+    let paths = "src/crates/ctx/a.rs\nsrc/crates/ctx/b.rs\nsrc/crates/ctx/c.rs\n"
+    let folded_paths = compact_lossless(paths, .Paths)
+    assert folded_paths.starts_with("src/crates/ctx/\na.rs\n")
+    assert path_unheading(folded_paths) == paths
+}
+
+test "folds_windows_backslash_and_drive_paths_reversibly" {
+    let drive_paths = "C:\\repo\\src\\main.rs\nC:\\repo\\src\\lib.rs\nC:\\repo\\src\\ctx_bridge.rs\n"
+    let folded_drive = path_heading(drive_paths)
+    assert folded_drive.starts_with("C:\\repo\\src\\\nmain.rs\nlib.rs\nctx_bridge.rs")
+    assert path_unheading(folded_drive) == drive_paths
+    assert compact_lossless(drive_paths, .Paths) == folded_drive
+
+    let rel_win_paths = "src\\lib\\operator\\index.ts\nsrc\\lib\\operator\\prompt.ts\nsrc\\lib\\operator\\contract.ts\n"
+    let folded_rel = compact_lossless(rel_win_paths, .Paths)
+    assert folded_rel.starts_with("src\\lib\\operator\\\nindex.ts\n")
+    assert path_unheading(folded_rel) == rel_win_paths
+}
+
+test "returns_unchanged_when_transform_would_not_shrink" {
+    let tiny = "short\n"
+    assert compact_lossless(tiny, .Text) == tiny
+}
+
+test "collapses_carriage_return_progress_and_elides_base64_blobs" {
+    let progress = "Downloading 10%\rDownloading 55%\rDownloading 100% done\n"
+    assert strip_ansi(progress) == "Downloading 100% done\n"
+
+    let b64 = repeat_str("AbCdEf0123456789+/", 40u64)
+    let payload = "header\ndata:image/png;base64,$b64\nfooter\n"
+    let compacted = compact_lossless(payload, .Log)
+    assert compacted.contains("base64 elided:")
+    assert compacted.contains("header")
+    assert compacted.contains("footer")
+    assert compacted.len() < 120u64
+}
+
+test "elides_svg_and_style_noise_in_dom_captures" {
+    let noisy_d = repeat_str("M10 10 L20 20 ", 20u64)
+    let noisy_svg = "<svg viewBox=\"0 0 24 24\"><path d=\"$noisy_d\"/></svg>"
+    let noisy_css = repeat_str(".cls { color: red; padding: 8px; }\n", 12u64)
+    let noisy_style = "<style>$noisy_css</style>"
+    let inline_style = repeat_str("background: linear-gradient(90deg, red, blue); border-radius: 8px; padding: 12px; margin: 4px;", 2u64)
+    let html = "<html>\n<head>$noisy_style</head>\n<body>\n<button style=\"$inline_style\">Save</button>\n$noisy_svg\n</body>\n</html>"
+    let stripped = elide_svg_and_style_noise(html)
+    assert stripped.contains("<svg [elided:")
+    assert stripped.contains("<style [elided:")
+    assert stripped.contains("style=\"[elided:")
+    assert stripped.contains(">Save</button>")
+    assert stripped.len() < html.len() / 2u64
+    assert compact_lossless(html, .Dom) == minify_blank_lines(stripped)
+}
+
+test "resolves_line_erase_csi_with_carriage_return_progress" {
+    let spinner = "\x1b[36m⠋\x1b[0m Installing...\r\x1b[2K\x1b[36m⠙\x1b[0m Installing...\r\x1b[2K\x1b[32m✔\x1b[0m Installed\n"
+    assert strip_ansi(spinner) == "✔ Installed\n"
+
+    let erase_before_cr = "Thinking...\x1b[2K\rReady\n"
+    assert strip_ansi(erase_before_cr) == "Ready\n"
+
+    let erase_to_eol = "Very long previous progress line\rShort\x1b[K\nNext\rOk\x1b[0K\n"
+    assert strip_ansi(erase_to_eol) == "Short\nOk\n"
+
+    let cleared_lines = "header\n⠋ working...\x1b[2K\n⠙ working...\r\x1b[K\nfooter\n"
+    assert strip_ansi(cleared_lines) == "header\nfooter\n"
+
+    let only_cleared = "⠋ working...\r\x1b[2K\n"
+    assert strip_ansi(only_cleared) == ""
+
+    let crlf_untouched = "alpha\r\nbeta\r\n"
+    assert strip_ansi(crlf_untouched) == "alpha\r\nbeta\r\n"
+}
+
+test "strip_ansi_clean_strips_all_escape_families" {
+    let plain = "plain text with unicode 🚀 and CRLF\r\n"
+    assert strip_ansi_clean(plain) == plain
+    assert strip_ansi_via_pkg(plain) == plain
+
+    let csi = "\x1b[38;5;196mERR\x1b[0m \x1b[?25lhidden\x1b[?25h"
+    assert strip_ansi_clean(csi) == "ERR hidden"
+
+    let osc_bel = "\x1b]8;;https://example.com\x07click here\x1b]8;;\x07"
+    assert strip_ansi_clean(osc_bel) == "click here"
+    let osc_st = "\x1b]0;Window Title\x1b\\body"
+    assert strip_ansi_clean(osc_st) == "body"
+
+    let ctrl_strings = "A\x1bP1$$q\x1b\\B\x1b_G=1\x1b\\C\x1b^private\x1b\\D\x1bXsos\x1b\\E"
+    assert strip_ansi_clean(ctrl_strings) == "ABCDE"
+
+    let iso = "\x1b(Bhello \x1b)0world\x1b="
+    assert strip_ansi_clean(iso) == "hello world"
+
+    let unterminated = "\x1b]0;unclosed\nsafe line"
+    assert strip_ansi_clean(unterminated) == "0;unclosed\nsafe line"
+}

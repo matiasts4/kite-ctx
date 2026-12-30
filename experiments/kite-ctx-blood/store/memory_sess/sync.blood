@@ -1,0 +1,1040 @@
+namespace kite_ctx.store.memory_sess
+
+enum SequencedDelta {
+    Observation { delta: kite_ctx.core.memory.ObservationDelta }
+    Relation { delta: kite_ctx.core.memory.RelationDelta }
+    Session { delta: kite_ctx.core.memory.SessionDelta }
+    Prompt { delta: kite_ctx.core.memory.PromptDelta }
+}
+
+priv fn SequencedDelta.seq(d: SequencedDelta) -> i64 {
+    match d {
+        .Observation { delta } => delta.updated_seq
+        .Relation { delta } => delta.updated_seq
+        .Session { delta } => delta.updated_seq
+        .Prompt { delta } => delta.updated_seq
+    }
+}
+
+priv fn SequencedDelta.estimated_bytes(d: SequencedDelta) -> u64 {
+    match d {
+        .Observation { delta } => std.json.encode(delta).len()
+        .Relation { delta } => std.json.encode(delta).len()
+        .Session { delta } => std.json.encode(delta).len()
+        .Prompt { delta } => std.json.encode(delta).len()
+    }
+}
+
+priv fn should_exclude_origin(exclude: Option<str>, row_origin: str) -> bool {
+    match exclude {
+        .Some(ex) => ex == row_origin
+        .None => false
+    }
+}
+
+priv fn should_exclude_rel_actor(exclude: Option<str>, actor: str, src_origin: str) -> bool {
+    let .Some(ex) = exclude else {
+        return false
+    }
+    if actor == "sync:${ex}" {
+        return true
+    }
+    actor == "sync" && ex == src_origin
+}
+
+/// Extract all memory mutations with `updated_seq > since_seq` (optionally excluding
+/// records originating from `exclude_origin`) within `max_bytes`.
+pub fn extract_deltas_since(
+    mut db: bsqlite.Database,
+    since_seq: i64,
+    exclude_origin: Option<str>,
+    max_bytes: u64,
+) -> kite_ctx.core.memory.DeltaSyncBatch needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let exclude = trim_opt_non_empty(exclude_origin)
+    let budget = if max_bytes == 0u64 { std.u64.MAX } else { max_bytes }
+    let origin_node = get_node_id(mut db)?
+    let items: Vec<SequencedDelta> = []
+    let seq_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(since_seq)]
+
+    // 1. Observations
+    let obs_rows = db.query_params(
+        "SELECT sync_id, project_key, scope, obs_type, topic_key, title, content, source_kind, source_ref, source_agent, session_id, pinned, status, review_after, revision_count, origin_node, updated_seq, content_hash, deleted_at, created_at, updated_at FROM pm_observations WHERE updated_seq > ?1 ORDER BY updated_seq ASC, id ASC",
+        seq_params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    let r: u64 = 0u64
+    while r < obs_rows.len() {
+        let row_origin = cell_str(obs_rows, r, 15u64)
+        if !should_exclude_origin(exclude.clone(), row_origin) {
+            let title = kite_ctx.core.memory.redact_sensitive_memory_text(cell_str(obs_rows, r, 5u64))
+            let content = kite_ctx.core.memory.redact_sensitive_memory_text(cell_str(obs_rows, r, 6u64))
+            let stored_hash = cell_str(obs_rows, r, 17u64)
+            let content_hash = if stored_hash.is_empty() {
+                kite_ctx.core.memory.compute_content_hash(title, content)
+            } else {
+                move stored_hash
+            }
+            items.push(SequencedDelta.Observation {
+                delta: kite_ctx.core.memory.ObservationDelta {
+                    sync_id: cell_str(obs_rows, r, 0u64)
+                    project_key: cell_str(obs_rows, r, 1u64)
+                    scope: cell_str(obs_rows, r, 2u64)
+                    obs_type: cell_str(obs_rows, r, 3u64)
+                    topic_key: cell_opt_str(obs_rows, r, 4u64)
+                    title: move title
+                    content: move content
+                    source_kind: cell_str(obs_rows, r, 7u64)
+                    source_ref: cell_str(obs_rows, r, 8u64)
+                    source_agent: cell_opt_str(obs_rows, r, 9u64)
+                    session_id: cell_opt_str(obs_rows, r, 10u64)
+                    pinned: cell_i64(obs_rows, r, 11u64) != 0i64
+                    status: cell_str(obs_rows, r, 12u64)
+                    review_after: cell_opt_i64(obs_rows, r, 13u64)
+                    revision_count: cell_i64(obs_rows, r, 14u64)
+                    origin_node: move row_origin
+                    updated_seq: cell_i64(obs_rows, r, 16u64)
+                    content_hash: move content_hash
+                    deleted_at: cell_opt_i64(obs_rows, r, 18u64)
+                    created_at: cell_i64(obs_rows, r, 19u64)
+                    updated_at: cell_i64(obs_rows, r, 20u64)
+                }
+            })
+        }
+        r += 1u64
+    }
+
+    // 2. Relations
+    let rel_rows = db.query_params(
+        "SELECT COALESCE(r.sync_id, ''), s.sync_id, t.sync_id, r.relation, r.reason, r.evidence, r.confidence, r.judgment_status, r.marked_by_actor, r.model_provenance, r.updated_seq, r.created_at, r.updated_at, s.origin_node FROM pm_relations r JOIN pm_observations s ON s.id = r.source_id JOIN pm_observations t ON t.id = r.target_id WHERE r.updated_seq > ?1 ORDER BY r.updated_seq ASC, r.id ASC",
+        seq_params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    r = 0u64
+    while r < rel_rows.len() {
+        let src_origin = cell_str(rel_rows, r, 13u64)
+        let actor = cell_str(rel_rows, r, 8u64)
+        if !should_exclude_rel_actor(exclude.clone(), actor, src_origin) {
+            let raw_sid = cell_str(rel_rows, r, 0u64)
+            let src_sync = cell_str(rel_rows, r, 1u64)
+            let dst_sync = cell_str(rel_rows, r, 2u64)
+            let rel_kind = cell_str(rel_rows, r, 3u64)
+            let sync_id = if raw_sid.is_empty() {
+                let h = kite_ctx.core.sha256_hex("${src_sync}|${dst_sync}|${rel_kind}")
+                let pfx: view str = h[0u64..16u64]
+                "rel-${pfx}"
+            } else {
+                move raw_sid
+            }
+            items.push(SequencedDelta.Relation {
+                delta: kite_ctx.core.memory.RelationDelta {
+                    sync_id: move sync_id
+                    source_sync_id: move src_sync
+                    target_sync_id: move dst_sync
+                    relation: move rel_kind
+                    reason: kite_ctx.core.memory.redact_sensitive_memory_text(cell_str(rel_rows, r, 4u64))
+                    evidence: kite_ctx.core.memory.redact_sensitive_memory_text(cell_str(rel_rows, r, 5u64))
+                    confidence: cell_f64(rel_rows, r, 6u64)
+                    judgment_status: cell_str(rel_rows, r, 7u64)
+                    marked_by_actor: move actor
+                    model_provenance: cell_opt_str(rel_rows, r, 9u64)
+                    updated_seq: cell_i64(rel_rows, r, 10u64)
+                    created_at: cell_i64(rel_rows, r, 11u64)
+                    updated_at: cell_i64(rel_rows, r, 12u64)
+                }
+            })
+        }
+        r += 1u64
+    }
+
+    // 3. Sessions
+    let sess_rows = db.query_params(
+        "SELECT session_id, project_key, agent_id, title, summary, status, origin_node, updated_seq, started_at, ended_at FROM pm_sessions WHERE updated_seq > ?1 ORDER BY updated_seq ASC",
+        seq_params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    r = 0u64
+    while r < sess_rows.len() {
+        let row_origin = cell_str(sess_rows, r, 6u64)
+        if !should_exclude_origin(exclude.clone(), row_origin) {
+            items.push(SequencedDelta.Session {
+                delta: kite_ctx.core.memory.SessionDelta {
+                    session_id: cell_str(sess_rows, r, 0u64)
+                    project_key: cell_str(sess_rows, r, 1u64)
+                    agent_id: cell_opt_str(sess_rows, r, 2u64)
+                    title: kite_ctx.core.memory.redact_sensitive_memory_text(cell_str(sess_rows, r, 3u64))
+                    summary: kite_ctx.core.memory.redact_sensitive_memory_text(cell_str(sess_rows, r, 4u64))
+                    status: cell_str(sess_rows, r, 5u64)
+                    origin_node: move row_origin
+                    updated_seq: cell_i64(sess_rows, r, 7u64)
+                    started_at: cell_i64(sess_rows, r, 8u64)
+                    ended_at: cell_i64(sess_rows, r, 9u64)
+                }
+            })
+        }
+        r += 1u64
+    }
+
+    // 4. Prompts
+    let prm_rows = db.query_params(
+        "SELECT sync_id, project_key, session_id, role, content, content_hash, origin_node, updated_seq, created_at FROM pm_prompts WHERE updated_seq > ?1 ORDER BY updated_seq ASC, id ASC",
+        seq_params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    r = 0u64
+    while r < prm_rows.len() {
+        let row_origin = cell_str(prm_rows, r, 6u64)
+        if !should_exclude_origin(exclude.clone(), row_origin) {
+            items.push(SequencedDelta.Prompt {
+                delta: kite_ctx.core.memory.PromptDelta {
+                    sync_id: cell_str(prm_rows, r, 0u64)
+                    project_key: cell_str(prm_rows, r, 1u64)
+                    session_id: cell_opt_str(prm_rows, r, 2u64)
+                    role: cell_str(prm_rows, r, 3u64)
+                    content: kite_ctx.core.memory.redact_sensitive_memory_text(cell_str(prm_rows, r, 4u64))
+                    content_hash: cell_str(prm_rows, r, 5u64)
+                    origin_node: move row_origin
+                    updated_seq: cell_i64(prm_rows, r, 7u64)
+                    created_at: cell_i64(prm_rows, r, 8u64)
+                }
+            })
+        }
+        r += 1u64
+    }
+
+    items.sort_by { a, b =>
+        let sa = SequencedDelta.seq(a)
+        let sb = SequencedDelta.seq(b)
+        if sa < sb { .Less } else if sa > sb { .Greater } else { .Equal }
+    }
+
+    let observations: Vec<kite_ctx.core.memory.ObservationDelta> = []
+    let relations: Vec<kite_ctx.core.memory.RelationDelta> = []
+    let sessions: Vec<kite_ctx.core.memory.SessionDelta> = []
+    let prompts: Vec<kite_ctx.core.memory.PromptDelta> = []
+    let max_seq = since_seq
+    let has_more = false
+    let used_bytes: u64 = 128u64
+    let included: u64 = 0u64
+
+    for item in items {
+        let item_bytes = SequencedDelta.estimated_bytes(item)
+        if included > 0u64 && item_bytes > budget {
+            has_more = true
+            break
+        }
+        if included > 0u64 && used_bytes > budget - item_bytes {
+            has_more = true
+            break
+        }
+        used_bytes = if used_bytes > std.u64.MAX - item_bytes { std.u64.MAX } else { used_bytes + item_bytes }
+        let seq = SequencedDelta.seq(item)
+        if seq > max_seq {
+            max_seq = seq
+        }
+        match item {
+            .Observation { delta } => observations.push(delta.clone())
+            .Relation { delta } => relations.push(delta.clone())
+            .Session { delta } => sessions.push(delta.clone())
+            .Prompt { delta } => prompts.push(delta.clone())
+        }
+        included += 1u64
+    }
+
+    kite_ctx.core.memory.DeltaSyncBatch {
+        origin_node: move origin_node
+        since_seq: since_seq
+        max_seq: max_seq
+        has_more: has_more
+        observations: move observations
+        relations: move relations
+        sessions: move sessions
+        prompts: move prompts
+    }
+}
+
+/// Apply a remote `DeltaSyncBatch` losslessly inside an `IMMEDIATE` transaction.
+pub fn apply_deltas(
+    mut db: bsqlite.Database,
+    batch: kite_ctx.core.memory.DeltaSyncBatch,
+) -> kite_ctx.core.memory.DeltaApplyReport needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = kite_ctx.store.now_unix_secs()
+    let applied_observations: u64 = 0u64
+    let updated_observations: u64 = 0u64
+    let skipped_observations: u64 = 0u64
+    let conflict_observations: u64 = 0u64
+    let blocked_observations: u64 = 0u64
+    let applied_relations: u64 = 0u64
+    let applied_sessions: u64 = 0u64
+    let applied_prompts: u64 = 0u64
+    let max_applied_seq = batch.max_seq
+    let batch_origin = batch.origin_node.trim()
+
+    let _ = db.exec("BEGIN IMMEDIATE") catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+
+    try {
+        // 1. Observations
+        for obs in batch.observations {
+            let title_scan = kite_ctx.core.memory.scan_and_sanitize_memory_text(obs.title)
+            let content_scan = kite_ctx.core.memory.scan_and_sanitize_memory_text(obs.content)
+            if title_scan.blocked || content_scan.blocked {
+                blocked_observations += 1u64
+                continue
+            }
+            let clean_title = title_scan.sanitized_text
+            let clean_content = content_scan.sanitized_text
+            let content_hash = kite_ctx.core.memory.compute_content_hash(clean_title, clean_content)
+            let summary = kite_ctx.core.memory.build_summary(clean_content)
+            let obs_type = kite_ctx.core.memory.normalize_obs_type(obs.obs_type)
+            let scope = kite_ctx.core.memory.normalize_scope(obs.scope)
+            let incoming_origin = if obs.origin_node.trim_view().is_empty() {
+                batch_origin.clone()
+            } else {
+                obs.origin_node.clone()
+            }
+            let review_after = match obs.review_after {
+                .Some(ra) => ra
+                .None => obs.updated_at + kite_ctx.core.memory.default_decay_secs(obs_type)
+            }
+
+            let ex_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(obs.sync_id)]
+            let ex_rows = db.query_params(
+                "SELECT id, title, content, content_hash, status, pinned, updated_at, revision_count, origin_node, deleted_at FROM pm_observations WHERE sync_id = ?1",
+                ex_params.view_of(),
+            ) catch {
+                e => fail kite_ctx.store.map_sql_err(e)
+            }
+
+            if !ex_rows.is_empty() {
+                let local_id = cell_i64(ex_rows, 0u64, 0u64)
+                let local_title = cell_str(ex_rows, 0u64, 1u64)
+                let local_content = cell_str(ex_rows, 0u64, 2u64)
+                let local_hash = cell_str(ex_rows, 0u64, 3u64)
+                let local_status = cell_str(ex_rows, 0u64, 4u64)
+                let local_pinned = cell_i64(ex_rows, 0u64, 5u64) != 0i64
+                let local_updated_at = cell_i64(ex_rows, 0u64, 6u64)
+                let local_rev = cell_i64(ex_rows, 0u64, 7u64)
+                let local_origin = cell_str(ex_rows, 0u64, 8u64)
+                let local_deleted_at = cell_opt_i64(ex_rows, 0u64, 9u64)
+
+                if local_hash == content_hash
+                    && local_status == obs.status
+                    && local_pinned == obs.pinned
+                    && local_deleted_at == obs.deleted_at
+                {
+                    skipped_observations += 1u64
+                    continue
+                }
+
+                // Deterministic winner: (updated_at DESC, origin_node ASC)
+                let incoming_wins = obs.updated_at > local_updated_at
+                    || (obs.updated_at == local_updated_at && incoming_origin < local_origin)
+                let concurrent_diverge = local_origin != incoming_origin
+                    && local_hash != content_hash
+                    && local_deleted_at is .None
+                    && obs.deleted_at is .None
+
+                if incoming_wins {
+                    let ver_params: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.Int(local_id),
+                        bsqlite.OwnedVal.Int(local_rev),
+                        bsqlite.OwnedVal.text(local_title),
+                        bsqlite.OwnedVal.text(local_content),
+                        bsqlite.OwnedVal.Int(local_updated_at),
+                    ]
+                    let _ = db.exec_params(
+                        "INSERT INTO pm_observation_versions (observation_id, revision, title, content, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        ver_params.view_of(),
+                    ) catch {
+                        e => fail kite_ctx.store.map_sql_err(e)
+                    }
+                    let max_rev = if local_rev > obs.revision_count { local_rev } else { obs.revision_count }
+                    let next_rev = max_rev + 1i64
+                    let seq = next_change_seq(mut db)?
+                    let upd_params: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.text(obs.project_key),
+                        bsqlite.OwnedVal.text(scope),
+                        bsqlite.OwnedVal.text(obs_type),
+                        opt_str_param(obs.topic_key),
+                        bsqlite.OwnedVal.text(clean_title),
+                        bsqlite.OwnedVal.text(clean_content),
+                        bsqlite.OwnedVal.text(summary),
+                        bsqlite.OwnedVal.text(obs.source_kind),
+                        bsqlite.OwnedVal.text(obs.source_ref),
+                        opt_str_param(obs.source_agent),
+                        opt_str_param(obs.session_id),
+                        bsqlite.OwnedVal.Int(if obs.pinned { 1i64 } else { 0i64 }),
+                        bsqlite.OwnedVal.text(obs.status),
+                        bsqlite.OwnedVal.Int(review_after),
+                        bsqlite.OwnedVal.Int(next_rev),
+                        bsqlite.OwnedVal.text(incoming_origin),
+                        bsqlite.OwnedVal.Int(seq),
+                        bsqlite.OwnedVal.text(content_hash),
+                        opt_i64_param(obs.deleted_at),
+                        bsqlite.OwnedVal.Int(obs.updated_at),
+                        bsqlite.OwnedVal.Int(local_id),
+                    ]
+                    let _ = db.exec_params(
+                        "UPDATE pm_observations SET project_key = ?1, scope = ?2, obs_type = ?3, topic_key = ?4, title = ?5, content = ?6, summary = ?7, source_kind = ?8, source_ref = ?9, source_agent = COALESCE(?10, source_agent), session_id = COALESCE(?11, session_id), pinned = ?12, status = ?13, review_after = ?14, revision_count = ?15, origin_node = ?16, updated_seq = ?17, content_hash = ?18, deleted_at = ?19, updated_at = ?20 WHERE id = ?21",
+                        upd_params.view_of(),
+                    ) catch {
+                        e => fail kite_ctx.store.map_sql_err(e)
+                    }
+                    updated_observations += 1u64
+                } else {
+                    // Local wins; archive losing remote body losslessly
+                    let archive_rev = local_rev + 1i64
+                    let ver_params: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.Int(local_id),
+                        bsqlite.OwnedVal.Int(archive_rev),
+                        bsqlite.OwnedVal.text(clean_title),
+                        bsqlite.OwnedVal.text(clean_content),
+                        bsqlite.OwnedVal.Int(obs.updated_at),
+                    ]
+                    let _ = db.exec_params(
+                        "INSERT INTO pm_observation_versions (observation_id, revision, title, content, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        ver_params.view_of(),
+                    ) catch {
+                        e => fail kite_ctx.store.map_sql_err(e)
+                    }
+                    skipped_observations += 1u64
+                }
+
+                if concurrent_diverge {
+                    conflict_observations += 1u64
+                    let rel_seq = next_change_seq(mut db)?
+                    let rel_sync_id = kite_ctx.core.memory.next_relation_sync_id(local_id, local_id, "conflicts_with", now, rel_seq.to_u64())
+                    let reason = "Concurrent divergence between '${local_origin}' and '${incoming_origin}'; losing body archived in version history"
+                    let rel_params: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.Int(local_id),
+                        bsqlite.OwnedVal.text(reason),
+                        bsqlite.OwnedVal.text(rel_sync_id),
+                        bsqlite.OwnedVal.Int(rel_seq),
+                        bsqlite.OwnedVal.Int(now),
+                    ]
+                    let _ = db.exec_params(
+                        "INSERT INTO pm_relations (source_id, target_id, relation, reason, evidence, confidence, judgment_status, sync_id, marked_by_actor, updated_seq, created_at, updated_at) VALUES (?1, ?1, 'conflicts_with', ?2, 'delta_sync', 0.9, 'proposed', ?3, 'sync', ?4, ?5, ?5) ON CONFLICT(source_id, target_id, relation) DO UPDATE SET reason = excluded.reason, judgment_status = 'proposed', updated_seq = excluded.updated_seq, updated_at = excluded.updated_at",
+                        rel_params.view_of(),
+                    ) catch {
+                        e => fail kite_ctx.store.map_sql_err(e)
+                    }
+                }
+                continue
+            }
+
+            // Brand-new observation from remote peer
+            let seq = next_change_seq(mut db)?
+            let rev_c = if obs.revision_count < 1i64 { 1i64 } else { obs.revision_count }
+            let ins_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(obs.sync_id),
+                bsqlite.OwnedVal.text(obs.project_key),
+                bsqlite.OwnedVal.text(scope),
+                bsqlite.OwnedVal.text(obs_type),
+                opt_str_param(obs.topic_key.clone()),
+                bsqlite.OwnedVal.text(clean_title),
+                bsqlite.OwnedVal.text(clean_content),
+                bsqlite.OwnedVal.text(summary),
+                bsqlite.OwnedVal.text(obs.source_kind),
+                bsqlite.OwnedVal.text(obs.source_ref),
+                opt_str_param(obs.source_agent),
+                opt_str_param(obs.session_id),
+                bsqlite.OwnedVal.Int(if obs.pinned { 1i64 } else { 0i64 }),
+                bsqlite.OwnedVal.text(obs.status),
+                bsqlite.OwnedVal.Int(review_after),
+                bsqlite.OwnedVal.Int(rev_c),
+                bsqlite.OwnedVal.text(incoming_origin),
+                bsqlite.OwnedVal.Int(seq),
+                bsqlite.OwnedVal.text(content_hash),
+                opt_i64_param(obs.deleted_at),
+                bsqlite.OwnedVal.Int(obs.created_at),
+                bsqlite.OwnedVal.Int(obs.updated_at),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO pm_observations (sync_id, project_key, scope, obs_type, topic_key, title, content, summary, source_kind, source_ref, source_agent, session_id, pinned, status, review_after, revision_count, origin_node, updated_seq, content_hash, deleted_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                ins_params.view_of(),
+            ) catch {
+                e => fail kite_ctx.store.map_sql_err(e)
+            }
+            let new_id = last_insert_rowid(mut db)?
+            applied_observations += 1u64
+
+            // Check concurrent topic_key collision across distinct origin nodes
+            if obs.topic_key is .Some(tk) {
+                let sib_params: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text(obs.project_key),
+                    bsqlite.OwnedVal.text(tk),
+                    bsqlite.OwnedVal.Int(new_id),
+                    bsqlite.OwnedVal.text(content_hash),
+                ]
+                let sib_rows = db.query_params(
+                    "SELECT id, origin_node FROM pm_observations WHERE project_key = ?1 AND topic_key = ?2 AND id != ?3 AND deleted_at IS NULL AND status NOT IN ('superseded', 'parked') AND content_hash != ?4 ORDER BY id DESC LIMIT 1",
+                    sib_params.view_of(),
+                ) catch {
+                    e => fail kite_ctx.store.map_sql_err(e)
+                }
+                if !sib_rows.is_empty() {
+                    let sib_id = cell_i64(sib_rows, 0u64, 0u64)
+                    let sib_origin = cell_str(sib_rows, 0u64, 1u64)
+                    if sib_origin != incoming_origin && obs.deleted_at is .None {
+                        conflict_observations += 1u64
+                        let rel_seq = next_change_seq(mut db)?
+                        let rel_sync_id = kite_ctx.core.memory.next_relation_sync_id(new_id, sib_id, "conflicts_with", now, rel_seq.to_u64())
+                        let c_params: Vec<bsqlite.OwnedVal> = [
+                            bsqlite.OwnedVal.Int(new_id),
+                            bsqlite.OwnedVal.Int(sib_id),
+                            bsqlite.OwnedVal.text(rel_sync_id),
+                            bsqlite.OwnedVal.Int(rel_seq),
+                            bsqlite.OwnedVal.Int(now),
+                        ]
+                        let _ = db.exec_params(
+                            "INSERT OR IGNORE INTO pm_relations (source_id, target_id, relation, reason, evidence, confidence, judgment_status, sync_id, marked_by_actor, updated_seq, created_at, updated_at) VALUES (?1, ?2, 'conflicts_with', 'Concurrent topic_key divergence across nodes', 'delta_sync', 0.9, 'proposed', ?3, 'sync', ?4, ?5, ?5)",
+                            c_params.view_of(),
+                        ) catch {
+                            e => fail kite_ctx.store.map_sql_err(e)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Relations
+        let rel_sync_actor = if batch_origin.is_empty() { "sync" } else { "sync:${batch_origin}" }
+        for rel in batch.relations {
+            let src_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(rel.source_sync_id)]
+            let src_rows = db.query_params("SELECT id FROM pm_observations WHERE sync_id = ?1", src_p.view_of()) catch {
+                e => fail kite_ctx.store.map_sql_err(e)
+            }
+            let dst_p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(rel.target_sync_id)]
+            let dst_rows = db.query_params("SELECT id FROM pm_observations WHERE sync_id = ?1", dst_p.view_of()) catch {
+                e => fail kite_ctx.store.map_sql_err(e)
+            }
+            if src_rows.is_empty() || dst_rows.is_empty() {
+                continue
+            }
+            let src_id = cell_i64(src_rows, 0u64, 0u64)
+            let dst_id = cell_i64(dst_rows, 0u64, 0u64)
+            let .Some(norm_rel) = kite_ctx.core.memory.normalize_external_relation(rel.relation) else {
+                continue
+            }
+            let clean_reason = kite_ctx.core.memory.redact_sensitive_memory_text(rel.reason)
+            let clean_evidence = kite_ctx.core.memory.redact_sensitive_memory_text(rel.evidence)
+            let conf = if rel.confidence < 0.0 { 0.0 } else if rel.confidence > 1.0 { 1.0 } else if rel.confidence == rel.confidence { rel.confidence } else { 1.0 }
+            let norm_status = kite_ctx.core.memory.normalize_judgment_status(rel.judgment_status)
+
+            let er_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(src_id),
+                bsqlite.OwnedVal.Int(dst_id),
+                bsqlite.OwnedVal.text(norm_rel),
+            ]
+            let er_rows = db.query_params(
+                "SELECT judgment_status, reason, evidence, confidence, updated_at FROM pm_relations WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3",
+                er_params.view_of(),
+            ) catch {
+                e => fail kite_ctx.store.map_sql_err(e)
+            }
+            if !er_rows.is_empty() {
+                let l_status = cell_str(er_rows, 0u64, 0u64)
+                let l_reason = cell_str(er_rows, 0u64, 1u64)
+                let l_ev = cell_str(er_rows, 0u64, 2u64)
+                let l_conf = cell_f64(er_rows, 0u64, 3u64)
+                let l_upd = cell_i64(er_rows, 0u64, 4u64)
+                let conf_diff = if l_conf > conf { l_conf - conf } else { conf - l_conf }
+                let identical = l_status == norm_status && l_reason == clean_reason && l_ev == clean_evidence && conf_diff < 0.0000000001
+                if l_upd >= rel.updated_at || identical {
+                    continue
+                }
+            }
+
+            let seq = next_change_seq(mut db)?
+            let rel_sync_id = if rel.sync_id.trim_view().is_empty() {
+                kite_ctx.core.memory.next_relation_sync_id(src_id, dst_id, norm_rel, now, seq.to_u64())
+            } else {
+                rel.sync_id
+            }
+            let up_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(src_id),
+                bsqlite.OwnedVal.Int(dst_id),
+                bsqlite.OwnedVal.text(norm_rel),
+                bsqlite.OwnedVal.text(clean_reason),
+                bsqlite.OwnedVal.text(clean_evidence),
+                bsqlite.OwnedVal.Real(conf),
+                bsqlite.OwnedVal.text(norm_status),
+                bsqlite.OwnedVal.text(rel_sync_id),
+                bsqlite.OwnedVal.text(rel_sync_actor),
+                opt_str_param(rel.model_provenance),
+                bsqlite.OwnedVal.Int(seq),
+                bsqlite.OwnedVal.Int(rel.created_at),
+                bsqlite.OwnedVal.Int(rel.updated_at),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO pm_relations (source_id, target_id, relation, reason, evidence, confidence, judgment_status, sync_id, marked_by_actor, model_provenance, updated_seq, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) ON CONFLICT(source_id, target_id, relation) DO UPDATE SET reason = CASE WHEN excluded.updated_at >= pm_relations.updated_at THEN excluded.reason ELSE pm_relations.reason END, evidence = CASE WHEN excluded.updated_at >= pm_relations.updated_at THEN excluded.evidence ELSE pm_relations.evidence END, confidence = CASE WHEN excluded.updated_at >= pm_relations.updated_at THEN excluded.confidence ELSE pm_relations.confidence END, judgment_status = CASE WHEN excluded.updated_at >= pm_relations.updated_at THEN excluded.judgment_status ELSE pm_relations.judgment_status END, marked_by_actor = CASE WHEN excluded.updated_at >= pm_relations.updated_at THEN excluded.marked_by_actor ELSE pm_relations.marked_by_actor END, sync_id = COALESCE(pm_relations.sync_id, excluded.sync_id), updated_seq = excluded.updated_seq, updated_at = MAX(pm_relations.updated_at, excluded.updated_at)",
+                up_params.view_of(),
+            ) catch {
+                e => fail kite_ctx.store.map_sql_err(e)
+            }
+
+            if norm_rel == "supersedes" && norm_status == "confirmed" && src_id != dst_id {
+                let ds_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(dst_id)]
+                let ds_rows = db.query_params("SELECT status FROM pm_observations WHERE id = ?1", ds_params.view_of()) catch {
+                    e => fail kite_ctx.store.map_sql_err(e)
+                }
+                if !ds_rows.is_empty() && cell_str(ds_rows, 0u64, 0u64) != "superseded" {
+                    let dst_seq = next_change_seq(mut db)?
+                    let sup_params: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.Int(dst_seq),
+                        bsqlite.OwnedVal.Int(now),
+                        bsqlite.OwnedVal.Int(dst_id),
+                    ]
+                    let _ = db.exec_params(
+                        "UPDATE pm_observations SET status = 'superseded', updated_seq = ?1, updated_at = ?2 WHERE id = ?3 AND status != 'superseded'",
+                        sup_params.view_of(),
+                    ) catch {
+                        e => fail kite_ctx.store.map_sql_err(e)
+                    }
+                }
+            }
+            applied_relations += 1u64
+        }
+
+        // 3. Sessions
+        for sess in batch.sessions {
+            let clean_title = kite_ctx.core.memory.redact_sensitive_memory_text(sess.title)
+            let clean_summary = kite_ctx.core.memory.redact_sensitive_memory_text(sess.summary)
+            let es_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(sess.session_id)]
+            let es_rows = db.query_params(
+                "SELECT ended_at, status, summary FROM pm_sessions WHERE session_id = ?1",
+                es_params.view_of(),
+            ) catch {
+                e => fail kite_ctx.store.map_sql_err(e)
+            }
+            if !es_rows.is_empty() {
+                let l_ended = cell_i64(es_rows, 0u64, 0u64)
+                let l_status = cell_str(es_rows, 0u64, 1u64)
+                let l_summary = cell_str(es_rows, 0u64, 2u64)
+                if l_ended > sess.ended_at || (l_ended >= sess.ended_at && l_status == sess.status && l_summary == clean_summary) {
+                    continue
+                }
+            }
+            let origin = if sess.origin_node.trim_view().is_empty() { batch_origin.clone() } else { sess.origin_node }
+            let seq = next_change_seq(mut db)?
+            let s_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(sess.session_id),
+                bsqlite.OwnedVal.text(sess.project_key),
+                opt_str_param(sess.agent_id),
+                bsqlite.OwnedVal.text(clean_title),
+                bsqlite.OwnedVal.text(clean_summary),
+                bsqlite.OwnedVal.text(sess.status),
+                bsqlite.OwnedVal.text(origin),
+                bsqlite.OwnedVal.Int(seq),
+                bsqlite.OwnedVal.Int(sess.started_at),
+                bsqlite.OwnedVal.Int(sess.ended_at),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO pm_sessions (session_id, project_key, agent_id, title, summary, status, origin_node, updated_seq, started_at, ended_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(session_id) DO UPDATE SET title = CASE WHEN excluded.ended_at >= pm_sessions.ended_at THEN excluded.title ELSE pm_sessions.title END, summary = CASE WHEN excluded.ended_at >= pm_sessions.ended_at THEN excluded.summary ELSE pm_sessions.summary END, status = CASE WHEN excluded.ended_at >= pm_sessions.ended_at THEN excluded.status ELSE pm_sessions.status END, origin_node = CASE WHEN excluded.ended_at >= pm_sessions.ended_at THEN excluded.origin_node ELSE pm_sessions.origin_node END, updated_seq = excluded.updated_seq, ended_at = MAX(pm_sessions.ended_at, excluded.ended_at)",
+                s_params.view_of(),
+            ) catch {
+                e => fail kite_ctx.store.map_sql_err(e)
+            }
+            applied_sessions += 1u64
+        }
+
+        // 4. Prompts
+        for prm in batch.prompts {
+            let scan = kite_ctx.core.memory.scan_and_sanitize_memory_text(prm.content)
+            if scan.blocked {
+                continue
+            }
+            let ep_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(prm.sync_id)]
+            let ep_rows = db.query_params("SELECT EXISTS(SELECT 1 FROM pm_prompts WHERE sync_id = ?1)", ep_params.view_of()) catch {
+                e => fail kite_ctx.store.map_sql_err(e)
+            }
+            if !ep_rows.is_empty() && cell_i64(ep_rows, 0u64, 0u64) != 0i64 {
+                continue
+            }
+            let clean_content = scan.sanitized_text
+            let content_hash = kite_ctx.core.sha256_hex(clean_content)
+            let origin = if prm.origin_node.trim_view().is_empty() { batch_origin.clone() } else { prm.origin_node }
+            let seq = next_change_seq(mut db)?
+            let p_params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(prm.sync_id),
+                bsqlite.OwnedVal.text(prm.project_key),
+                opt_str_param(prm.session_id),
+                bsqlite.OwnedVal.text(prm.role),
+                bsqlite.OwnedVal.text(clean_content),
+                bsqlite.OwnedVal.text(content_hash),
+                bsqlite.OwnedVal.text(origin),
+                bsqlite.OwnedVal.Int(seq),
+                bsqlite.OwnedVal.Int(prm.created_at),
+            ]
+            let inserted = db.exec_params(
+                "INSERT OR IGNORE INTO pm_prompts (sync_id, project_key, session_id, role, content, content_hash, origin_node, updated_seq, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                p_params.view_of(),
+            ) catch {
+                e => fail kite_ctx.store.map_sql_err(e)
+            }
+            if inserted > 0i64 {
+                applied_prompts += 1u64
+            }
+        }
+
+        let _ = db.exec("COMMIT") catch {
+            e => fail kite_ctx.store.map_sql_err(e)
+        }
+    } catch {
+        e => {
+            let _ = try {
+                let _ = db.exec("ROLLBACK")?
+                0i64
+            } catch {
+                _ => 0i64
+            }
+            fail e
+        }
+    }
+
+    kite_ctx.core.memory.DeltaApplyReport {
+        applied_observations: applied_observations
+        updated_observations: updated_observations
+        skipped_observations: skipped_observations
+        conflict_observations: conflict_observations
+        blocked_observations: blocked_observations
+        applied_relations: applied_relations
+        applied_sessions: applied_sessions
+        applied_prompts: applied_prompts
+        max_applied_seq: max_applied_seq
+    }
+}
+
+// --- `pm_sync_cursors` ---
+
+priv fn map_cursor_row(rows: bsqlite.RowSet, r: u64) -> kite_ctx.core.memory.SyncCursor {
+    kite_ctx.core.memory.SyncCursor {
+        peer_id: cell_str(rows, r, 0u64)
+        direction: cell_str(rows, r, 1u64)
+        last_seq: cell_i64(rows, r, 2u64)
+        last_synced_at: cell_i64(rows, r, 3u64)
+        last_error: cell_opt_str(rows, r, 4u64)
+    }
+}
+
+/// Fetch a sync cursor for `(peer_id, direction)`.
+pub fn get_sync_cursor(
+    mut db: bsqlite.Database,
+    peer_id: str,
+    direction: str,
+) -> Option<kite_ctx.core.memory.SyncCursor> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let peer = peer_id.trim()
+    let dir = std.text.ascii_lower_str(direction.trim())
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(peer),
+        bsqlite.OwnedVal.text(dir),
+    ]
+    let rows = db.query_params(
+        "SELECT peer_id, direction, last_seq, last_synced_at, last_error FROM pm_sync_cursors WHERE peer_id = ?1 AND direction = ?2",
+        params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(map_cursor_row(rows, 0u64))
+}
+
+/// Insert or update a sync cursor for `(peer_id, direction)` where `direction` is `'push'` or `'pull'`.
+pub fn upsert_sync_cursor(
+    mut db: bsqlite.Database,
+    peer_id: str,
+    direction: str,
+    last_seq: i64,
+    last_error: Option<str>,
+) -> kite_ctx.core.memory.SyncCursor needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let peer = peer_id.trim()
+    let dir = std.text.ascii_lower_str(direction.trim())
+    if peer.is_empty() || (dir != "push" && dir != "pull") {
+        fail kite_ctx.core.CtxError.InvalidInput {
+            message: "sync cursor requires non-empty peer_id and direction 'push' or 'pull'"
+        }
+    }
+    let now = kite_ctx.store.now_unix_secs()
+    let seq = if last_seq < 0i64 { 0i64 } else { last_seq }
+    let clean_err: Option<str> = match trim_opt_non_empty(last_error) {
+        .Some(s) => .Some(kite_ctx.core.memory.redact_sensitive_memory_text(s))
+        .None => .None
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(peer),
+        bsqlite.OwnedVal.text(dir),
+        bsqlite.OwnedVal.Int(seq),
+        bsqlite.OwnedVal.Int(now),
+        opt_str_param(clean_err.clone()),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO pm_sync_cursors (peer_id, direction, last_seq, last_synced_at, last_error) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(peer_id, direction) DO UPDATE SET last_seq = excluded.last_seq, last_synced_at = excluded.last_synced_at, last_error = excluded.last_error",
+        params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    kite_ctx.core.memory.SyncCursor {
+        peer_id: move peer
+        direction: move dir
+        last_seq: seq
+        last_synced_at: now
+        last_error: move clean_err
+    }
+}
+
+/// List all sync cursors ordered by `peer_id ASC, direction ASC`.
+pub fn list_sync_cursors(mut db: bsqlite.Database) -> Vec<kite_ctx.core.memory.SyncCursor> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let rows = db.query(
+        "SELECT peer_id, direction, last_seq, last_synced_at, last_error FROM pm_sync_cursors ORDER BY peer_id ASC, direction ASC",
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    let out: Vec<kite_ctx.core.memory.SyncCursor> = []
+    let r: u64 = 0u64
+    while r < rows.len() {
+        out.push(map_cursor_row(rows, r))
+        r += 1u64
+    }
+    move out
+}
+
+// --- `pm_sync_state` ---
+
+/// Fetch the last-synced file fingerprint for `(project_key, source_key)`.
+pub fn get_sync_state(
+    mut db: bsqlite.Database,
+    project_key: str,
+    source_key: str,
+) -> Option<kite_ctx.core.memory.SyncFingerprint> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(project_key),
+        bsqlite.OwnedVal.text(source_key),
+    ]
+    let rows = db.query_params(
+        "SELECT mtime_ms, byte_len, sha256, synced_at FROM pm_sync_state WHERE project_key = ?1 AND source_key = ?2",
+        params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(kite_ctx.core.memory.SyncFingerprint {
+        mtime_ms: cell_opt_i64(rows, 0u64, 0u64)
+        byte_len: cell_i64(rows, 0u64, 1u64)
+        sha256: cell_str(rows, 0u64, 2u64)
+        synced_at: cell_i64(rows, 0u64, 3u64)
+    })
+}
+
+/// Upsert the synced file fingerprint for `(project_key, source_key)`.
+pub fn upsert_sync_state(
+    mut db: bsqlite.Database,
+    project_key: str,
+    source_key: str,
+    mtime_ms: Option<i64>,
+    byte_len: i64,
+    sha256: str,
+) -> kite_ctx.core.memory.SyncFingerprint needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = kite_ctx.store.now_unix_secs()
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(project_key),
+        bsqlite.OwnedVal.text(source_key),
+        opt_i64_param(mtime_ms),
+        bsqlite.OwnedVal.Int(byte_len),
+        bsqlite.OwnedVal.text(sha256),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO pm_sync_state (project_key, source_key, mtime_ms, byte_len, sha256, synced_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(project_key, source_key) DO UPDATE SET mtime_ms = excluded.mtime_ms, byte_len = excluded.byte_len, sha256 = excluded.sha256, synced_at = excluded.synced_at",
+        params.view_of(),
+    ) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    kite_ctx.core.memory.SyncFingerprint {
+        mtime_ms: mtime_ms
+        byte_len: byte_len
+        sha256: sha256.clone()
+        synced_at: now
+    }
+}
+
+// --- Read-only diagnostics ---
+
+/// Read-only memory diagnostics: SQLite integrity, schema version, FTS5 parity,
+/// pending judgments, overdue reviews, and push sync cursor lag.
+pub fn diagnose_memory(
+    mut db: bsqlite.Database,
+    project_key: Option<str>,
+) -> kite_ctx.core.memory.MemoryDoctorReport needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let pk = trim_opt_non_empty(project_key)
+    let now = kite_ctx.store.now_unix_secs()
+    let checks: Vec<kite_ctx.core.memory.MemoryDoctorCheck> = []
+
+    let integrity: str = try {
+        let ir = db.query("PRAGMA quick_check(1)")?
+        if !ir.is_empty() { cell_str(ir, 0u64, 0u64) } else { "error" }
+    } catch {
+        e => {
+            let msg = bsqlite.error_text(e)
+            if msg.contains("unsupported") {
+                try {
+                    let _ = db.query("SELECT COUNT(*) FROM pm_meta")?
+                    "ok"
+                } catch {
+                    e2 => "error: ${bsqlite.error_text(e2)}"
+                }
+            } else {
+                "error: ${msg}"
+            }
+        }
+    }
+    let integrity_ok = std.text.eq_ignore_ascii_case(integrity, "ok")
+    checks.push(kite_ctx.core.memory.MemoryDoctorCheck {
+        name: "sqlite_integrity"
+        status: if integrity_ok { "ok" } else { "error" }
+        detail: move integrity
+    })
+
+    let schema_version: i64 = try {
+        let vr = db.query("PRAGMA user_version")?
+        if !vr.is_empty() { cell_i64(vr, 0u64, 0u64) } else { 0i64 }
+    } catch {
+        e => {
+            if bsqlite.error_text(e).contains("unsupported") {
+                kite_ctx.store.CURRENT_SCHEMA_VERSION
+            } else {
+                0i64
+            }
+        }
+    }
+    let min_ver = kite_ctx.store.CURRENT_SCHEMA_VERSION
+    let schema_ok = schema_version >= min_ver
+    checks.push(kite_ctx.core.memory.MemoryDoctorCheck {
+        name: "schema_version"
+        status: if schema_ok { "ok" } else { "error" }
+        detail: "v${schema_version} (expected >= v${min_ver})"
+    })
+
+    let node_id = get_node_id(mut db)?
+    let change_seq = current_change_seq(mut db)?
+
+    let obs_r = db.query("SELECT COUNT(*) FROM pm_observations") catch { e => fail kite_ctx.store.map_sql_err(e) }
+    let obs_total = if !obs_r.is_empty() { cell_u64(obs_r, 0u64, 0u64) } else { 0u64 }
+    let fts_obs_r = db.query("SELECT COUNT(*) FROM pm_observations_fts_docsize") catch { e => fail kite_ctx.store.map_sql_err(e) }
+    let fts_obs_total = if !fts_obs_r.is_empty() { cell_u64(fts_obs_r, 0u64, 0u64) } else { 0u64 }
+    let obs_fts_ok = obs_total == fts_obs_total
+    checks.push(kite_ctx.core.memory.MemoryDoctorCheck {
+        name: "fts_observations_parity"
+        status: if obs_fts_ok { "ok" } else { "error" }
+        detail: "table=${obs_total}, fts5=${fts_obs_total}"
+    })
+
+    let prm_r = db.query("SELECT COUNT(*) FROM pm_prompts") catch { e => fail kite_ctx.store.map_sql_err(e) }
+    let prompt_total = if !prm_r.is_empty() { cell_u64(prm_r, 0u64, 0u64) } else { 0u64 }
+    let fts_prm_r = db.query("SELECT COUNT(*) FROM pm_prompts_fts_docsize") catch { e => fail kite_ctx.store.map_sql_err(e) }
+    let fts_prompt_total = if !fts_prm_r.is_empty() { cell_u64(fts_prm_r, 0u64, 0u64) } else { 0u64 }
+    let prm_fts_ok = prompt_total == fts_prompt_total
+    checks.push(kite_ctx.core.memory.MemoryDoctorCheck {
+        name: "fts_prompts_parity"
+        status: if prm_fts_ok { "ok" } else { "error" }
+        detail: "table=${prompt_total}, fts5=${fts_prompt_total}"
+    })
+
+    let pending_judgment_count: u64 = 0u64
+    let overdue_review_count: u64 = 0u64
+    if pk is .Some(proj) {
+        let pjp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(proj)]
+        let pj_r = db.query_params(
+            "SELECT COUNT(*) FROM pm_relations r JOIN pm_observations s ON s.id = r.source_id WHERE r.judgment_status = 'proposed' AND s.project_key = ?1 AND s.deleted_at IS NULL",
+            pjp.view_of(),
+        ) catch { e => fail kite_ctx.store.map_sql_err(e) }
+        if !pj_r.is_empty() {
+            pending_judgment_count = cell_u64(pj_r, 0u64, 0u64)
+        }
+        let ovp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(proj), bsqlite.OwnedVal.Int(now)]
+        let ov_r = db.query_params(
+            "SELECT COUNT(*) FROM pm_observations WHERE project_key = ?1 AND deleted_at IS NULL AND (status = 'needs_review' OR (status = 'active' AND review_after IS NOT NULL AND review_after <= ?2))",
+            ovp.view_of(),
+        ) catch { e => fail kite_ctx.store.map_sql_err(e) }
+        if !ov_r.is_empty() {
+            overdue_review_count = cell_u64(ov_r, 0u64, 0u64)
+        }
+    } else {
+        let pj_r = db.query(
+            "SELECT COUNT(*) FROM pm_relations r JOIN pm_observations s ON s.id = r.source_id WHERE r.judgment_status = 'proposed' AND s.deleted_at IS NULL",
+        ) catch { e => fail kite_ctx.store.map_sql_err(e) }
+        if !pj_r.is_empty() {
+            pending_judgment_count = cell_u64(pj_r, 0u64, 0u64)
+        }
+        let ovp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now)]
+        let ov_r = db.query_params(
+            "SELECT COUNT(*) FROM pm_observations WHERE deleted_at IS NULL AND (status = 'needs_review' OR (status = 'active' AND review_after IS NOT NULL AND review_after <= ?1))",
+            ovp.view_of(),
+        ) catch { e => fail kite_ctx.store.map_sql_err(e) }
+        if !ov_r.is_empty() {
+            overdue_review_count = cell_u64(ov_r, 0u64, 0u64)
+        }
+    }
+
+    checks.push(kite_ctx.core.memory.MemoryDoctorCheck {
+        name: "pending_judgments"
+        status: if pending_judgment_count == 0u64 { "ok" } else { "warn" }
+        detail: "${pending_judgment_count} pending relation judgment(s)"
+    })
+    checks.push(kite_ctx.core.memory.MemoryDoctorCheck {
+        name: "overdue_reviews"
+        status: if overdue_review_count == 0u64 { "ok" } else { "warn" }
+        detail: "${overdue_review_count} observation(s) due for review"
+    })
+
+    let lag_r = db.query("SELECT MIN(last_seq) FROM pm_sync_cursors WHERE direction = 'push'") catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    let sync_cursor_lag: i64 = if !lag_r.is_empty() {
+        match cell_opt_i64(lag_r, 0u64, 0u64) {
+            .Some(min_seq) => if change_seq > min_seq { change_seq - min_seq } else { 0i64 }
+            .None => 0i64
+        }
+    } else {
+        0i64
+    }
+    checks.push(kite_ctx.core.memory.MemoryDoctorCheck {
+        name: "sync_cursor_lag"
+        status: if sync_cursor_lag == 0i64 { "ok" } else { "warn" }
+        detail: "lag=${sync_cursor_lag} seq (head=${change_seq})"
+    })
+
+    let healthy = true
+    let i: u64 = 0u64
+    while i < checks.len() {
+        if checks[i].status == "error" {
+            healthy = false
+            break
+        }
+        i += 1u64
+    }
+
+    kite_ctx.core.memory.MemoryDoctorReport {
+        healthy: healthy
+        schema_version: schema_version
+        node_id: move node_id
+        change_seq: change_seq
+        project_key: move pk
+        observation_count: obs_total
+        fts_observation_count: fts_obs_total
+        prompt_count: prompt_total
+        fts_prompt_count: fts_prompt_total
+        pending_judgment_count: pending_judgment_count
+        overdue_review_count: overdue_review_count
+        sync_cursor_lag: sync_cursor_lag
+        checks: move checks
+    }
+}

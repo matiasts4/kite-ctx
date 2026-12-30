@@ -1,0 +1,183 @@
+namespace kite_ctx.core.smart_digest
+
+test "html_to_markdown strips noise and converts structure" {
+    let hb = std.bytes.Bytes.new()
+    hb.push_str("<!doctype html>\n")
+    hb.push_str("<html>\n")
+    hb.push_str("<head>\n")
+    hb.push_str("  <title>Ignored</title>\n")
+    hb.push_str("  <style>.hidden { display: none; }</style>\n")
+    hb.push_str("  <script>const x = \"<p>not content</p>\";</script>\n")
+    hb.push_str("</head>\n")
+    hb.push_str("<body>\n")
+    hb.push_str("  <nav><a href=\"/home\">Home</a><a href=\"/docs\">Docs</a></nav>\n")
+    hb.push_str("  <!-- secret comment -->\n")
+    hb.push_str("  <aside>Sidebar junk</aside>\n")
+    hb.push_str("  <main>\n")
+    hb.push_str("    <h1>Kite &amp; Context Engine</h1>\n")
+    hb.push_str("    <p>Visit <a href=\"https://example.com/guide\">the guide</a> or <a href=\"javascript:void(0)\">click here</a> or <a href=\"#top\">top</a>.</p>\n")
+    hb.push_str("    <pre><code class=\"language-rust\">fn main() { println!(\"hi &lt;world&gt;\"); }</code></pre>\n")
+    hb.push_str("    <table>\n")
+    hb.push_str("      <tr><th>Flag</th><th>Meaning</th></tr>\n")
+    hb.push_str("      <tr><td>--fast</td><td>Low latency &mdash; 10ms</td></tr>\n")
+    hb.push_str("    </table>\n")
+    hb.push_str("    <ul><li>Item &#39;one&#39;</li><li>Item &#x32;</li></ul>\n")
+    hb.push_str("  </main>\n")
+    hb.push_str("  <footer>Copyright 2026</footer>\n")
+    hb.push_str("</body>\n")
+    hb.push_str("</html>")
+    let html = std.bytes.Bytes.into_str(move hb)?
+
+    let md = html_to_markdown(html)
+    assert !md.contains("not content")
+    assert !md.contains("display: none")
+    assert !md.contains("Sidebar junk")
+    assert !md.contains("Copyright 2026")
+    assert !md.contains("secret comment")
+    assert !md.contains("Home")
+    assert md.contains("# Kite & Context Engine")
+    assert md.contains("[the guide](https://example.com/guide)")
+    assert md.contains("click here")
+    assert !md.contains("javascript:void(0)")
+    assert !md.contains("(#top)")
+    assert md.contains("```rust\nfn main() { println!(\"hi <world>\"); }\n```")
+    assert md.contains("| Flag | Meaning |\n| --- | --- |\n| --fast | Low latency — 10ms |")
+    assert md.contains("- Item 'one'")
+    assert md.contains("- Item 2")
+}
+
+test "json_schema_map summarizes keys and arrays" {
+    let json = "{\"status\":\"ok\",\"count\":42,\"items\":[{\"id\":1,\"name\":\"alpha\"},{\"id\":2,\"name\":\"beta\"}]}"
+    let structure = CachedStructure.build(json, .Some("application/json"))
+    assert structure.kind == .Json
+    let map = render_structural_map(json, structure, 4096u64)
+    assert map.contains("JSON Object (3 top-level keys):")
+    assert map.contains("- status: string")
+    assert map.contains("- count: number (42)")
+    assert map.contains("- items: array<object>[2]")
+}
+
+test "cached_structure_applies_to rejects corrupted sidecars" {
+    let doc = "# Title\n\nAlpha line\n\n## Sub\n\nHéllo world 🌍\n"
+    let valid = CachedStructure.build(doc, .None)
+    assert CachedStructure.applies_to(valid, doc)
+
+    let bad_ver = valid.clone()
+    bad_ver.version = 99u32
+    assert !CachedStructure.applies_to(bad_ver, doc)
+
+    let bad_len = valid.clone()
+    bad_len.text_len += 1u64
+    assert !CachedStructure.applies_to(bad_len, doc)
+
+    let bad_boundary = valid.clone()
+    let emoji_pos = doc.find("🌍")?
+    assert emoji_pos > 0u64
+    let c1 = bad_boundary.chunks[1u64].clone()
+    c1.byte_end = emoji_pos + 1u64
+    bad_boundary.chunks[1u64] = move c1
+    assert !CachedStructure.applies_to(bad_boundary, doc)
+
+    let bad_order = valid.clone()
+    let c1b = bad_order.chunks[1u64].clone()
+    c1b.byte_start = bad_order.chunks[0u64].byte_end - 1u64
+    bad_order.chunks[1u64] = move c1b
+    assert !CachedStructure.applies_to(bad_order, doc)
+}
+
+test "bm25, extract_section, find_matches, and slice_lines work accurately" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("# Reference Guide\n\nIntro paragraph.\n\n## Authentication\n\nUse bearer tokens.\n\n### Rotation\n\nRotate keys every 30 days.\n\n")
+    let i: u64 = 0u64
+    while i < 35u64 {
+        buf.push_str("Filler paragraph ")
+        buf.push_u64(i)
+        buf.push_str(" discussing unrelated telemetry buffers and transport framing.\n")
+        i += 1u64
+    }
+    buf.push_str("\n## Trait Implementations\n\nImpl Debug for Foo.\n\n## Quotas\n\nBuried fact: rate limit bursts are capped at 480 requests per minute.\n")
+    let doc = std.bytes.Bytes.into_str(move buf)?
+
+    let structure = CachedStructure.build(doc, .Some("markdown"))
+    assert CachedStructure.applies_to(structure, doc)
+
+    let has_bp = false
+    let ci: u64 = 0u64
+    while ci < structure.chunks.len() {
+        let c = structure.chunks[ci]
+        if c.heading == "Trait Implementations" && c.is_boilerplate {
+            has_bp = true
+        }
+        ci += 1u64
+    }
+    assert has_bp
+
+    let map = render_structural_map(doc, structure, 4096u64)
+    assert map.contains("[## Authentication]")
+    assert map.contains("[## Quotas]")
+    let q_pos = map.find("[## Quotas]")?
+    let bp_pos = map.find("[## Trait Implementations]")?
+    assert q_pos < bp_pos
+
+    let bm25 = query_bm25(doc, structure, "480 requests minute rate limit", 1500u64)
+    assert bm25.contains("Quotas")
+    assert bm25.contains("480 requests per minute")
+
+    let sec = extract_section(doc, structure, "Authentication", 2000u64)
+    assert sec.contains("Use bearer tokens.")
+    assert sec.contains("Rotate keys every 30 days.")
+
+    let matches = find_matches(doc, structure, "capped at \\d+ requests", 2000u64)
+    assert matches.contains("[Reference Guide > Quotas]:")
+    assert matches.contains("480 requests")
+
+    let invalid_re_matches = find_matches(doc, structure, "[unclosed", 2000u64)
+    assert invalid_re_matches.contains("No matches")
+
+    let sliced = match slice_lines(doc, "5-7", 2000u64) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    assert sliced.contains("L5: ## Authentication")
+    assert sliced.contains("L7: Use bearer tokens.")
+}
+
+test "truncate_fence_safe closes open commonmark fences" {
+    let md = "# Code\n\n```rust\nfn one() {}\nfn two() {}\nfn three() {}\nfn four() {}\n```\n"
+    let truncated = truncate_fence_safe(md, 42u64)
+    assert truncated.len() <= 42u64
+    assert truncated.ends_with("```")
+
+    let tilde_md = "~~~~python\nprint(1)\nprint(2)\nprint(3)\n~~~~\n"
+    let truncated_tilde = truncate_fence_safe(tilde_md, 28u64)
+    assert truncated_tilde.len() <= 28u64
+    assert truncated_tilde.ends_with("~~~~")
+}
+
+test "doc_kind classification and core helper reuse" {
+    let diff = "diff --git a/foo.rs b/foo.rs\n--- a/foo.rs\n+++ b/foo.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n"
+    assert CachedStructure.build(diff, .None).kind == .Diff
+    assert DocKind.as_str(.Diff) == "diff"
+
+    let log = "Compiling kite-ctx v0.1.0\nwarning: unused var\ntest foo ... ok\n"
+    assert CachedStructure.build(log, .None).kind == .BuildLog
+
+    let table = "| a | b | c |\n| 1 | 2 | 3 |\n"
+    assert CachedStructure.build(table, .None).kind == .Table
+
+    let code = "pub fn hello() {}\nfn world() {}\n"
+    assert CachedStructure.build(code, .None).kind == .Code
+
+    let stats = compute_digest_stats("hello world", "hello", .Flat)
+    assert stats.raw_tokens > 0u64
+    assert stats.digest_tokens > 0u64
+    assert stats.content_hash.len() == 16u64
+
+    let clean = strip_ansi("\x1b[31mred\x1b[0m text")
+    assert clean == "red text"
+
+    let err_empty = slice_lines("a\nb", "", 100u64)
+    assert err_empty is .Err(_)
+    let err_rev = slice_lines("a\nb", "3-1", 100u64)
+    assert err_rev is .Err(_)
+}

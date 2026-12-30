@@ -1,0 +1,541 @@
+namespace kite_ctx.store.fold
+
+/// Environment override for the durable project-memory SQLite database path.
+pub const ENV_MEMORY_DB_PATH: str = "KITE_MEMORY_DB_PATH"
+
+/// Default retention window (days) for `read_records` during legacy split migration.
+pub const DEFAULT_READ_RECORDS_RETENTION_DAYS: u64 = 7u64
+
+/// Default retention window (days) for `tool_cache` during legacy split migration.
+pub const DEFAULT_TOOL_CACHE_RETENTION_DAYS: u64 = 14u64
+
+/// All durable project-memory base tables moved into `memory.db`.
+pub fn pm_tables() -> Vec<str> {
+    [
+        "pm_observations",
+        "pm_observation_versions",
+        "pm_relations",
+        "pm_sessions",
+        "pm_prompts",
+        "pm_sync_cursors",
+        "pm_recovery_tokens",
+        "pm_meta",
+        "pm_sync_state",
+    ]
+}
+
+/// All hot-path context/telemetry/economy base tables moved into `ctx.db`.
+pub fn hot_tables() -> Vec<str> {
+    [
+        "ccr_entries",
+        "ccr_chunks",
+        "read_records",
+        "shared_entries",
+        "tool_cache",
+        "kv_sessions",
+        "ledger_events",
+        "browser_snapshots",
+        "browser_chrome",
+        "browser_recipes",
+        "model_pricing",
+        "browser_cost_runs",
+        "ctx_economy_config",
+        "turn_guard_state",
+        "repo_envelopes",
+        "loop_guard_events",
+        "repo_env_facts",
+        "forgotten_env_facts",
+        "folded_sessions",
+        "session_injections",
+        "tool_prune_evidence",
+        "tool_prune_pending",
+        "tool_prune_applied",
+        "repo_activity",
+        "fold_sessions",
+        "cache_ledger_lines",
+        "cache_ledger_folds",
+        "epistemic_seen",
+    ]
+}
+
+pub fn is_pm_table(name: str) -> bool {
+    for t in pm_tables() {
+        if t == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_hot_table(name: str) -> bool {
+    for t in hot_tables() {
+        if t == name {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SplitOptions {
+    pub dry_run: bool = false
+    pub read_records_retention_days: u64 = 7u64
+    pub tool_cache_retention_days: u64 = 14u64
+}
+
+pub fn SplitOptions.default() -> SplitOptions {
+    SplitOptions {
+        dry_run: false
+        read_records_retention_days: DEFAULT_READ_RECORDS_RETENTION_DAYS
+        tool_cache_retention_days: DEFAULT_TOOL_CACHE_RETENTION_DAYS
+    }
+}
+
+@derive(Show, std.Json)
+pub struct SplitMigrationReport {
+    pub dry_run: bool
+    pub performed: bool
+    pub skipped_reason: Option<str> = .None
+    pub legacy_path: str
+    pub ctx_path: str
+    pub memory_path: str
+    pub pm_table_counts: Map<str, u64>
+    pub hot_table_counts: Map<str, u64>
+    pub pruned_read_records: u64
+    pub pruned_tool_cache: u64
+    pub quick_check_ctx: str
+    pub quick_check_memory: str
+}
+
+priv fn skipped_report(legacy_path: str, ctx_path: str, memory_path: str, dry_run: bool, reason: str) -> SplitMigrationReport {
+    SplitMigrationReport {
+        dry_run: dry_run
+        performed: false
+        skipped_reason: .Some(reason.clone())
+        legacy_path: legacy_path.clone()
+        ctx_path: ctx_path.clone()
+        memory_path: memory_path.clone()
+        pm_table_counts: Map.new<str, u64>()
+        hot_table_counts: Map.new<str, u64>()
+        pruned_read_records: 0u64
+        pruned_tool_cache: 0u64
+        quick_check_ctx: ""
+        quick_check_memory: ""
+    }
+}
+
+pub fn table_exists(mut db: bsqlite.Database, table: str) -> bool needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(table)]
+    let rows = db.query_params("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1", params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    !rows.is_empty()
+}
+
+pub fn table_columns(mut db: bsqlite.Database, table: str) -> Vec<str> needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(table)]
+    let rows = db.query_params("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1", params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rows.is_empty() {
+        return []
+    }
+    let .Some(ddl) = rows.rows[0u64].vals[0u64].as_str() else {
+        return []
+    }
+    parse_create_table_columns(ddl)
+}
+
+priv fn parse_create_table_columns(ddl: str) -> Vec<str> {
+    let open_pos = ddl.find("(") catch { _ => return [] }
+    let close_pos = ddl.len()
+    let i = ddl.len()
+    while i > open_pos {
+        i -= 1u64
+        if ddl.byte(i) == 41u8 {
+            close_pos = i
+            break
+        }
+    }
+    if close_pos <= open_pos + 1u64 {
+        return []
+    }
+    let body: view str = ddl[(open_pos + 1u64)..close_pos]
+    let cols: Vec<str> = []
+    let depth: u64 = 0u64
+    let seg_start: u64 = 0u64
+    let j: u64 = 0u64
+    while j <= body.len() {
+        let at_end = j == body.len()
+        let b: u8 = if at_end { 44u8 } else { body.byte(j) }
+        if !at_end && b == 40u8 {
+            depth += 1u64
+        } else if !at_end && b == 41u8 && depth > 0u64 {
+            depth -= 1u64
+        } else if b == 44u8 && depth == 0u64 {
+            let seg: view str = body[seg_start..j]
+            let trimmed = seg.trim()
+            if !trimmed.is_empty() {
+                let tok_end: u64 = 0u64
+                while tok_end < trimmed.len() {
+                    let tb = trimmed.byte(tok_end)
+                    if tb == 32u8 || tb == 9u8 || tb == 10u8 || tb == 13u8 || tb == 40u8 {
+                        break
+                    }
+                    tok_end += 1u64
+                }
+                let first_tok = trimmed[0u64..tok_end].clone()
+                let low = std.text.ascii_lower_str(first_tok)
+                if low != "primary" && low != "unique" && low != "foreign" && low != "constraint" && low != "check" {
+                    let clean = first_tok.replace("\"", "").replace("`", "").replace("[", "").replace("]", "")
+                    if !clean.is_empty() {
+                        cols.push(move clean)
+                    }
+                }
+            }
+            seg_start = j + 1u64
+        }
+        j += 1u64
+    }
+    cols
+}
+
+pub fn count_rows(mut db: bsqlite.Database, table: str) -> u64 needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    if !table_exists(mut db, table)? {
+        return 0u64
+    }
+    let rows = db.query("SELECT COUNT(*) FROM ${table}") catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rows.is_empty() {
+        return 0u64
+    }
+    match rows.rows[0u64].vals[0u64].as_i64() {
+        .Some(c) => if c > 0i64 { c.to_u64() } else { 0u64 }
+        .None => 0u64
+    }
+}
+
+pub fn count_rows_older_than(mut db: bsqlite.Database, table: str, col: str, cutoff: i64) -> u64 needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    if !table_exists(mut db, table)? {
+        return 0u64
+    }
+    let has_col = false
+    for c in table_columns(mut db, table)? {
+        if c == col {
+            has_col = true
+        }
+    }
+    if !has_col {
+        return 0u64
+    }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(cutoff)]
+    let rows = db.query_params("SELECT COUNT(*) FROM ${table} WHERE ${col} < ?1", params.view_of()) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    if rows.is_empty() {
+        return 0u64
+    }
+    match rows.rows[0u64].vals[0u64].as_i64() {
+        .Some(c) => if c > 0i64 { c.to_u64() } else { 0u64 }
+        .None => 0u64
+    }
+}
+
+/// Copy shared columns of `table` from `src` into `dst`, optionally filtering `created_at >= cutoff`.
+pub fn copy_table(mut src: bsqlite.Database, mut dst: bsqlite.Database, table: str, min_created_at: Option<i64>, replace_seeded: bool) -> u64 needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    if !table_exists(mut src, table)? {
+        return 0u64
+    }
+    let src_cols = table_columns(mut src, table)?
+    if src_cols.is_empty() {
+        return 0u64
+    }
+    let dst_set = Set.new<str>()
+    for dc in table_columns(mut dst, table)? {
+        let _ = dst_set.insert(dc.clone())
+    }
+    let shared: Vec<str> = []
+    for sc in src_cols {
+        if dst_set.contains(sc) {
+            shared.push(sc.clone())
+        }
+    }
+    if shared.is_empty() {
+        return 0u64
+    }
+
+    if replace_seeded && count_rows(mut src, table)? > 0u64 {
+        let _ = dst.exec("DELETE FROM ${table}") catch {
+            e => fail kite_ctx.store.map_sql_err(e)
+        }
+    }
+
+    let col_list = std.text.join(shared.clone(), ", ")
+    let placeholders: Vec<str> = []
+    let pi: u64 = 1u64
+    while pi <= shared.len() {
+        let s = ""
+        std.text.push_u64(mut s, pi)
+        placeholders.push("?${s}")
+        pi += 1u64
+    }
+    let ph_list = std.text.join(placeholders, ", ")
+
+    let rows = match min_created_at {
+        .Some(cutoff) => {
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(cutoff)]
+            src.query_params("SELECT ${col_list} FROM ${table} WHERE created_at >= ?1", p.view_of()) catch {
+                e => fail kite_ctx.store.map_sql_err(e)
+            }
+        }
+        .None => src.query("SELECT ${col_list} FROM ${table}") catch {
+            e => fail kite_ctx.store.map_sql_err(e)
+        }
+    }
+
+    let ins_sql = "INSERT OR REPLACE INTO ${table} (${col_list}) VALUES (${ph_list})"
+    let copied: u64 = 0u64
+    let r: u64 = 0u64
+    while r < rows.len() {
+        let vals: Vec<bsqlite.OwnedVal> = Vec.with_capacity<bsqlite.OwnedVal>(shared.len())
+        let c: u64 = 0u64
+        while c < shared.len() {
+            vals.push(rows.rows[r].vals[c].clone())
+            c += 1u64
+        }
+        let _ = dst.exec_params(ins_sql, vals.view_of()) catch {
+            e => fail kite_ctx.store.map_sql_err(e)
+        }
+        copied += 1u64
+        r += 1u64
+    }
+    copied
+}
+
+priv fn exec_quick_check(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA quick_check")?
+    true
+}
+
+/// Run `PRAGMA quick_check` on an open database and return `"ok"` or fail.
+/// Falls back to a `sqlite_master` readability check when the `bsqlite` backend
+/// reports `PRAGMA quick_check` as unsupported.
+pub fn quick_check_db(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let qc_ok = exec_quick_check(mut db) catch {
+        e => {
+            let msg = std.text.ascii_lower_str(bsqlite.error_text(e))
+            if msg.contains("unsupported") {
+                false
+            } else {
+                fail kite_ctx.store.map_sql_err(e)
+            }
+        }
+    }
+    if !qc_ok {
+        let rows = db.query("SELECT COUNT(*) FROM sqlite_master") catch {
+            e => fail kite_ctx.store.map_sql_err(e)
+        }
+        if rows.is_empty() {
+            fail kite_ctx.core.CtxError.InvalidInput { message: "sqlite_master check failed" }
+        }
+    }
+    "ok"
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { _ => false }
+}
+
+priv fn remove_if_exists(path: str) needs { std.sys.Fs } {
+    if file_exists(path) {
+        let _ = std.sys.Fs.remove(path) catch { _ => {} }
+    }
+}
+
+priv fn remove_sidecars(db_path: str) needs { std.sys.Fs } {
+    remove_if_exists("${db_path}-wal")
+    remove_if_exists("${db_path}-shm")
+}
+
+priv fn has_column(mut db: bsqlite.Database, table: str, col: str) -> bool needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    for c in table_columns(mut db, table)? {
+        if c == col {
+            return true
+        }
+    }
+    false
+}
+
+priv fn exec_fts_rebuild(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(sql)?
+}
+
+priv fn rebuild_fts_if_supported(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    exec_fts_rebuild(mut db, sql) catch {
+        e => {
+            let msg = std.text.ascii_lower_str(bsqlite.error_text(e))
+            if !msg.contains("unsupported") {
+                fail kite_ctx.store.map_sql_err(e)
+            }
+        }
+    }
+}
+
+priv fn build_memory_tmp(mut src: bsqlite.Database, mem_tmp: str, scratch_dir: str) -> (Map<str, u64>, str) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let mem_db = kite_ctx.store.open_disk_ctx_db(mem_tmp, scratch_dir) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    defer bsqlite.Database.close(move mem_db)
+
+    let _ = mem_db.exec("PRAGMA foreign_keys = OFF") catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    let pm_counts = Map.new<str, u64>()
+    for t in pm_tables() {
+        let exp = count_rows(mut src, t)?
+        let copied = copy_table(mut src, mut mem_db, t, .None, t == "pm_meta")?
+        if t != "pm_meta" || exp > 0u64 {
+            let got = count_rows(mut mem_db, t)?
+            if got != exp {
+                fail kite_ctx.core.CtxError.InvalidInput { message: "memory.db parity mismatch for '${t}'" }
+            }
+        }
+        pm_counts.insert(t.clone(), copied)
+    }
+    rebuild_fts_if_supported(mut mem_db, "INSERT INTO pm_observations_fts(pm_observations_fts) VALUES('rebuild')")?
+    rebuild_fts_if_supported(mut mem_db, "INSERT INTO pm_prompts_fts(pm_prompts_fts) VALUES('rebuild')")?
+    let qc_mem = quick_check_db(mut mem_db)?
+    (move pm_counts, move qc_mem)
+}
+
+priv fn build_ctx_tmp(mut src: bsqlite.Database, ctx_tmp: str, scratch_dir: str, read_cutoff: i64, tool_cutoff: i64) -> (Map<str, u64>, u64, u64, str) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let ctx_db = kite_ctx.store.open_disk_ctx_db(ctx_tmp, scratch_dir) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    defer bsqlite.Database.close(move ctx_db)
+
+    let _ = ctx_db.exec("PRAGMA foreign_keys = OFF") catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    let hot_counts = Map.new<str, u64>()
+    let pruned_rr: u64 = 0u64
+    let pruned_tc: u64 = 0u64
+    for t in hot_tables() {
+        let exp = count_rows(mut src, t)?
+        let cutoff_opt: Option<i64> = if t == "read_records" && has_column(mut src, t, "created_at")? {
+            .Some(read_cutoff)
+        } else if t == "tool_cache" && has_column(mut src, t, "created_at")? {
+            .Some(tool_cutoff)
+        } else {
+            .None
+        }
+        let copied = copy_table(mut src, mut ctx_db, t, cutoff_opt, t == "model_pricing")?
+        if t == "read_records" {
+            pruned_rr = if exp > copied { exp - copied } else { 0u64 }
+        } else if t == "tool_cache" {
+            pruned_tc = if exp > copied { exp - copied } else { 0u64 }
+        } else if t != "model_pricing" || exp > 0u64 {
+            let got = count_rows(mut ctx_db, t)?
+            if got != exp {
+                fail kite_ctx.core.CtxError.InvalidInput { message: "ctx.db parity mismatch for '${t}'" }
+            }
+        }
+        hot_counts.insert(t.clone(), copied)
+    }
+    rebuild_fts_if_supported(mut ctx_db, "INSERT INTO ccr_chunks_fts(ccr_chunks_fts) VALUES('rebuild')")?
+    let qc_ctx = quick_check_db(mut ctx_db)?
+    (move hot_counts, pruned_rr, pruned_tc, move qc_ctx)
+}
+
+/// Atomically split a legacy monolithic `store.db` into `ctx.db` (hot tables)
+/// and `memory.db` (durable `pm_*` tables) with retention pruning, FTS5 rebuild,
+/// row-count parity verification, and `PRAGMA quick_check`.
+pub fn split_legacy_store(legacy_path: str, ctx_path: str, memory_path: str, scratch_dir: str, opts: SplitOptions) -> SplitMigrationReport needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    if !file_exists(legacy_path) {
+        return skipped_report(legacy_path, ctx_path, memory_path, opts.dry_run, "legacy store does not exist")
+    }
+    let ctx_exists = file_exists(ctx_path)
+    let mem_exists = file_exists(memory_path)
+    if ctx_exists && mem_exists {
+        return skipped_report(legacy_path, ctx_path, memory_path, opts.dry_run, "split stores already exist")
+    }
+    if ctx_exists != mem_exists {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "partial split state detected; inspect or remove the partial file before retrying split" }
+    }
+
+    let now = kite_ctx.store.now_unix_secs()
+    let read_cutoff = now - (opts.read_records_retention_days.to_i64() * 86_400i64)
+    let tool_cutoff = now - (opts.tool_cache_retention_days.to_i64() * 86_400i64)
+
+    let src = bsqlite.Database.open_rw(legacy_path) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+    defer bsqlite.Database.close(move src)
+
+    if opts.dry_run {
+        let pm_counts = Map.new<str, u64>()
+        for t in pm_tables() {
+            pm_counts.insert(t.clone(), count_rows(mut src, t)?)
+        }
+        let hot_counts = Map.new<str, u64>()
+        for t in hot_tables() {
+            hot_counts.insert(t.clone(), count_rows(mut src, t)?)
+        }
+        let pruned_rr = count_rows_older_than(mut src, "read_records", "created_at", read_cutoff)?
+        let pruned_tc = count_rows_older_than(mut src, "tool_cache", "created_at", tool_cutoff)?
+        return SplitMigrationReport {
+            dry_run: true
+            performed: false
+            skipped_reason: .None
+            legacy_path: legacy_path.clone()
+            ctx_path: ctx_path.clone()
+            memory_path: memory_path.clone()
+            pm_table_counts: move pm_counts
+            hot_table_counts: move hot_counts
+            pruned_read_records: pruned_rr
+            pruned_tool_cache: pruned_tc
+            quick_check_ctx: "dry_run"
+            quick_check_memory: "dry_run"
+        }
+    }
+
+    let mem_tmp = "${memory_path}.tmp"
+    let ctx_tmp = "${ctx_path}.tmp"
+    remove_if_exists(mem_tmp)
+    remove_sidecars(mem_tmp)
+    remove_if_exists(ctx_tmp)
+    remove_sidecars(ctx_tmp)
+
+    let (pm_counts, qc_mem) = build_memory_tmp(mut src, mem_tmp, scratch_dir)?
+    remove_sidecars(mem_tmp)
+
+    let (hot_counts, pruned_rr, pruned_tc, qc_ctx) = build_ctx_tmp(mut src, ctx_tmp, scratch_dir, read_cutoff, tool_cutoff)?
+    remove_sidecars(ctx_tmp)
+
+    // Commit phase: atomic rename of memory.db then ctx.db
+    std.sys.Fs.rename(mem_tmp, memory_path) catch {
+        _ => fail kite_ctx.core.CtxError.Io { message: "rename memory.db failed" }
+    }
+    std.sys.Fs.rename(ctx_tmp, ctx_path) catch {
+        _ => {
+            let _ = std.sys.Fs.rename(memory_path, mem_tmp) catch { _ => {} }
+            fail kite_ctx.core.CtxError.Io { message: "rename ctx.db failed" }
+        }
+    }
+
+    SplitMigrationReport {
+        dry_run: false
+        performed: true
+        skipped_reason: .None
+        legacy_path: legacy_path.clone()
+        ctx_path: ctx_path.clone()
+        memory_path: memory_path.clone()
+        pm_table_counts: move pm_counts
+        hot_table_counts: move hot_counts
+        pruned_read_records: pruned_rr
+        pruned_tool_cache: pruned_tc
+        quick_check_ctx: move qc_ctx
+        quick_check_memory: move qc_mem
+    }
+}

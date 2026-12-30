@@ -1,0 +1,194 @@
+namespace kite_ctx.store.shared
+
+test "context_scope_parse_and_as_str" {
+    let u = ContextScope.parse(" USER ") catch { e => { std.test.fail_msg("parse user failed"); return } }
+    std.test.assert_eq("user", u.as_str(), "user")
+    let p = ContextScope.parse("project") catch { e => { std.test.fail_msg("parse project failed"); return } }
+    std.test.assert_eq("project", p.as_str(), "project")
+    let s = ContextScope.parse("Session") catch { e => { std.test.fail_msg("parse session failed"); return } }
+    std.test.assert_eq("session", s.as_str(), "session")
+    let a = ContextScope.parse("agent") catch { e => { std.test.fail_msg("parse agent failed"); return } }
+    std.test.assert_eq("agent", a.as_str(), "agent")
+    let t = ContextScope.parse("turn") catch { e => { std.test.fail_msg("parse turn failed"); return } }
+    std.test.assert_eq("turn", t.as_str(), "turn")
+
+    let bad = ContextScope.parse("bogus") catch { _ => .Turn }
+    std.test.assert_eq("invalid", bad.as_str(), "turn")
+}
+
+test "canonical_json_and_args_sha256_sort_keys" {
+    let a = std.json.Value.parse("{\"z\":1,\"a\":{\"d\":true,\"b\":[3,2,1]}}") catch { _ => { std.test.fail_msg("parse a failed"); return } }
+    let b = std.json.Value.parse("{\"a\":{\"b\":[3,2,1],\"d\":true},\"z\":1}") catch { _ => { std.test.fail_msg("parse b failed"); return } }
+
+    let ca = canonical_json_string(a)
+    let cb = canonical_json_string(b)
+    std.test.assert_eq("canonical equal", ca, cb)
+    std.test.assert_eq("canonical shape", ca, "{\"a\":{\"b\":[3,2,1],\"d\":true},\"z\":1}")
+    std.test.assert_eq("args sha256 equal", canonical_args_sha256(a), canonical_args_sha256(b))
+}
+
+test "shared_put_get_overwrite_and_list" {
+    provide { std.sys.Host } {
+    let db = kite_ctx.store.open_memory_ctx_db() catch { _ => { std.test.fail_msg("open_memory_ctx_db failed"); return } }
+    defer bsqlite.Database.close(move db)
+
+    let transforms: Vec<str> = ["lossless:Text"]
+    let entry = shared_put(
+        mut db,
+        .Project,
+        "proj-1",
+        "handoff/plan",
+        "planner",
+        "gemini",
+        "compact plan",
+        "ccr-abc123",
+        100u64,
+        transforms,
+        .Some("tree-v1"),
+        DEFAULT_SHARED_TTL_SECS,
+    ) catch { _ => { std.test.fail_msg("shared_put failed"); return } }
+
+    std.test.assert_eq("ccr hash", entry.ccr_hash, "ccr-abc123")
+    assert entry.savings_percent() > 90.0
+
+    let got = shared_get_entry(mut db, .Project, "proj-1", "handoff/plan") catch { _ => { std.test.fail_msg("shared_get_entry failed"); return } }
+    if got is .Some(e) {
+        std.test.assert_eq("agent", e.source_agent, "planner")
+        std.test.assert_eq("provider", e.source_provider, "gemini")
+        std.test.assert_eq("compressed", e.compressed_text, "compact plan")
+        assert e.transforms.len() == 1u64
+        std.test.assert_eq("transform", e.transforms[0u64], "lossless:Text")
+    } else {
+        std.test.fail_msg("expected shared entry")
+    }
+
+    let keys = shared_list_keys(mut db, .Project, "proj-1") catch { _ => { std.test.fail_msg("shared_list_keys failed"); return } }
+    assert keys.len() == 1u64
+    std.test.assert_eq("key", keys[0u64], "handoff/plan")
+
+    let missing = shared_get_entry(mut db, .Session, "proj-1", "handoff/plan") catch { _ => { std.test.fail_msg("missing lookup failed"); return } }
+    assert missing is .None
+    }
+}
+
+test "tool_cache_put_get_invalidation_and_purge" {
+    provide { std.sys.Host } {
+    let db = kite_ctx.store.open_memory_ctx_db() catch { _ => { std.test.fail_msg("open_memory_ctx_db failed"); return } }
+    defer bsqlite.Database.close(move db)
+
+    let saved = tool_cache_put(
+        mut db,
+        "C:/repo",
+        "tree-aaa",
+        "cargo_test",
+        "{\"filter\":\"core\"}",
+        "ok (12 passed)",
+        400u64,
+        .Some("ccr-tool-1"),
+        3600i64,
+    ) catch { _ => { std.test.fail_msg("tool_cache_put failed"); return } }
+    std.test.assert_eq("tree_hash", saved.tree_hash, "tree-aaa")
+
+    let hit = tool_cache_get(mut db, "C:/repo", "tree-aaa", "cargo_test", "{\"filter\":\"core\"}") catch { _ => { std.test.fail_msg("tool_cache_get hit failed"); return } }
+    if hit is .Some(e) {
+        std.test.assert_eq("cached output", e.compressed_output, "ok (12 passed)")
+        std.test.assert_eq("raw tokens", e.raw_tokens, 400u64)
+    } else {
+        std.test.fail_msg("expected tool_cache hit")
+    }
+
+    // Tree change must miss
+    let miss = tool_cache_get(mut db, "C:/repo", "tree-bbb", "cargo_test", "{\"filter\":\"core\"}") catch { _ => { std.test.fail_msg("tool_cache_get miss failed"); return } }
+    assert miss is .None
+
+    // Force expiry and verify purge deletes the row
+    let _ = db.exec("UPDATE tool_cache SET expires_at = 0") catch { _ => { std.test.fail_msg("expire update failed"); return } }
+    let purged = tool_cache_purge_expired(mut db) catch { _ => { std.test.fail_msg("tool_cache_purge_expired failed"); return } }
+    std.test.assert_eq("purged count", purged, 1i64)
+    }
+}
+
+test "epistemic_turn1_full_turn2_stub_diff_and_fresh" {
+    provide { std.sys.Host } {
+    let db = kite_ctx.store.open_memory_ctx_db() catch { _ => { std.test.fail_msg("open_memory_ctx_db failed"); return } }
+    defer bsqlite.Database.close(move db)
+
+    let scope = EpistemicScope.session("s1")
+    let v1 = "pub fn compute(x: i32) -> i32 {\n    let a = x + 1;\n    let b = a * 2;\n    let c = b + 3;\n    let d = c * 4;\n    let e = d + 5;\n    e\n}"
+    let v1_h = std.enc.hex_32(std.hash.blake3(v1))
+
+    let d1 = epistemic_deliver_symbol(mut db, scope.clone(), "repo", "src/lib.rs", "compute", 1u32, 8u32, v1_h, "sig1", v1, false) catch { _ => { std.test.fail_msg("deliver turn 1 failed"); return } }
+    if d1 is .Full { content, turn } {
+        std.test.assert_eq("turn 1 content", content, v1)
+        std.test.assert_eq("turn 1 number", turn, 1u32)
+    } else {
+        std.test.fail_msg("expected Full on turn 1")
+    }
+
+    let d2 = epistemic_deliver_symbol(mut db, scope.clone(), "repo", "src/lib.rs", "compute", 1u32, 8u32, v1_h, "sig1", v1, false) catch { _ => { std.test.fail_msg("deliver turn 2 failed"); return } }
+    if d2 is .UnchangedStub { stub, prior_turn, via_scope } {
+        std.test.assert_eq("prior_turn", prior_turn, 1u32)
+        std.test.assert_eq("via_scope", via_scope, "session:s1")
+        assert stub.contains("[Seen, unchanged: src/lib.rs:1-8 compute (t#1, pass fresh=true for full)]")
+    } else {
+        std.test.fail_msg("expected UnchangedStub on turn 2")
+    }
+
+    let v2 = "pub fn compute(x: i32) -> i32 {\n    let a = x + 1;\n    let b = a * 2;\n    let c = b + 99;\n    let d = c * 4;\n    let e = d + 5;\n    e\n}"
+    let v2_h = std.enc.hex_32(std.hash.blake3(v2))
+    let d3 = epistemic_deliver_symbol(mut db, scope.clone(), "repo", "src/lib.rs", "compute", 1u32, 8u32, v2_h, "sig1", v2, false) catch { _ => { std.test.fail_msg("deliver diff failed"); return } }
+    if d3 is .SymbolDiff { diff, prior_turn, new_turn } {
+        std.test.assert_eq("diff prior_turn", prior_turn, 1u32)
+        std.test.assert_eq("diff new_turn", new_turn, 2u32)
+        assert diff.contains("-     let c = b + 3;")
+        assert diff.contains("+     let c = b + 99;")
+    } else {
+        std.test.fail_msg("expected SymbolDiff on edit")
+    }
+
+    let d4 = epistemic_deliver_symbol(mut db, scope, "repo", "src/lib.rs", "compute", 1u32, 8u32, v2_h, "sig1", v2, true) catch { _ => { std.test.fail_msg("deliver fresh failed"); return } }
+    if d4 is .Full { content, turn } {
+        std.test.assert_eq("fresh content", content, v2)
+        std.test.assert_eq("fresh turn", turn, 3u32)
+    } else {
+        std.test.fail_msg("expected Full on fresh=true")
+    }
+    }
+}
+
+test "epistemic_parent_swarm_inheritance_and_lru_cap" {
+    provide { std.sys.Host } {
+    let db = kite_ctx.store.open_memory_ctx_db() catch { _ => { std.test.fail_msg("open_memory_ctx_db failed"); return } }
+    defer bsqlite.Database.close(move db)
+
+    let body = "pub fn shared_fn() -> bool { true }"
+    let h = std.enc.hex_32(std.hash.blake3(body))
+
+    let parent_scope = EpistemicScope.session("parent").with_swarm(.Some("swarm-alpha"))
+    let _ = epistemic_deliver_symbol(mut db, parent_scope, "repo", "src/a.rs", "shared_fn", 1u32, 1u32, h, "s", body, false) catch { _ => { std.test.fail_msg("parent deliver failed"); return } }
+
+    let child_scope = EpistemicScope.session("child").with_parent(.Some("parent"))
+    let c = epistemic_deliver_symbol(mut db, child_scope, "repo", "src/a.rs", "shared_fn", 1u32, 1u32, h, "s", body, false) catch { _ => { std.test.fail_msg("child deliver failed"); return } }
+    if c is .UnchangedStub { via_scope, .. } {
+        std.test.assert_eq("child via", via_scope, "session:parent")
+    } else {
+        std.test.fail_msg("expected parent UnchangedStub")
+    }
+
+    let sibling_scope = EpistemicScope.session("worker-2").with_swarm(.Some("swarm-alpha"))
+    let s = epistemic_deliver_symbol(mut db, sibling_scope, "repo", "src/a.rs", "shared_fn", 1u32, 1u32, h, "s", body, false) catch { _ => { std.test.fail_msg("sibling deliver failed"); return } }
+    if s is .UnchangedStub { via_scope, .. } {
+        std.test.assert_eq("sibling via", via_scope, "swarm:swarm-alpha")
+    } else {
+        std.test.fail_msg("expected swarm UnchangedStub")
+    }
+
+    // Exercise explicit LRU cap helper (2 rows exist: session:parent + swarm:swarm-alpha)
+    let before = epistemic_count(mut db) catch { _ => 0u64 }
+    std.test.assert_eq("count before cap", before, 2u64)
+    let evicted = epistemic_enforce_lru_cap(mut db, 1u64) catch { _ => { std.test.fail_msg("lru cap failed"); return } }
+    std.test.assert_eq("evicted", evicted, 1i64)
+    let after = epistemic_count(mut db) catch { _ => 0u64 }
+    std.test.assert_eq("count after cap", after, 1u64)
+    }
+}

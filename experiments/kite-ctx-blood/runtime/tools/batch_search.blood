@@ -1,0 +1,1120 @@
+namespace kite_ctx.runtime.tools_read
+
+// Multi-query workspace search (`kite_batch_search`) using `std.sys.Fs` and `regex`.
+// Supports `text`, `regex`, `glob`, `fuzzy`, and native `codegraph`/`graph`/`explore` queries.
+
+pub const MAX_BATCH_QUERIES: u64 = 20u64
+pub const MAX_BATCH_CONCURRENCY: u64 = 6u64
+pub const MIN_BATCH_MAX_BYTES: u64 = 500u64
+pub const DEFAULT_INLINE_MAX_BYTES: u64 = 8_800u64
+pub const GENERAL_HEAD_RATIO: f64 = 0.38
+
+priv const DEFAULT_MAX_RESULTS: u64 = 100u64
+priv const DEFAULT_FUZZY_RESULTS: u64 = 50u64
+priv const MAX_WALK_FILES: u64 = 25_000u64
+priv const MAX_FILE_READ_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+@derive(Eq, Show, std.Json)
+pub struct SearchQueryItem {
+    pub query_type: str
+    pub pattern: str
+    pub path: Option<str> = .None
+    pub glob: Option<str> = .None
+    pub file_type: Option<str> = .None
+    pub multiline: Option<bool> = .None
+    pub output_mode: Option<str> = .None
+    pub sort_by: Option<str> = .None
+    pub case_sensitive: Option<bool> = .None
+    pub context_lines: Option<u64> = .None
+    pub max_results: Option<u64> = .None
+}
+
+pub fn SearchQueryItem.simple(move query_type: str, move pattern: str) -> SearchQueryItem {
+    SearchQueryItem {
+        query_type: move query_type
+        pattern: move pattern
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BatchSearchRequest {
+    pub cwd: Option<str> = .None
+    pub queries: Vec<SearchQueryItem>
+    pub max_bytes: Option<u64> = .None
+    pub fresh: Option<bool> = .None
+    pub session_id: Option<str> = .None
+    pub agent: Option<str> = .None
+    pub provider: Option<str> = .None
+    pub model: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BatchSearchResponse {
+    pub text: str
+    pub query_count: u64
+    pub raw_bytes: u64
+    pub delivered_bytes: u64
+    pub ccr_hash: Option<str> = .None
+    pub elapsed_ms: u64
+}
+
+pub struct FileCandidate {
+    pub rel_path: str
+    pub abs_path: str
+    pub modified_ns: u64
+}
+
+priv fn is_skip_dir(name: str) -> bool {
+    match name {
+        ".git" => true
+        ".hg" => true
+        ".svn" => true
+        "node_modules" => true
+        "target" => true
+        "dist" => true
+        "build" => true
+        "out" => true
+        ".next" => true
+        ".nuxt" => true
+        ".turbo" => true
+        ".cache" => true
+        "__pycache__" => true
+        ".pytest_cache" => true
+        ".mypy_cache" => true
+        ".venv" => true
+        "venv" => true
+        ".idea" => true
+        ".vscode" => true
+        "coverage" => true
+        _ => false
+    }
+}
+
+priv fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn elapsed_ms_since(start_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    if now_ns > start_ns {
+        (now_ns - start_ns) / 1_000_000u64
+    } else {
+        0u64
+    }
+}
+
+priv fn non_empty_or_str(opt: Option<str>, fallback: str) -> str {
+    if opt is .Some(raw) {
+        let trimmed: view str = raw.trim_view()
+        if !trimmed.is_empty() {
+            return trimmed.to_owned()
+        }
+    }
+    fallback.clone()
+}
+
+pub fn normalize_slashes(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    let i: u64 = 0u64
+    let n = path.len()
+    while i < n {
+        let b = path.byte(i)
+        if b == '\\' {
+            out.push_byte('/')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed => path.clone()
+    }
+}
+
+priv fn strip_dot_slash(s: str) -> str {
+    let cur = s.clone()
+    while cur.starts_with("./") {
+        cur = cur[2u64..cur.len()].clone()
+    }
+    cur
+}
+
+priv fn is_absolute_path(p: str) -> bool {
+    if p.is_empty() {
+        return false
+    }
+    if p.byte(0u64) == '/' || p.byte(0u64) == '\\' {
+        return true
+    }
+    if p.len() >= 3u64 && p.byte(1u64) == ':' {
+        let c = p.byte(0u64)
+        let is_alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let sep = p.byte(2u64)
+        return is_alpha && (sep == '/' || sep == '\\')
+    }
+    false
+}
+
+priv fn join_path(base: str, child: str) -> str {
+    if base.is_empty() || base == "." {
+        return child.clone()
+    }
+    if child.is_empty() {
+        return base.clone()
+    }
+    let last = base.byte(base.len() - 1u64)
+    if last == '/' || last == '\\' {
+        return "${base}${child}"
+    }
+    "${base}/${child}"
+}
+
+priv fn parent_dir(path: str) -> str {
+    let norm = normalize_slashes(path)
+    let end = norm.len()
+    while end > 1u64 && norm.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        if norm.byte(i) == '/' {
+            if i == 0u64 {
+                return "/".clone()
+            }
+            return norm[0u64..i].clone()
+        }
+    }
+    ".".clone()
+}
+
+priv fn base_name(path: str) -> str {
+    let norm = normalize_slashes(path)
+    let end = norm.len()
+    while end > 0u64 && norm.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        if norm.byte(i) == '/' {
+            return norm[i + 1u64..end].clone()
+        }
+    }
+    norm[0u64..end].clone()
+}
+
+pub fn resolve_base_cwd(cwd: Option<str>) -> str {
+    if cwd is .Some(raw) {
+        let trimmed: view str = raw.trim_view()
+        if !trimmed.is_empty() {
+            return trimmed.to_owned()
+        }
+    }
+    ".".clone()
+}
+
+pub fn resolve_target_path(base_cwd: str, query_path: Option<str>) -> str {
+    if query_path is .Some(raw) {
+        let trimmed: str = raw.trim()
+        if !trimmed.is_empty() {
+            if is_absolute_path(trimmed) {
+                return move trimmed
+            }
+            return join_path(base_cwd, trimmed)
+        }
+    }
+    base_cwd.clone()
+}
+
+pub fn slice_utf8_prefix_safe(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let end = s.floor_char_boundary(max_bytes)
+    s[0u64..end].clone()
+}
+
+pub fn slice_utf8_suffix_safe(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let raw_start = s.len() - max_bytes
+    let start = raw_start
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1u64
+    }
+    s[start..s.len()].clone()
+}
+
+pub fn truncate_utf8_head_tail_safe(text: str, max_bytes: u64, head_ratio: f64, notice_opt: Option<str>) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let notice = if notice_opt is .Some(n) {
+        "\n... [truncated] ...\n${n}"
+    } else {
+        "\n... [truncated] ...\n".clone()
+    }
+    if max_bytes <= notice.len() {
+        return slice_utf8_prefix_safe(notice, max_bytes)
+    }
+    let avail = max_bytes - notice.len()
+    let ratio = if head_ratio < 0.1 {
+        0.1
+    } else if head_ratio > 0.9 {
+        0.9
+    } else {
+        head_ratio
+    }
+    let head_budget = (avail.to_f64() * ratio).to_u64()
+    let tail_budget = avail - head_budget
+    let head = slice_utf8_prefix_safe(text, head_budget)
+    let tail = slice_utf8_suffix_safe(text, tail_budget)
+    "${head}${notice}${tail}"
+}
+
+pub fn fit_sections_to_budget(sections: [(str, str)], total_budget: u64, head_ratio: f64) -> Vec<(str, str)> {
+    let n = sections.len()
+    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(n)
+    if n == 0u64 {
+        return out
+    }
+    let per_section = total_budget / n
+    let i: u64 = 0u64
+    while i < n {
+        let label = sections[i].0.clone()
+        let body = sections[i].1.clone()
+        if label.len() + body.len() <= per_section {
+            out.push((move label, move body))
+        } else if per_section <= label.len() {
+            let short_label = slice_utf8_prefix_safe(label, per_section)
+            out.push((move short_label, "".clone()))
+        } else {
+            let body_budget = per_section - label.len()
+            let fitted = truncate_utf8_head_tail_safe(body, body_budget, head_ratio, .None)
+            out.push((move label, move fitted))
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn render_sections(sections: [(str, str)]) -> str {
+    let parts: Vec<str> = Vec.with_capacity<str>(sections.len())
+    let i: u64 = 0u64
+    while i < sections.len() {
+        let label = sections[i].0
+        let body = sections[i].1
+        parts.push("${label}${body}")
+        i += 1u64
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn compact_label_pattern(pattern: str) -> str {
+    let single = pattern.replace("\r", " ").replace("\n", " ")
+    if single.len() <= 64u64 {
+        single
+    } else {
+        let p = slice_utf8_prefix_safe(single, 61u64)
+        "${p}..."
+    }
+}
+
+pub fn regex_escape(pattern: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(pattern.len() * 2u64)
+    let i: u64 = 0u64
+    let n = pattern.len()
+    while i < n {
+        let b = pattern.byte(i)
+        let is_meta = b == '.' || b == '^' || b == '$' || b == '*' || b == '+' || b == '?' || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == '|' || b == '\\'
+        if is_meta {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed => pattern.clone()
+    }
+}
+
+priv fn compile_re_with_case(pattern: str, case_sensitive: bool) -> Option<regex.Matcher> {
+    let full = if case_sensitive {
+        pattern.clone()
+    } else {
+        "(?i)${pattern}"
+    }
+    try {
+        .Some(regex.Matcher.compile(full, .{})?)
+    } catch {
+        regex.Refused { .. } => .None
+    }
+}
+
+priv fn expand_brace_group(pattern: str) -> Vec<str> {
+    let open = pattern.find("{") catch {
+        NotFound => {
+            let single: Vec<str> = [pattern.clone()]
+            return single
+        }
+    }
+    let after_open: view str = pattern[open + 1u64..pattern.len()]
+    let rel_close = after_open.find("}") catch {
+        NotFound => {
+            let single: Vec<str> = [pattern.clone()]
+            return single
+        }
+    }
+    let close = open + 1u64 + rel_close
+    let prefix: str = pattern[0u64..open].clone()
+    let inner: str = pattern[open + 1u64..close].clone()
+    let suffix: str = pattern[close + 1u64..pattern.len()].clone()
+
+    let results: Vec<str> = []
+    let alts = inner.split(",")
+    let i: u64 = 0u64
+    while i < alts.len() && i < 32u64 {
+        let alt: view str = alts[i].trim_view()
+        let joined = "${prefix}${alt}${suffix}"
+        let subs = expand_brace_group(joined)
+        let j: u64 = 0u64
+        while j < subs.len() && results.len() < 32u64 {
+            results.push(subs[j].clone())
+            j += 1u64
+        }
+        i += 1u64
+    }
+    if results.is_empty() {
+        let single: Vec<str> = [pattern.clone()]
+        single
+    } else {
+        results
+    }
+}
+
+priv fn recover_bare_keyword(pattern: str) -> str {
+    let has_meta = pattern.contains("*") || pattern.contains("?") || pattern.contains("[") || pattern.contains("{")
+    if !has_meta && !pattern.contains("/") {
+        "*${pattern}*"
+    } else {
+        pattern.clone()
+    }
+}
+
+pub fn expand_llm_glob_patterns(raw: str, expand_braces: bool) -> Vec<str> {
+    let trimmed: view str = raw.trim_view()
+    if trimmed.is_empty() {
+        let out: Vec<str> = ["*".clone()]
+        return out
+    }
+    let top_parts: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let brace_depth: u64 = 0u64
+    let i: u64 = 0u64
+    let n = trimmed.len()
+    while i < n {
+        let b = trimmed.byte(i)
+        if b == '{' {
+            brace_depth += 1u64
+            cur.push_byte(b)
+        } else if b == '}' {
+            if brace_depth > 0u64 {
+                brace_depth -= 1u64
+            }
+            cur.push_byte(b)
+        } else if b == '|' && brace_depth == 0u64 {
+            let s = std.bytes.Bytes.into_str(move cur) catch {
+                Malformed => "".clone()
+            }
+            cur = std.bytes.Bytes.new()
+            let piece: view str = s.trim_view()
+            if !piece.is_empty() {
+                top_parts.push(piece.to_owned())
+            }
+        } else {
+            cur.push_byte(b)
+        }
+        i += 1u64
+    }
+    let tail_s = std.bytes.Bytes.into_str(move cur) catch {
+        Malformed => "".clone()
+    }
+    let tail: view str = tail_s.trim_view()
+    if !tail.is_empty() {
+        top_parts.push(tail.to_owned())
+    }
+    if top_parts.is_empty() {
+        top_parts.push(trimmed.to_owned())
+    }
+
+    let expanded: Vec<str> = []
+    let p_idx: u64 = 0u64
+    while p_idx < top_parts.len() {
+        let norm = strip_dot_slash(normalize_slashes(top_parts[p_idx]))
+        if expand_braces {
+            let b_items = expand_brace_group(norm)
+            let b_idx: u64 = 0u64
+            while b_idx < b_items.len() {
+                expanded.push(recover_bare_keyword(b_items[b_idx]))
+                b_idx += 1u64
+            }
+        } else {
+            expanded.push(recover_bare_keyword(norm))
+        }
+        p_idx += 1u64
+    }
+    expanded
+}
+
+pub fn glob_to_regex_pattern(pattern: str) -> str {
+    let norm = strip_dot_slash(normalize_slashes(pattern))
+    let out = std.bytes.Bytes.with_capacity(norm.len() * 2u64 + 16u64)
+    out.push_byte('^')
+    if !norm.contains("/") {
+        out.push_str("(?:.+/)?")
+    }
+    let i: u64 = 0u64
+    let n = norm.len()
+    while i < n {
+        let b = norm.byte(i)
+        if b == '*' {
+            if i + 1u64 < n && norm.byte(i + 1u64) == '*' {
+                if i + 2u64 < n && norm.byte(i + 2u64) == '/' {
+                    out.push_str("(?:.+/)?")
+                    i += 3u64
+                } else {
+                    out.push_str(".*")
+                    i += 2u64
+                }
+            } else {
+                out.push_str("[^/]*")
+                i += 1u64
+            }
+        } else if b == '?' {
+            out.push_str("[^/]")
+            i += 1u64
+        } else if b == '[' {
+            let rest: view str = norm[i + 1u64..n]
+            let found_close = rest.find("]") catch {
+                NotFound => {
+                    out.push_str("\\[")
+                    i += 1u64
+                    continue
+                }
+            }
+            let end = i + 1u64 + found_close
+            out.push_byte('[')
+            let j = i + 1u64
+            while j < end {
+                let ch = norm.byte(j)
+                if j == i + 1u64 && ch == '!' {
+                    out.push_byte('^')
+                } else {
+                    out.push_byte(ch)
+                }
+                j += 1u64
+            }
+            out.push_byte(']')
+            i = end + 1u64
+        } else {
+            let need_esc = b == '.' || b == '+' || b == '^' || b == '$' || b == '(' || b == ')' || b == '{' || b == '}' || b == '|' || b == '\\'
+            if need_esc {
+                out.push_byte('\\')
+            }
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.push_byte('$')
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed => "^$".clone()
+    }
+}
+
+priv fn compile_glob_matchers(patterns: [str], case_sensitive: bool) -> Vec<regex.Matcher> {
+    let out: Vec<regex.Matcher> = []
+    let i: u64 = 0u64
+    while i < patterns.len() {
+        let re_pat = glob_to_regex_pattern(patterns[i])
+        if compile_re_with_case(re_pat, case_sensitive) is .Some(m) {
+            out.push(move m)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn matches_any_regex(matchers: [regex.Matcher], text: str) -> bool {
+    let i: u64 = 0u64
+    while i < matchers.len() {
+        if regex.is_match(matchers[i], text) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn file_ext_lower(rel_path: str) -> str {
+    let base = base_name(rel_path)
+    let i = base.len()
+    while i > 0u64 {
+        i -= 1u64
+        if base.byte(i) == '.' {
+            return std.text.ascii_lower_str(base[i + 1u64..base.len()].clone())
+        }
+    }
+    "".clone()
+}
+
+pub fn file_type_matches(rel_path: str, file_type: str) -> bool {
+    let ft = std.text.ascii_lower_str(file_type.trim())
+    if ft.is_empty() {
+        return true
+    }
+    let ext = file_ext_lower(rel_path)
+    match ft {
+        "rust" => ext == "rs"
+        "rs" => ext == "rs"
+        "blood" => ext == "blood"
+        "ts" => ext == "ts" || ext == "tsx" || ext == "mts" || ext == "cts"
+        "js" => ext == "js" || ext == "jsx" || ext == "mjs" || ext == "cjs"
+        "py" => ext == "py" || ext == "pyi"
+        "python" => ext == "py" || ext == "pyi"
+        "go" => ext == "go"
+        "json" => ext == "json" || ext == "jsonc"
+        "md" => ext == "md" || ext == "mdx"
+        "markdown" => ext == "md" || ext == "mdx"
+        "toml" => ext == "toml"
+        "yaml" => ext == "yaml" || ext == "yml"
+        "css" => ext == "css" || ext == "scss"
+        "html" => ext == "html" || ext == "htm"
+        _ => ext == ft
+    }
+}
+
+priv fn collect_dir_recursive(
+    dir_abs: str,
+    rel_prefix: str,
+    glob_matchers: [regex.Matcher],
+    has_glob: bool,
+    file_type: str,
+    max_files: u64,
+    mut out: Vec<FileCandidate>,
+) needs { std.sys.Fs } {
+    if out.len() >= max_files {
+        return
+    }
+    let entries = std.sys.Fs.list(dir_abs) catch {
+        _ => return
+    }
+    let i: u64 = 0u64
+    while i < entries.len() && out.len() < max_files {
+        let name = entries[i].name.clone()
+        let kind = entries[i].kind
+        let abs = join_path(dir_abs, name)
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            "${rel_prefix}/${name}"
+        }
+        match kind {
+            .Dir => {
+                if !is_skip_dir(name) {
+                    collect_dir_recursive(abs, rel, glob_matchers, has_glob, file_type, max_files, mut out)
+                }
+            }
+            .File => {
+                let norm_rel = normalize_slashes(rel)
+                let ok_glob = !has_glob || matches_any_regex(glob_matchers, norm_rel)
+                let ok_type = file_type.is_empty() || file_type_matches(norm_rel, file_type)
+                if ok_glob && ok_type {
+                    let mtime: u64 = 0u64
+                    let st = std.sys.Fs.stat(abs) catch {
+                        _ => {
+                            out.push(FileCandidate {
+                                rel_path: move norm_rel
+                                abs_path: move abs
+                                modified_ns: 0u64
+                            })
+                            i += 1u64
+                            continue
+                        }
+                    }
+                    if st.modified.ns > 0i64 {
+                        mtime = st.modified.ns.to_u64()
+                    }
+                    out.push(FileCandidate {
+                        rel_path: move norm_rel
+                        abs_path: move abs
+                        modified_ns: mtime
+                    })
+                }
+            }
+            _ => {}
+        }
+        i += 1u64
+    }
+}
+
+pub fn collect_candidate_files(
+    target: str,
+    glob_opt: Option<str>,
+    file_type_opt: Option<str>,
+    case_sensitive: bool,
+    max_files: u64,
+) -> Vec<FileCandidate> needs { std.sys.Fs } {
+    let out: Vec<FileCandidate> = []
+    let st = std.sys.Fs.stat(target) catch {
+        _ => return out
+    }
+    let has_glob = false
+    let glob_matchers: Vec<regex.Matcher> = []
+    if glob_opt is .Some(g) {
+        let trimmed: view str = g.trim_view()
+        if !trimmed.is_empty() {
+            let expanded = expand_llm_glob_patterns(trimmed, true)
+            glob_matchers = compile_glob_matchers(expanded, case_sensitive)
+            has_glob = true
+        }
+    }
+    let file_type = if file_type_opt is .Some(ft) {
+        ft.trim()
+    } else {
+        "".clone()
+    }
+    match st.kind {
+        .File => {
+            let rel = normalize_slashes(base_name(target))
+            let ok_glob = !has_glob || matches_any_regex(glob_matchers, rel)
+            let ok_type = file_type.is_empty() || file_type_matches(rel, file_type)
+            if ok_glob && ok_type {
+                let mtime = if st.modified.ns > 0i64 {
+                    st.modified.ns.to_u64()
+                } else {
+                    0u64
+                }
+                out.push(FileCandidate {
+                    rel_path: move rel
+                    abs_path: target.clone()
+                    modified_ns: mtime
+                })
+            }
+        }
+        .Dir => {
+            collect_dir_recursive(target, "", glob_matchers, has_glob, file_type, max_files, mut out)
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn sort_candidates(mut files: Vec<FileCandidate>, sort_mtime: bool) {
+    if sort_mtime {
+        files.sort_by { a, b =>
+            if b.modified_ns > a.modified_ns {
+                Ordering.Greater
+            } else if b.modified_ns < a.modified_ns {
+                Ordering.Less
+            } else {
+                a.rel_path.cmp(b.rel_path)
+            }
+        }
+    } else {
+        files.sort_by { a, b => a.rel_path.cmp(b.rel_path) }
+    }
+}
+
+priv fn is_binary_bytes(bytes: [u8]) -> bool {
+    let limit = if bytes.len() < 8192u64 {
+        bytes.len()
+    } else {
+        8192u64
+    }
+    let i: u64 = 0u64
+    while i < limit {
+        if bytes[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn search_text_content(
+    rel_path: str,
+    text: str,
+    matcher: regex.Matcher,
+    mode: str,
+    ctx: u64,
+    max_results: u64,
+    mut out_lines: Vec<str>,
+) {
+    if out_lines.len() >= max_results {
+        return
+    }
+    if mode == "files_with_matches" {
+        if regex.is_match(matcher, text) {
+            out_lines.push(rel_path.clone())
+        }
+        return
+    }
+    let lines = text.lines()
+    if mode == "count" {
+        let count: u64 = 0u64
+        let i: u64 = 0u64
+        while i < lines.len() {
+            if regex.is_match(matcher, lines[i]) {
+                count += 1u64
+            }
+            i += 1u64
+        }
+        if count > 0u64 {
+            out_lines.push("${rel_path}:${count}")
+        }
+        return
+    }
+    let emitted = Set.new<u64>()
+    let i: u64 = 0u64
+    while i < lines.len() && out_lines.len() < max_results {
+        if regex.is_match(matcher, lines[i]) {
+            let start = if i > ctx { i - ctx } else { 0u64 }
+            let end = if i + ctx < lines.len() { i + ctx } else { lines.len() - 1u64 }
+            let k = start
+            while k <= end && out_lines.len() < max_results {
+                if emitted.insert(k) {
+                    let sep = if k == i { ":" } else { "-" }
+                    let ln = k + 1u64
+                    let line_txt = lines[k]
+                    out_lines.push("${rel_path}${sep}${ln}${sep}${line_txt}")
+                }
+                k += 1u64
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn search_text_or_regex(target: str, item: SearchQueryItem, is_regex: bool) -> str needs { std.sys.Fs } {
+    if item.pattern.is_empty() {
+        return "Empty search pattern.".clone()
+    }
+    let case_sensitive = item.case_sensitive ?? true
+    let pat = if is_regex {
+        item.pattern.clone()
+    } else {
+        regex_escape(item.pattern)
+    }
+    let matcher_opt = compile_re_with_case(pat, case_sensitive)
+    let .Some(matcher) = matcher_opt else {
+        return "Invalid regex pattern: ${item.pattern}"
+    }
+    let mode = non_empty_or_str(item.output_mode, "content")
+    let sort_mtime = item.sort_by == .Some("mtime")
+    let max_results = clamp_u64(item.max_results ?? DEFAULT_MAX_RESULTS, 1u64, 500u64)
+    let ctx = clamp_u64(item.context_lines ?? 0u64, 0u64, 20u64)
+
+    let files = collect_candidate_files(target, item.glob, item.file_type, case_sensitive, MAX_WALK_FILES)
+    sort_candidates(mut files, sort_mtime)
+
+    let out_lines: Vec<str> = []
+    let f_idx: u64 = 0u64
+    while f_idx < files.len() && out_lines.len() < max_results {
+        let abs = files[f_idx].abs_path
+        let rel = files[f_idx].rel_path
+        let st = std.sys.Fs.stat(abs) catch {
+            _ => {
+                f_idx += 1u64
+                continue
+            }
+        }
+        if st.len > MAX_FILE_READ_BYTES {
+            f_idx += 1u64
+            continue
+        }
+        let raw_bytes = std.sys.Fs.read_regular_bounded(abs, MAX_FILE_READ_BYTES) catch {
+            _ => {
+                f_idx += 1u64
+                continue
+            }
+        }
+        if is_binary_bytes(raw_bytes.view_of()) {
+            f_idx += 1u64
+            continue
+        }
+        let text = std.bytes.Bytes.into_str(move raw_bytes) catch {
+            Malformed => {
+                f_idx += 1u64
+                continue
+            }
+        }
+        search_text_content(rel, text, matcher, mode, ctx, max_results, mut out_lines)
+        f_idx += 1u64
+    }
+    if out_lines.is_empty() {
+        "(no matches)".clone()
+    } else {
+        std.text.join(out_lines, "\n")
+    }
+}
+
+priv fn execute_glob_query(target: str, item: SearchQueryItem) -> str needs { std.sys.Fs } {
+    let case_sensitive = item.case_sensitive ?? false
+    let sort_mtime = item.sort_by == .Some("mtime")
+    let max_results = clamp_u64(item.max_results ?? DEFAULT_MAX_RESULTS, 1u64, 500u64)
+
+    let expanded = expand_llm_glob_patterns(item.pattern, true)
+    let matchers = compile_glob_matchers(expanded, case_sensitive)
+    if matchers.is_empty() {
+        return "Invalid glob pattern: ${item.pattern}"
+    }
+    let files = collect_candidate_files(target, .None, item.file_type, case_sensitive, MAX_WALK_FILES)
+    let matched: Vec<FileCandidate> = []
+    let i: u64 = 0u64
+    while i < files.len() {
+        if matches_any_regex(matchers, files[i].rel_path) {
+            matched.push(files[i].clone())
+        }
+        i += 1u64
+    }
+    sort_candidates(mut matched, sort_mtime)
+    if matched.is_empty() {
+        return "(no matches)".clone()
+    }
+    let total = matched.len()
+    let lines: Vec<str> = []
+    let k: u64 = 0u64
+    while k < total && k < max_results {
+        lines.push(matched[k].rel_path.clone())
+        k += 1u64
+    }
+    if total > max_results {
+        lines.push("... (${total} total matches, capped at ${max_results})")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn score_subsequence(lower_path: str, lower_base: str, token: str) -> Option<i64> {
+    if token.is_empty() {
+        return .Some(0i64)
+    }
+    let p_idx: u64 = 0u64
+    let t_idx: u64 = 0u64
+    let p_len = lower_path.len()
+    let t_len = token.len()
+    let prev_match: Option<u64> = .None
+    let score: i64 = 0i64
+
+    while t_idx < t_len {
+        let tc = token.byte(t_idx)
+        let found: Option<u64> = .None
+        while p_idx < p_len {
+            if lower_path.byte(p_idx) == tc {
+                found = .Some(p_idx)
+                p_idx += 1u64
+                break
+            }
+            p_idx += 1u64
+        }
+        let .Some(pos) = found else {
+            return .None
+        }
+        score += 10i64
+        if prev_match is .Some(prev) {
+            if pos == prev + 1u64 {
+                score += 15i64
+            }
+        }
+        if pos == 0u64 {
+            score += 12i64
+        } else {
+            let prev_b = lower_path.byte(pos - 1u64)
+            if prev_b == '/' || prev_b == '_' || prev_b == '-' || prev_b == '.' || prev_b == ' ' {
+                score += 12i64
+            }
+        }
+        prev_match = .Some(pos)
+        t_idx += 1u64
+    }
+    if lower_base.contains(token) {
+        score += 40i64
+    } else if lower_path.contains(token) {
+        score += 20i64
+    }
+    .Some(score)
+}
+
+pub fn fuzzy_score_path(rel_path: str, tokens: [str]) -> Option<i64> {
+    let lower = std.text.ascii_lower_str(rel_path)
+    let base = base_name(lower)
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let .Some(tok_score) = score_subsequence(lower, base, tokens[i]) else {
+            return .None
+        }
+        total += tok_score
+        i += 1u64
+    }
+    total -= (rel_path.len().to_i64()) / 4i64
+    .Some(total)
+}
+
+priv fn execute_fuzzy_query(target: str, item: SearchQueryItem) -> str needs { std.sys.Fs } {
+    let query: str = item.pattern.trim()
+    if query.is_empty() {
+        return "Empty fuzzy query.".clone()
+    }
+    let max_results = clamp_u64(item.max_results ?? DEFAULT_FUZZY_RESULTS, 1u64, 200u64)
+    let raw_parts = query.split(" ")
+    let tokens: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw_parts.len() {
+        let part: str = raw_parts[i].trim()
+        if !part.is_empty() {
+            tokens.push(std.text.ascii_lower_str(part))
+        }
+        i += 1u64
+    }
+    if tokens.is_empty() {
+        return "Empty fuzzy query.".clone()
+    }
+    let files = collect_candidate_files(target, item.glob, item.file_type, false, MAX_WALK_FILES)
+    let scored: Vec<(i64, str)> = []
+    let f_idx: u64 = 0u64
+    while f_idx < files.len() {
+        if fuzzy_score_path(files[f_idx].rel_path, tokens) is .Some(sc) {
+            scored.push((sc, files[f_idx].rel_path.clone()))
+        }
+        f_idx += 1u64
+    }
+    scored.sort_by { a, b =>
+        if b.0 > a.0 {
+            Ordering.Greater
+        } else if b.0 < a.0 {
+            Ordering.Less
+        } else {
+            a.1.cmp(b.1)
+        }
+    }
+    if scored.is_empty() {
+        return "(no matches)".clone()
+    }
+    let lines: Vec<str> = []
+    let k: u64 = 0u64
+    while k < scored.len() && k < max_results {
+        lines.push(scored[k].1.clone())
+        k += 1u64
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn run_single_query(base_cwd: str, item: SearchQueryItem) -> str needs { std.sys.Fs } {
+    let target = resolve_target_path(base_cwd, item.path)
+    let exists = std.sys.Fs.exists(target) catch {
+        _ => false
+    }
+    if !exists {
+        return "Path not found: ${target}"
+    }
+    let kind = std.text.ascii_lower_str(item.query_type.trim())
+    match kind {
+        "text" => search_text_or_regex(target, item, false)
+        "regex" => search_text_or_regex(target, item, true)
+        "glob" => execute_glob_query(target, item)
+        "fuzzy" => execute_fuzzy_query(target, item)
+        "codegraph" => execute_native_graph_query(target, item).text
+        "graph" => execute_native_graph_query(target, item).text
+        "explore" => execute_native_graph_query(target, item).text
+        _ => "Unsupported query type '${kind}' (expected text|regex|glob|fuzzy|codegraph|graph|explore)"
+    }
+}
+
+/// Execute up to `MAX_BATCH_QUERIES` mixed search queries under a strict UTF-8 byte budget.
+pub fn execute_batch_search(req: BatchSearchRequest) -> BatchSearchResponse needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let max_bytes = clamp_u64(req.max_bytes ?? DEFAULT_INLINE_MAX_BYTES, MIN_BATCH_MAX_BYTES, DEFAULT_INLINE_MAX_BYTES)
+
+    if req.queries.is_empty() {
+        let text = "No queries provided.".clone()
+        let len = text.len()
+        return BatchSearchResponse {
+            text: move text
+            query_count: 0u64
+            raw_bytes: len
+            delivered_bytes: len
+            ccr_hash: .None
+            elapsed_ms: elapsed_ms_since(start_ns)
+        }
+    }
+
+    if req.queries.len() > MAX_BATCH_QUERIES {
+        let count = req.queries.len()
+        let msg = "Error: batch_search supports 1..=${MAX_BATCH_QUERIES} queries (got ${count})"
+        let text = truncate_utf8_head_tail_safe(msg, max_bytes, GENERAL_HEAD_RATIO, .None)
+        let delivered = text.len()
+        return BatchSearchResponse {
+            text: move text
+            query_count: count
+            raw_bytes: msg.len()
+            delivered_bytes: delivered
+            ccr_hash: .None
+            elapsed_ms: elapsed_ms_since(start_ns)
+        }
+    }
+
+    let base_cwd = resolve_base_cwd(req.cwd)
+    let total = req.queries.len()
+    let sections: Vec<(str, str)> = Vec.with_capacity<(str, str)>(total)
+    let i: u64 = 0u64
+    while i < total {
+        let item = req.queries[i]
+        let num = i + 1u64
+        let qtype = item.query_type
+        let pat_label = compact_label_pattern(item.pattern)
+        let label = "### [${num}/${total}] ${qtype} `${pat_label}`\n"
+        let body = run_single_query(base_cwd, item)
+        sections.push((move label, move body))
+        i += 1u64
+    }
+
+    let raw_combined = render_sections(sections)
+    let raw_bytes = raw_combined.len()
+    let final_text = if raw_bytes <= max_bytes {
+        raw_combined.clone()
+    } else {
+        let join_bytes = if total > 1u64 { (total - 1u64) * 2u64 } else { 0u64 }
+        let sec_budget = if max_bytes > join_bytes { max_bytes - join_bytes } else { 0u64 }
+        let fitted = fit_sections_to_budget(sections, sec_budget, GENERAL_HEAD_RATIO)
+        let preview = render_sections(fitted)
+        if preview.len() <= max_bytes {
+            preview
+        } else {
+            truncate_utf8_head_tail_safe(preview, max_bytes, GENERAL_HEAD_RATIO, .None)
+        }
+    }
+
+    let delivered_bytes = final_text.len()
+    BatchSearchResponse {
+        text: move final_text
+        query_count: total
+        raw_bytes: raw_bytes
+        delivered_bytes: delivered_bytes
+        ccr_hash: .None
+        elapsed_ms: elapsed_ms_since(start_ns)
+    }
+}

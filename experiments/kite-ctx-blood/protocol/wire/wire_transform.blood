@@ -1,0 +1,900 @@
+namespace kite_ctx.protocol.wire
+
+/// Configuration for the pure wire proxy request transformation pipeline.
+@derive(Eq, Show, std.Json)
+pub struct WireProxyConfig {
+    pub enable_swarm_coalescing: bool = true
+    pub enable_reasoning_drop: bool = true
+    pub enable_free_ride: bool = false
+    pub enable_output_steering: bool = true
+    pub session_id: Option<str> = .None
+    pub swarm_id: Option<str> = .None
+}
+
+pub fn WireProxyConfig.default() -> WireProxyConfig {
+    WireProxyConfig {
+        enable_swarm_coalescing: true
+        enable_reasoning_drop: true
+        enable_free_ride: false
+        enable_output_steering: true
+        session_id: .None
+        swarm_id: .None
+    }
+}
+
+/// Request metadata extracted safely (never containing raw credential values).
+/// Mirrors Rust `kite_ctx::wire_proxy::transform::TransformRequestMeta`.
+@derive(Eq, Show)
+pub struct TransformRequestMeta {
+    pub provider: kite_ctx.core.swarm.KvProvider
+    pub path: str
+    pub session_id_header: Option<str> = .None
+    pub swarm_id_header: Option<str> = .None
+    pub cred_fp: Option<str> = .None
+}
+
+/// Outcome of running the pure wire transform pipeline over a request body.
+/// Mirrors Rust `kite_ctx::wire_proxy::transform::TransformOutcome`.
+@derive(Eq, Show)
+pub struct TransformOutcome {
+    pub body: str
+    pub transformed: bool
+    pub free_ride_compacted: bool
+    pub images_rescaled: u64
+    pub session_id: str
+    pub model: Option<str> = .None
+    pub sys_fp: Option<str> = .None
+    pub message_count: Option<u64> = .None
+}
+
+/// Parsed provider usage counters for Grand Ledger recording.
+/// Mirrors Rust `kite_ctx::wire_proxy::transform::ExtractedUsage`.
+@derive(Eq, Show, std.Json)
+pub struct ExtractedUsage {
+    pub input_tokens: u64
+    pub cached_tokens: u64
+    pub output_tokens: u64
+    pub model: Option<str> = .None
+}
+
+pub fn ExtractedUsage.has_any(u: ExtractedUsage) -> bool {
+    u.input_tokens > 0u64 || u.cached_tokens > 0u64 || u.output_tokens > 0u64
+}
+
+/// Normalizes Anthropic split token counters into total `input_tokens`.
+/// Mirrors Rust `kite_ctx::cache_ledger::normalize_anthropic_input`.
+pub fn normalize_anthropic_input(fresh_input: u64, cache_read: u64, cache_write: u64) -> u64 {
+    fresh_input + cache_read + cache_write
+}
+
+/// Secret-safe `"sha256:<12 hex>"` fingerprint; raw credentials are never stored.
+/// Mirrors Rust `kite_ctx::cache_ledger::credential_fingerprint`.
+pub fn credential_fingerprint(secret: str) -> str {
+    let hex = kite_ctx.core.sha256_hex(secret)
+    let prefix: view str = hex[0u64..12u64]
+    "sha256:${prefix}"
+}
+
+/// Compact `"sha256:<16 hex>"` fingerprint for prompt/system text.
+/// Mirrors Rust `kite_ctx::cache_ledger::text_fingerprint`.
+pub fn text_fingerprint(text: str) -> str {
+    let hex = kite_ctx.core.sha256_hex(text)
+    let prefix: view str = hex[0u64..16u64]
+    "sha256:${prefix}"
+}
+
+/// Key/value HTTP header pair used by `extract_cred_fingerprint`.
+@derive(Eq, Show)
+pub struct WireHeader {
+    pub name: str
+    pub value: str
+}
+
+/// Compute a secret-safe credential fingerprint from request headers.
+/// Mirrors Rust `kite_ctx::wire_proxy::transform::extract_cred_fingerprint`.
+pub fn extract_cred_fingerprint(headers: [WireHeader]) -> Option<str> {
+    let i: u64 = 0u64
+    while i < headers.len() {
+        let lower = std.text.ascii_lower_str(headers[i].name)
+        if lower == "authorization" || lower == "x-api-key" || lower == "x-goog-api-key" {
+            return .Some(credential_fingerprint(headers[i].value))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Incremental SSE line sniffer retaining parsed usage state with bounded line buffer.
+/// Mirrors Rust `kite_ctx::wire_proxy::transform::SseUsageAccumulator`.
+pub struct SseUsageAccumulator {
+    pub provider: kite_ctx.core.swarm.KvProvider
+    partial_line: std.bytes.Bytes
+    line_cap: u64
+    anth_fresh: u64
+    anth_cache_read: u64
+    anth_cache_write: u64
+    anth_output: u64
+    openai_prompt: u64
+    openai_cached: u64
+    openai_completion: u64
+    gemini_prompt: u64
+    gemini_cached: u64
+    gemini_output: u64
+    model: Option<str>
+}
+
+pub fn SseUsageAccumulator.new(provider: kite_ctx.core.swarm.KvProvider) -> SseUsageAccumulator {
+    SseUsageAccumulator {
+        provider: provider
+        partial_line: std.bytes.Bytes.new()
+        line_cap: 65536u64
+        anth_fresh: 0u64
+        anth_cache_read: 0u64
+        anth_cache_write: 0u64
+        anth_output: 0u64
+        openai_prompt: 0u64
+        openai_cached: 0u64
+        openai_completion: 0u64
+        gemini_prompt: 0u64
+        gemini_cached: 0u64
+        gemini_output: 0u64
+        model: .None
+    }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn u64_at(val: std.json.Value, key: str) -> u64 {
+    match val.get_view(key) {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n
+            .None => 0u64
+        }
+        .None => 0u64
+    }
+}
+
+priv fn extract_model(val: std.json.Value) -> Option<str> {
+    match val.get_view("model") {
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => .Some(s.to_owned())
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn SseUsageAccumulator.merge_anthropic_usage(mut acc: SseUsageAccumulator, u: std.json.Value) {
+    acc.anth_fresh = max_u64(acc.anth_fresh, u64_at(u, "input_tokens"))
+    acc.anth_cache_read = max_u64(acc.anth_cache_read, u64_at(u, "cache_read_input_tokens"))
+    acc.anth_cache_write = max_u64(acc.anth_cache_write, u64_at(u, "cache_creation_input_tokens"))
+    acc.anth_output = max_u64(acc.anth_output, u64_at(u, "output_tokens"))
+}
+
+priv fn SseUsageAccumulator.ingest_json(mut acc: SseUsageAccumulator, val: std.json.Value) {
+    if acc.model is .None {
+        acc.model = extract_model(val)
+    }
+    match acc.provider {
+        .Anthropic => {
+            if val.get_view("message") is .Some(msg) {
+                if acc.model is .None {
+                    acc.model = extract_model(msg)
+                }
+                if msg.get_view("usage") is .Some(u) {
+                    acc.merge_anthropic_usage(u)
+                }
+            }
+            if val.get_view("usage") is .Some(u) {
+                acc.merge_anthropic_usage(u)
+            }
+        }
+        .OpenAi => {
+            if val.get_view("usage") is .Some(u) {
+                let p = max_u64(u64_at(u, "prompt_tokens"), u64_at(u, "input_tokens"))
+                let c = max_u64(u64_at(u, "completion_tokens"), u64_at(u, "output_tokens"))
+                acc.openai_prompt = max_u64(acc.openai_prompt, p)
+                acc.openai_completion = max_u64(acc.openai_completion, c)
+                let cached: u64 = 0u64
+                if u.get_view("prompt_tokens_details") is .Some(d) {
+                    cached = u64_at(d, "cached_tokens")
+                } else if u.get_view("input_tokens_details") is .Some(d2) {
+                    cached = u64_at(d2, "cached_tokens")
+                }
+                acc.openai_cached = max_u64(acc.openai_cached, cached)
+            }
+        }
+        .Gemini => {
+            if val.get_view("usageMetadata") is .Some(u) {
+                acc.gemini_prompt = max_u64(acc.gemini_prompt, u64_at(u, "promptTokenCount"))
+                acc.gemini_cached = max_u64(acc.gemini_cached, u64_at(u, "cachedContentTokenCount"))
+                acc.gemini_output = max_u64(acc.gemini_output, u64_at(u, "candidatesTokenCount"))
+            }
+        }
+    }
+}
+
+priv fn SseUsageAccumulator.ingest_line(mut acc: SseUsageAccumulator, line: str) {
+    if !line.starts_with("data:") {
+        return
+    }
+    let rest: view str = line[5u64..line.len()]
+    let payload: view str = rest.trim_view()
+    if payload.is_empty() || payload == "[DONE]" {
+        return
+    }
+    let val = std.json.Value.parse(payload.to_owned()) catch {
+        std.json.Bad => return
+    }
+    acc.ingest_json(val)
+}
+
+/// Push a raw SSE chunk into the accumulator.
+pub fn SseUsageAccumulator.push_chunk(mut acc: SseUsageAccumulator, chunk: str) {
+    let n = chunk.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = chunk.byte(i)
+        if b == 10u8 {
+            if !acc.partial_line.is_empty() {
+                let line = std.text.from_utf8_lossy(acc.partial_line.view_of())
+                acc.ingest_line(line.trim())
+                acc.partial_line.clear()
+            }
+        } else if acc.partial_line.len() < acc.line_cap {
+            acc.partial_line.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+/// Finalize the SSE accumulator and return extracted usage if any counter is non-zero.
+pub fn SseUsageAccumulator.finish(mut acc: SseUsageAccumulator) -> Option<ExtractedUsage> {
+    if !acc.partial_line.is_empty() {
+        let line = std.text.from_utf8_lossy(acc.partial_line.view_of())
+        acc.ingest_line(line.trim())
+        acc.partial_line.clear()
+    }
+    let usage = match acc.provider {
+        .Anthropic => ExtractedUsage {
+            input_tokens: normalize_anthropic_input(acc.anth_fresh, acc.anth_cache_read, acc.anth_cache_write)
+            cached_tokens: acc.anth_cache_read
+            output_tokens: acc.anth_output
+            model: acc.model.clone()
+        }
+        .OpenAi => ExtractedUsage {
+            input_tokens: acc.openai_prompt
+            cached_tokens: acc.openai_cached
+            output_tokens: acc.openai_completion
+            model: acc.model.clone()
+        }
+        .Gemini => ExtractedUsage {
+            input_tokens: acc.gemini_prompt
+            cached_tokens: acc.gemini_cached
+            output_tokens: acc.gemini_output
+            model: acc.model.clone()
+        }
+    }
+    if usage.has_any() { .Some(move usage) } else { .None }
+}
+
+/// Extract usage counters from a non-streaming JSON provider response.
+/// Mirrors Rust `kite_ctx::wire_proxy::transform::extract_usage_from_json`.
+pub fn extract_usage_from_json(provider: kite_ctx.core.swarm.KvProvider, body: str) -> Option<ExtractedUsage> {
+    let val = std.json.Value.parse(body) catch {
+        std.json.Bad => return .None
+    }
+    let acc = SseUsageAccumulator.new(provider)
+    acc.ingest_json(val)
+    acc.finish()
+}
+
+/// Check whether a request path targets a generation endpoint for the provider.
+pub fn is_generation_endpoint(provider: kite_ctx.core.swarm.KvProvider, path: str) -> bool {
+    let clean: view str = path[0u64..(path.find("?") catch {
+        NotFound => path.len()
+    })]
+    match provider {
+        .Anthropic => clean.ends_with("/messages") || clean == "/v1/messages"
+        .OpenAi => clean.ends_with("/chat/completions") || clean.ends_with("/responses")
+        .Gemini => clean.contains(":generateContent") || clean.contains(":streamGenerateContent")
+    }
+}
+
+/// Derive a deterministic session id from headers, config, model, and system fingerprint.
+pub fn resolve_session_id(
+    meta: TransformRequestMeta,
+    config: WireProxyConfig,
+    model: Option<str>,
+    sys_fp: Option<str>
+) -> str {
+    if meta.session_id_header is .Some(h) {
+        let t = h.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    if config.session_id is .Some(cid) {
+        let t = cid.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    let p_str = kite_ctx.core.swarm.KvProvider.as_str(meta.provider)
+    let m_str = match model {
+        .Some(m) => m.clone()
+        .None => "unknown"
+    }
+    let s_str = match sys_fp {
+        .Some(s) => s.clone()
+        .None => "nosys"
+    }
+    let key = "${p_str}:${m_str}:${s_str}"
+    let fp = text_fingerprint(key)
+    let short_fp: view str = fp[7u64..fp.len()]
+    "proxy-${short_fp}"
+}
+
+/// Extract a deterministic fingerprint over the provider's system prompt section.
+pub fn extract_system_fingerprint(provider: kite_ctx.core.swarm.KvProvider, body: std.json.Value) -> Option<str> {
+    let raw = match provider {
+        .Anthropic => match body.get_view("system") {
+            .Some(v) => v.encode()
+            .None => ""
+        }
+        .OpenAi => match body.get_view("messages") {
+            .Some(msgs) => {
+                let parts: Vec<str> = []
+                let i: u64 = 0u64
+                while i < msgs.len() {
+                    if msgs.at_view(i) is .Some(m) {
+                        let role = match m.get_view("role") {
+                            .Some(rv) => match rv.as_str_view() {
+                                .Some(s) => s.to_owned()
+                                .None => ""
+                            }
+                            .None => ""
+                        }
+                        if role == "system" || role == "developer" {
+                            parts.push(m.encode())
+                        }
+                    }
+                    i += 1u64
+                }
+                std.text.join(parts, "\n")
+            }
+            .None => ""
+        }
+        .Gemini => match body.get_view("systemInstruction") {
+            .Some(v) => v.encode()
+            .None => ""
+        }
+    }
+    if raw.is_empty() { .None } else { .Some(text_fingerprint(raw)) }
+}
+
+/// Helper to read a string field from a JSON object view.
+priv fn json_str_at(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => s.to_owned()
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+/// Apply closed-round reasoning drops to a serialized JSON request body.
+/// Returns `(updated_json, dropped_count)`.
+priv fn apply_closed_round_drops_json(body_val: std.json.Value) -> (str, u64) {
+    let .Some(msgs) = body_val.get_view("messages") else {
+        return (body_val.encode(), 0u64)
+    }
+    if !msgs.is_array() {
+        return (body_val.encode(), 0u64)
+    }
+
+    let views: Vec<kite_ctx.core.compaction.ReasoningMessageView> = []
+    let mi: u64 = 0u64
+    while mi < msgs.len() {
+        if msgs.at_view(mi) is .Some(msg) {
+            let role = json_str_at(msg, "role")
+            if msg.get_view("content") is .Some(content) {
+                if content.is_array() {
+                    let bi: u64 = 0u64
+                    while bi < content.len() {
+                        if content.at_view(bi) is .Some(block) {
+                            let btype = json_str_at(block, "type")
+                            let tool_call_id: Option<str> = match block.get_view("id") {
+                                .Some(v) => match v.as_str_view() {
+                                    .Some(s) => .Some(s.to_owned())
+                                    .None => .None
+                                }
+                                .None => match block.get_view("tool_use_id") {
+                                    .Some(v2) => match v2.as_str_view() {
+                                        .Some(s2) => .Some(s2.to_owned())
+                                        .None => .None
+                                    }
+                                    .None => .None
+                                }
+                            }
+                            let text_len = match block.get_view("thinking") {
+                                .Some(tv) => match tv.as_str_view() {
+                                    .Some(ts) => ts.len()
+                                    .None => 0u64
+                                }
+                                .None => match block.get_view("text") {
+                                    .Some(tv2) => match tv2.as_str_view() {
+                                        .Some(ts2) => ts2.len()
+                                        .None => 0u64
+                                    }
+                                    .None => 0u64
+                                }
+                            }
+                            views.push(kite_ctx.core.compaction.ReasoningMessageView {
+                                id: "${mi}:${bi}"
+                                role: role.clone()
+                                is_reasoning: btype == "thinking" || btype == "redacted_thinking"
+                                is_tool_call: btype == "tool_use"
+                                is_tool_result: btype == "tool_result"
+                                tool_call_id: move tool_call_id
+                                text_len: text_len
+                            })
+                        }
+                        bi += 1u64
+                    }
+                }
+            }
+        }
+        mi += 1u64
+    }
+
+    let cfg = kite_ctx.core.compaction.ReasoningDropConfig.default()
+    let drop_ids = kite_ctx.core.compaction.plan_closed_round_reasoning_drops(views.view_of(), cfg)
+    if drop_ids.is_empty() {
+        return (body_val.encode(), 0u64)
+    }
+
+    let dropped: u64 = 0u64
+    let new_keys: buf<str> = std.buf.new<str>()
+    let new_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match body_val {
+        .Object { keys, values } => {
+            let ki: u64 = 0u64
+            while ki < keys.len() {
+                let k = keys[ki]
+                if k == "messages" {
+                    let rebuilt_msgs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    let ri: u64 = 0u64
+                    while ri < values[ki].len() {
+                        if values[ki].at_view(ri) is .Some(orig_msg) {
+                            let new_msg = rebuild_msg_without_drops(orig_msg, ri, drop_ids, mut dropped)
+                            std.buf.push(mut rebuilt_msgs, move new_msg)
+                        }
+                        ri += 1u64
+                    }
+                    std.buf.push(mut new_keys, k.clone())
+                    std.buf.push(mut new_vals, std.json.Value.List { items: move rebuilt_msgs })
+                } else {
+                    std.buf.push(mut new_keys, k.clone())
+                    std.buf.push(mut new_vals, values[ki].clone())
+                }
+                ki += 1u64
+            }
+        }
+        _ => return (body_val.encode(), 0u64)
+    }
+    let out_val = std.json.Value.Object { keys: move new_keys, values: move new_vals }
+    (out_val.encode(), dropped)
+}
+
+priv fn rebuild_msg_without_drops(
+    msg: std.json.Value,
+    msg_idx: u64,
+    drop_ids: Set<str>,
+    mut dropped: u64
+) -> std.json.Value {
+    match msg {
+        .Object { keys, values } => {
+            let out_k: buf<str> = std.buf.new<str>()
+            let out_v: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let k = keys[i]
+                if k == "content" && values[i].is_array() {
+                    let kept_blocks: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    let bi: u64 = 0u64
+                    while bi < values[i].len() {
+                        let id = "${msg_idx}:${bi}"
+                        if drop_ids.contains(id) {
+                            dropped += 1u64
+                        } else if values[i].at_view(bi) is .Some(blk) {
+                            std.buf.push(mut kept_blocks, blk.to_owned())
+                        }
+                        bi += 1u64
+                    }
+                    std.buf.push(mut out_k, k.clone())
+                    std.buf.push(mut out_v, std.json.Value.List { items: move kept_blocks })
+                } else {
+                    std.buf.push(mut out_k, k.clone())
+                    std.buf.push(mut out_v, values[i].clone())
+                }
+                i += 1u64
+            }
+            std.json.Value.Object { keys: move out_k, values: move out_v }
+        }
+        _ => msg.clone()
+    }
+}
+
+priv fn to_structural_message(msg: std.json.Value) -> kite_ctx.core.steering.StructuralMessage {
+    let role = json_str_at(msg, "role")
+    if msg.get_view("content") is .Some(content) {
+        if content.as_str_view() is .Some(s) {
+            return kite_ctx.core.steering.StructuralMessage {
+                role: move role
+                text: .Some(s.to_owned())
+                blocks: []
+            }
+        }
+        if content.is_array() {
+            let blocks: Vec<kite_ctx.core.steering.StructuralBlock> = []
+            let i: u64 = 0u64
+            while i < content.len() {
+                if content.at_view(i) is .Some(item) {
+                    let t = json_str_at(item, "type")
+                    if t == "text" {
+                        blocks.push(.Text)
+                    } else if t == "image" || t == "image_url" {
+                        blocks.push(.Image)
+                    } else if t == "document" {
+                        blocks.push(.Document)
+                    } else if t == "tool_result" {
+                        let is_err = match item.get_view("is_error") {
+                            .Some(ev) => match ev.as_bool() {
+                                .Some(b) => b
+                                .None => false
+                            }
+                            .None => false
+                        }
+                        blocks.push(.ToolResult { is_error: is_err })
+                    }
+                }
+                i += 1u64
+            }
+            return kite_ctx.core.steering.StructuralMessage {
+                role: move role
+                text: .None
+                blocks: move blocks
+            }
+        }
+    }
+    kite_ctx.core.steering.StructuralMessage {
+        role: move role
+        text: .None
+        blocks: []
+    }
+}
+
+/// Apply structural output steering to a JSON request body.
+/// Returns `(updated_json, changed)`.
+priv fn apply_wire_output_steering_json(
+    provider: kite_ctx.core.swarm.KvProvider,
+    body_val: std.json.Value
+) -> (str, bool) {
+    let .Some(msgs) = body_val.get_view("messages") else {
+        return (body_val.encode(), false)
+    }
+    if !msgs.is_array() {
+        return (body_val.encode(), false)
+    }
+    let structural: Vec<kite_ctx.core.steering.StructuralMessage> = []
+    let i: u64 = 0u64
+    while i < msgs.len() {
+        if msgs.at_view(i) is .Some(m) {
+            structural.push(to_structural_message(m))
+        }
+        i += 1u64
+    }
+    let cfg = kite_ctx.core.steering.OutputSteeringConfig.default()
+    let decision = kite_ctx.core.steering.decide_output_steering(structural.view_of(), cfg)
+    let sentinel = kite_ctx.core.steering.DEFAULT_STEERING_SENTINEL
+    let .Some(block) = kite_ctx.core.steering.render_steering_block(decision.verbosity_level, sentinel) else {
+        return (body_val.encode(), false)
+    }
+
+    match provider {
+        .Anthropic => {
+            match body_val {
+                .Object { keys, values } => {
+                    let has_system = false
+                    let changed = false
+                    let out_k: buf<str> = std.buf.new<str>()
+                    let out_v: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    let ki: u64 = 0u64
+                    while ki < keys.len() {
+                        let k = keys[ki]
+                        if k == "system" {
+                            has_system = true
+                            match values[ki] {
+                                .Str { value } => {
+                                    let (updated, c) = kite_ctx.core.steering.apply_steering_to_prompt(value, block, sentinel)
+                                    changed = c
+                                    std.buf.push(mut out_k, k.clone())
+                                    std.buf.push(mut out_v, std.json.Value.Str { value: if c { move updated } else { value.clone() } })
+                                }
+                                .List { items } => {
+                                    let already = false
+                                    let ai: u64 = 0u64
+                                    while ai < items.len() {
+                                        if json_str_at(items[ai], "text").contains(sentinel) {
+                                            already = true
+                                            break
+                                        }
+                                        ai += 1u64
+                                    }
+                                    if already {
+                                        std.buf.push(mut out_k, k.clone())
+                                        std.buf.push(mut out_v, values[ki].clone())
+                                    } else {
+                                        let next_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                                        let bi: u64 = 0u64
+                                        while bi < items.len() {
+                                            std.buf.push(mut next_items, items[bi].clone())
+                                            bi += 1u64
+                                        }
+                                        let obj_k: buf<str> = std.buf.new<str>()
+                                        std.buf.push(mut obj_k, "type")
+                                        std.buf.push(mut obj_k, "text")
+                                        let obj_v: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                                        std.buf.push(mut obj_v, std.json.Value.Str { value: "text" })
+                                        std.buf.push(mut obj_v, std.json.Value.Str { value: block.clone() })
+                                        std.buf.push(mut next_items, std.json.Value.Object {
+                                            keys: move obj_k
+                                            values: move obj_v
+                                        })
+                                        changed = true
+                                        std.buf.push(mut out_k, k.clone())
+                                        std.buf.push(mut out_v, std.json.Value.List { items: move next_items })
+                                    }
+                                }
+                                _ => {
+                                    std.buf.push(mut out_k, k.clone())
+                                    std.buf.push(mut out_v, values[ki].clone())
+                                }
+                            }
+                        } else {
+                            std.buf.push(mut out_k, k.clone())
+                            std.buf.push(mut out_v, values[ki].clone())
+                        }
+                        ki += 1u64
+                    }
+                    if !has_system {
+                        changed = true
+                        std.buf.push(mut out_k, "system")
+                        std.buf.push(mut out_v, std.json.Value.Str { value: move block })
+                    }
+                    let rebuilt = std.json.Value.Object { keys: move out_k, values: move out_v }
+                    (rebuilt.encode(), changed)
+                }
+                _ => (body_val.encode(), false)
+            }
+        }
+        .OpenAi => {
+            match body_val {
+                .Object { keys, values } => {
+                    let changed = false
+                    let out_k: buf<str> = std.buf.new<str>()
+                    let out_v: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    let ki: u64 = 0u64
+                    while ki < keys.len() {
+                        let k = keys[ki]
+                        if k == "messages" && values[ki].is_array() {
+                            let found_sys = false
+                            let next_msgs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                            let mi: u64 = 0u64
+                            while mi < values[ki].len() {
+                                if values[ki].at_view(mi) is .Some(m) {
+                                    if !found_sys && json_str_at(m, "role") == "system" {
+                                        found_sys = true
+                                        if m.get_view("content") is .Some(cv) {
+                                            if cv.as_str_view() is .Some(cs) {
+                                                let (updated, c) = kite_ctx.core.steering.apply_steering_to_prompt(cs.to_owned(), block, sentinel)
+                                                if c {
+                                                    changed = true
+                                                    std.buf.push(mut next_msgs, replace_obj_field(m, "content", std.json.Value.Str { value: move updated }))
+                                                } else {
+                                                    std.buf.push(mut next_msgs, m.to_owned())
+                                                }
+                                            } else {
+                                                std.buf.push(mut next_msgs, m.to_owned())
+                                            }
+                                        } else {
+                                            std.buf.push(mut next_msgs, m.to_owned())
+                                        }
+                                    } else {
+                                        std.buf.push(mut next_msgs, m.to_owned())
+                                    }
+                                }
+                                mi += 1u64
+                            }
+                            if !found_sys {
+                                changed = true
+                                let with_sys: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                                let sys_k: buf<str> = std.buf.new<str>()
+                                std.buf.push(mut sys_k, "role")
+                                std.buf.push(mut sys_k, "content")
+                                let sys_v: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                                std.buf.push(mut sys_v, std.json.Value.Str { value: "system" })
+                                std.buf.push(mut sys_v, std.json.Value.Str { value: block.clone() })
+                                std.buf.push(mut with_sys, std.json.Value.Object {
+                                    keys: move sys_k
+                                    values: move sys_v
+                                })
+                                let ni: u64 = 0u64
+                                while ni < next_msgs.len() {
+                                    std.buf.push(mut with_sys, next_msgs[ni].clone())
+                                    ni += 1u64
+                                }
+                                std.buf.push(mut out_k, k.clone())
+                                std.buf.push(mut out_v, std.json.Value.List { items: move with_sys })
+                            } else {
+                                std.buf.push(mut out_k, k.clone())
+                                std.buf.push(mut out_v, std.json.Value.List { items: move next_msgs })
+                            }
+                        } else {
+                            std.buf.push(mut out_k, k.clone())
+                            std.buf.push(mut out_v, values[ki].clone())
+                        }
+                        ki += 1u64
+                    }
+                    let rebuilt = std.json.Value.Object { keys: move out_k, values: move out_v }
+                    (rebuilt.encode(), changed)
+                }
+                _ => (body_val.encode(), false)
+            }
+        }
+        .Gemini => (body_val.encode(), false)
+    }
+}
+
+priv fn replace_obj_field(obj: std.json.Value, target_key: str, move new_val: std.json.Value) -> std.json.Value {
+    match obj {
+        .Object { keys, values } => {
+            let out_k: buf<str> = std.buf.new<str>()
+            let out_v: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let i: u64 = 0u64
+            while i < keys.len() {
+                std.buf.push(mut out_k, keys[i].clone())
+                if keys[i] == target_key {
+                    std.buf.push(mut out_v, new_val.clone())
+                } else {
+                    std.buf.push(mut out_v, values[i].clone())
+                }
+                i += 1u64
+            }
+            std.json.Value.Object { keys: move out_k, values: move out_v }
+        }
+        _ => obj.clone()
+    }
+}
+
+/// Run the fail-open pure transformation pipeline over a JSON generation request body.
+/// Mirrors Rust `kite_ctx::wire_proxy::transform::transform_request_body`.
+pub fn transform_request_body(
+    raw_body: str,
+    meta: TransformRequestMeta,
+    config: WireProxyConfig
+) -> TransformOutcome {
+    if raw_body.is_empty() || !is_generation_endpoint(meta.provider, meta.path) {
+        return TransformOutcome {
+            body: raw_body.clone()
+            transformed: false
+            free_ride_compacted: false
+            images_rescaled: 0u64
+            session_id: resolve_session_id(meta, config, .None, .None)
+            model: .None
+            sys_fp: .None
+            message_count: .None
+        }
+    }
+    let parsed = std.json.Value.parse(raw_body) catch {
+        std.json.Bad => return TransformOutcome {
+            body: raw_body.clone()
+            transformed: false
+            free_ride_compacted: false
+            images_rescaled: 0u64
+            session_id: resolve_session_id(meta, config, .None, .None)
+            model: .None
+            sys_fp: .None
+            message_count: .None
+        }
+    }
+    if !parsed.is_object() {
+        return TransformOutcome {
+            body: raw_body.clone()
+            transformed: false
+            free_ride_compacted: false
+            images_rescaled: 0u64
+            session_id: resolve_session_id(meta, config, .None, .None)
+            model: .None
+            sys_fp: .None
+            message_count: .None
+        }
+    }
+
+    let model = extract_model(parsed)
+    let initial_sys_fp = extract_system_fingerprint(meta.provider, parsed)
+    let session_id = resolve_session_id(meta, config, model, initial_sys_fp)
+    let is_chat = meta.provider == .Anthropic || meta.provider == .OpenAi
+
+    let current_json = raw_body.clone()
+    let transformed = false
+
+    if config.enable_swarm_coalescing {
+        let swarm_id: Option<str> = match meta.swarm_id_header {
+            .Some(h) => .Some(h.clone())
+            .None => config.swarm_id.clone()
+        }
+        if swarm_id is .Some(sid) {
+            if !sid.trim().is_empty() {
+                if kite_ctx.core.swarm.apply_swarm_coalescing_to_wire_json(meta.provider, current_json, sid) is .Some((updated, _)) {
+                    current_json = move updated
+                    transformed = true
+                }
+            }
+        }
+    }
+
+    if config.enable_reasoning_drop && is_chat {
+        let cur_val = std.json.Value.parse(current_json) catch {
+            std.json.Bad => .Null
+        }
+        if cur_val.is_object() {
+            let (updated, dropped) = apply_closed_round_drops_json(cur_val)
+            if dropped > 0u64 {
+                current_json = move updated
+                transformed = true
+            }
+        }
+    }
+
+    if config.enable_output_steering && is_chat {
+        let cur_val = std.json.Value.parse(current_json) catch {
+            std.json.Bad => .Null
+        }
+        if cur_val.is_object() {
+            let (updated, changed) = apply_wire_output_steering_json(meta.provider, cur_val)
+            if changed {
+                current_json = move updated
+                transformed = true
+            }
+        }
+    }
+
+    let final_val = std.json.Value.parse(current_json) catch {
+        std.json.Bad => parsed
+    }
+    let message_count: Option<u64> = match final_val.get_view("messages") {
+        .Some(v) => if v.is_array() { .Some(v.len()) } else { .None }
+        .None => match final_val.get_view("contents") {
+            .Some(v2) => if v2.is_array() { .Some(v2.len()) } else { .None }
+            .None => .None
+        }
+    }
+    let sys_fp = extract_system_fingerprint(meta.provider, final_val)
+    let out_body = if transformed { move current_json } else { raw_body.clone() }
+
+    TransformOutcome {
+        body: move out_body
+        transformed: transformed
+        free_ride_compacted: false
+        images_rescaled: 0u64
+        session_id: move session_id
+        model: move model
+        sys_fp: move sys_fp
+        message_count: move message_count
+    }
+}

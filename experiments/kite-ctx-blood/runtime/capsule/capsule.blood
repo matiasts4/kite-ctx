@@ -1,0 +1,846 @@
+namespace kite_ctx.runtime.capsule
+
+/// Default budget ceiling for semantic context capsules (tokens).
+pub const DEFAULT_CAPSULE_BUDGET_TOKENS: u64 = 2_000u64
+
+/// Minimum allowed budget ceiling for semantic context capsules (tokens).
+pub const MIN_CAPSULE_BUDGET_TOKENS: u64 = 256u64
+
+/// Maximum allowed budget ceiling for semantic context capsules (tokens).
+pub const MAX_CAPSULE_BUDGET_TOKENS: u64 = 16_000u64
+
+/// Maximum byte length for the embedded git diff section in a capsule.
+pub const MAX_DIFF_BYTES: u64 = 1_600u64
+
+/// Request payload for compiling a budget-capped semantic context capsule.
+@derive(Eq, Show, std.Json)
+pub struct CapsuleRequest {
+    pub cwd: str
+    pub query: str
+    pub symbols: Option<Vec<str>> = .None
+    pub files: Option<Vec<str>> = .None
+    pub budget_tokens: Option<u64> = .None
+    pub session_id: Option<str> = .None
+    pub parent_session_id: Option<str> = .None
+    pub swarm_id: Option<str> = .None
+    pub include_tests: Option<bool> = .None
+    pub include_git_diff: Option<bool> = .None
+    pub fresh: Option<bool> = .None
+}
+
+/// Response returned by `compile_context_capsule`.
+@derive(Eq, Show, std.Json)
+pub struct CapsuleResponse {
+    pub text: str
+    pub delivered_tokens: u64
+    pub budget_tokens: u64
+    pub focal_count: u64
+    pub stubbed_count: u64
+    pub diffed_count: u64
+    pub neighbor_count: u64
+    pub affected_tests: Vec<str>
+    pub elapsed_ms: f64
+    pub ccr_hash: Option<str> = .None
+}
+
+/// Request payload for `graph_explore`.
+@derive(Eq, Show, std.Json)
+pub struct GraphExploreRequest {
+    pub cwd: str
+    pub query: str
+    pub limit: Option<u64> = .None
+    pub budget_tokens: Option<u64> = .None
+    pub session_id: Option<str> = .None
+    pub swarm_id: Option<str> = .None
+    pub fresh: Option<bool> = .None
+}
+
+/// Response returned by `execute_graph_explore`.
+@derive(Eq, Show, std.Json)
+pub struct GraphExploreResponse {
+    pub text: str
+    pub symbols: Vec<SymbolHit>
+    pub neighbors: Vec<NeighborRef>
+    pub paths: Vec<CallPath>
+    pub delivered_tokens: u64
+    pub elapsed_ms: f64
+}
+
+/// Request payload for `graph_impact`.
+@derive(Eq, Show, std.Json)
+pub struct GraphImpactRequest {
+    pub cwd: str
+    pub target: str
+    pub max_depth: Option<u64> = .None
+    pub limit: Option<u64> = .None
+}
+
+/// Response returned by `execute_graph_impact`.
+@derive(Eq, Show, std.Json)
+pub struct GraphImpactResponse {
+    pub text: str
+    pub target: str
+    pub nodes: Vec<ImpactNode>
+    pub affected_tests: Vec<AffectedTest>
+    pub elapsed_ms: f64
+}
+
+/// Request payload for `graph_affected`.
+@derive(Eq, Show, std.Json)
+pub struct GraphAffectedRequest {
+    pub cwd: str
+    pub files: Option<Vec<str>> = .None
+    pub limit: Option<u64> = .None
+}
+
+/// Response returned by `execute_graph_affected`.
+@derive(Eq, Show, std.Json)
+pub struct GraphAffectedResponse {
+    pub text: str
+    pub changed_files: Vec<str>
+    pub affected_tests: Vec<AffectedTest>
+    pub elapsed_ms: f64
+}
+
+/// Snapshot of a previously delivered symbol for epistemic deduplication.
+@derive(Eq, Show, std.Json)
+pub struct EpistemicSeenEntry {
+    pub rel_path: str
+    pub symbol_fqn: str
+    pub body_blake3: str
+    pub sig_blake3: str
+    pub body_snapshot: str
+    pub delivered_turn: u32
+}
+
+/// In-memory epistemic tracker mirroring `EpistemicStore` delivery planning
+/// (turn 1 full body -> turn 2 unchanged stub -> post-edit compact diff).
+@derive(Eq, Show)
+pub struct CapsuleEpistemicCache {
+    pub entries: Map<str, EpistemicSeenEntry>
+    pub turns: Map<str, u32>
+}
+
+pub fn CapsuleEpistemicCache.new() -> CapsuleEpistemicCache {
+    CapsuleEpistemicCache {
+        entries: Map.new<str, EpistemicSeenEntry>()
+        turns: Map.new<str, u32>()
+    }
+}
+
+priv enum CapsuleDelivery {
+    Full { content: str, turn: u32 }
+    UnchangedStub { stub: str, prior_turn: u32 }
+    SymbolDiff { diff: str, prior_turn: u32, new_turn: u32 }
+}
+
+priv struct PlannedCommit {
+    pub anchor: str
+    pub key: str
+    pub entry: EpistemicSeenEntry
+}
+
+/// Clamp an optional capsule budget to `[MIN_CAPSULE_BUDGET_TOKENS, MAX_CAPSULE_BUDGET_TOKENS]`.
+pub fn clamp_budget(budget: Option<u64>) -> u64 {
+    let raw = match budget {
+        .Some(v) => v
+        .None => DEFAULT_CAPSULE_BUDGET_TOKENS
+    }
+    if raw < MIN_CAPSULE_BUDGET_TOKENS {
+        MIN_CAPSULE_BUDGET_TOKENS
+    } else if raw > MAX_CAPSULE_BUDGET_TOKENS {
+        MAX_CAPSULE_BUDGET_TOKENS
+    } else {
+        raw
+    }
+}
+
+priv fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Return the longest valid UTF-8 prefix of `s` whose byte length is `<= max_bytes`.
+pub fn slice_utf8_prefix_capsule(s: str, max_bytes: u64) -> str {
+    if max_bytes >= s.len() {
+        return s.clone()
+    }
+    let end = max_bytes
+    while end > 0u64 && !s.is_char_boundary(end) {
+        end -= 1u64
+    }
+    let sub: view str = s[0u64..end]
+    sub.to_owned()
+}
+
+priv fn trim_end_ws(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    let sub: view str = s[0u64..end]
+    sub.to_owned()
+}
+
+priv fn epistemic_key(session_id: str, rel_path: str, fqn: str) -> str {
+    "${session_id}::${rel_path}::${fqn}"
+}
+
+priv fn next_session_turn(cache: CapsuleEpistemicCache, session_id: str) -> u32 {
+    match cache.turns.get_view_str(session_id) {
+        .Some(t) => t + 1u32
+        .None => 1u32
+    }
+}
+
+/// Build a compact line-level symbol diff between `old_body` and `new_body`.
+pub fn build_compact_symbol_diff(
+    old_body: str,
+    new_body: str,
+    fqn: str,
+    rel_path: str,
+    start_line: u32,
+    end_line: u32,
+    prior_turn: u32,
+    new_turn: u32,
+) -> str {
+    let old_lines = old_body.lines()
+    let new_lines = new_body.lines()
+    let out: Vec<str> = [
+        "### ${fqn} (${rel_path}:${start_line}-${end_line}, diff t#${prior_turn}->t#${new_turn})"
+    ]
+    let max_len = if old_lines.len() > new_lines.len() { old_lines.len() } else { new_lines.len() }
+    let i: u64 = 0u64
+    let changes: u64 = 0u64
+    while i < max_len && changes < 24u64 {
+        let has_old = i < old_lines.len()
+        let has_new = i < new_lines.len()
+        if has_old && has_new {
+            let ol = old_lines[i]
+            let nl = new_lines[i]
+            if ol != nl {
+                out.push("- ${ol}")
+                out.push("+ ${nl}")
+                changes += 1u64
+            }
+        } else if has_old {
+            out.push("- ${old_lines[i]}")
+            changes += 1u64
+        } else if has_new {
+            out.push("+ ${new_lines[i]}")
+            changes += 1u64
+        }
+        i += 1u64
+    }
+    if changes == 0u64 {
+        out.push(new_body.clone())
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn plan_symbol_delivery(
+    cache: CapsuleEpistemicCache,
+    session_id: str,
+    hit: SymbolHit,
+    body: str,
+    fresh: bool,
+) -> (CapsuleDelivery, Option<PlannedCommit>) {
+    let key = epistemic_key(session_id, hit.rel_path, hit.fqn)
+    let turn = next_session_turn(cache, session_id)
+    let anchor = "${hit.fqn} (${hit.rel_path}:${hit.start_line}-${hit.end_line}"
+    let rec = EpistemicSeenEntry {
+        rel_path: hit.rel_path.clone()
+        symbol_fqn: hit.fqn.clone()
+        body_blake3: hit.body_blake3.clone()
+        sig_blake3: hit.sig_blake3.clone()
+        body_snapshot: body.clone()
+        delivered_turn: turn
+    }
+    if fresh {
+        return (
+            .Full { content: body.clone(), turn: turn },
+            .Some(PlannedCommit { anchor: anchor, key: key, entry: move rec }),
+        )
+    }
+    if cache.entries.get_view_str(key) is .Some(prev) {
+        if prev.body_blake3 == hit.body_blake3 && prev.sig_blake3 == hit.sig_blake3 {
+            let stub = "[Seen, unchanged: ${hit.fqn} (${hit.rel_path}:${hit.start_line}-${hit.end_line}, t#${prev.delivered_turn})]"
+            return (.UnchangedStub { stub: stub, prior_turn: prev.delivered_turn }, .None)
+        }
+        let diff = build_compact_symbol_diff(
+            prev.body_snapshot,
+            body,
+            hit.fqn,
+            hit.rel_path,
+            hit.start_line,
+            hit.end_line,
+            prev.delivered_turn,
+            turn,
+        )
+        return (
+            .SymbolDiff { diff: diff, prior_turn: prev.delivered_turn, new_turn: turn },
+            .Some(PlannedCommit { anchor: hit.fqn.clone(), key: key, entry: move rec }),
+        )
+    }
+    (
+        .Full { content: body.clone(), turn: turn },
+        .Some(PlannedCommit { anchor: anchor, key: key, entry: move rec }),
+    )
+}
+
+/// Pack named Markdown sections strictly within `budget_tokens`, spilling overflow to `CcrSink`.
+pub fn pack_under_budget(
+    sections: [(str, str)],
+    budget_tokens: u64,
+    feature_key: str,
+) -> (str, Option<str>) needs { kite_ctx.core.CcrSink } {
+    let full_raw = ""
+    let i: u64 = 0u64
+    while i < sections.len() {
+        let (title, body) = sections[i]
+        if !body.trim_view().is_empty() {
+            if !full_raw.is_empty() {
+                full_raw.push("\n\n")
+            }
+            full_raw.push("## ${title}\n${body}")
+        }
+        i += 1u64
+    }
+
+    if kite_ctx.core.estimate_tokens(full_raw) <= budget_tokens {
+        return (move full_raw, .None)
+    }
+
+    let max_bytes = budget_tokens * 4u64
+    let packed = ""
+    let overflow = false
+    let j: u64 = 0u64
+    while j < sections.len() {
+        let (title, body) = sections[j]
+        if !body.trim_view().is_empty() {
+            let block = if packed.is_empty() {
+                "## ${title}\n${body}"
+            } else {
+                "\n\n## ${title}\n${body}"
+            }
+            let packed_tok = kite_ctx.core.estimate_tokens(packed)
+            let block_tok = kite_ctx.core.estimate_tokens(block)
+            if packed_tok + block_tok <= budget_tokens {
+                packed.push(block)
+            } else {
+                overflow = true
+                let remaining_tokens = if budget_tokens > packed_tok {
+                    budget_tokens - packed_tok
+                } else {
+                    0u64
+                }
+                if remaining_tokens >= 32u64 {
+                    let raw_bytes = remaining_tokens * 4u64
+                    let remaining_bytes = if raw_bytes > 64u64 { raw_bytes - 64u64 } else { 0u64 }
+                    let prefix = slice_utf8_prefix_capsule(block, remaining_bytes)
+                    if !prefix.trim_view().is_empty() {
+                        packed.push(trim_end_ws(prefix))
+                        packed.push("\n...")
+                    }
+                }
+                break
+            }
+        }
+        j += 1u64
+    }
+
+    // Hard UTF-8-safe ceiling guarantee.
+    if kite_ctx.core.estimate_tokens(packed) > budget_tokens {
+        let capped_budget = if max_bytes > 64u64 { max_bytes - 64u64 } else { max_bytes }
+        let safe_bytes = if capped_budget < packed.len() { capped_budget } else { packed.len() }
+        packed = slice_utf8_prefix_capsule(packed, safe_bytes)
+    }
+
+    let ccr_hash: Option<str> = if overflow {
+        try {
+            let hash = kite_ctx.core.CcrSink.put(full_raw, packed, "capsule_overflow", feature_key)?
+            let marker = "\n\n[overflow -> <<ccr:${hash}>>]"
+            if kite_ctx.core.estimate_tokens(packed) + kite_ctx.core.estimate_tokens(marker) <= budget_tokens {
+                packed.push(marker)
+            }
+            .Some(move hash)
+        } catch {
+            _ => .None
+        }
+    } else {
+        .None
+    }
+
+    (move packed, move ccr_hash)
+}
+
+priv fn active_session_id(req_sid: Option<str>) -> Option<str> {
+    match req_sid {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(move t) }
+        }
+        .None => .None
+    }
+}
+
+priv fn commit_surviving_plans(
+    mut epistemic: CapsuleEpistemicCache,
+    session_id: str,
+    text: str,
+    plans: [PlannedCommit],
+) {
+    let committed = false
+    let i: u64 = 0u64
+    while i < plans.len() {
+        let plan = plans[i]
+        if text.contains(plan.anchor) {
+            epistemic.entries.insert(plan.key.clone(), plan.entry.clone())
+            committed = true
+        }
+        i += 1u64
+    }
+    if committed {
+        let next_t = next_session_turn(epistemic, session_id)
+        epistemic.turns.insert(session_id.clone(), next_t)
+    }
+}
+
+priv fn compare_neighbors(a: NeighborRef, b: NeighborRef) -> Ordering {
+    if a.rel_path < b.rel_path {
+        .Less
+    } else if a.rel_path > b.rel_path {
+        .Greater
+    } else if a.start_line < b.start_line {
+        .Less
+    } else if a.start_line > b.start_line {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Compile a deterministic, budget-capped context capsule from `GraphPool` and epistemic state.
+pub fn compile_context_capsule(
+    mut pool: GraphPool,
+    req: CapsuleRequest,
+    mut epistemic: CapsuleEpistemicCache,
+) -> CapsuleResponse needs { GraphQueryProvider, kite_ctx.core.CcrSink } fails { kite_ctx.core.CtxError } {
+    let budget_tokens = clamp_budget(req.budget_tokens)
+    let cwd = normalize_rel_path(req.cwd.trim())
+    let fresh = req.fresh.unwrap_or(false)
+    let include_tests = req.include_tests.unwrap_or(true)
+    let include_git_diff = req.include_git_diff.unwrap_or(true)
+
+    let graph_view = pool.get_or_open_view(cwd)?
+
+    let focal_hits: Vec<SymbolHit> = []
+    let seen_syms: Set<u32> = Set.new<u32>()
+
+    if req.files is .Some(explicit_files) {
+        let fi: u64 = 0u64
+        while fi < explicit_files.len() {
+            let f_hits = graph_view.file_symbols(explicit_files[fi])
+            let hi: u64 = 0u64
+            while hi < f_hits.len() {
+                let hit = f_hits[hi].clone()
+                if seen_syms.insert(hit.sym_id) {
+                    focal_hits.push(move hit)
+                }
+                hi += 1u64
+            }
+            fi += 1u64
+        }
+    }
+
+    if req.symbols is .Some(explicit_syms) {
+        let si: u64 = 0u64
+        while si < explicit_syms.len() {
+            let s_hits = graph_view.search_symbols(explicit_syms[si], 4u64)
+            let hi: u64 = 0u64
+            while hi < s_hits.len() {
+                let hit = s_hits[hi].clone()
+                if seen_syms.insert(hit.sym_id) {
+                    focal_hits.push(move hit)
+                }
+                hi += 1u64
+            }
+            si += 1u64
+        }
+    }
+
+    if !req.query.trim_view().is_empty() {
+        let q_hits = graph_view.search_symbols(req.query, 12u64)
+        let hi: u64 = 0u64
+        while hi < q_hits.len() {
+            let hit = q_hits[hi].clone()
+            if seen_syms.insert(hit.sym_id) {
+                focal_hits.push(move hit)
+            }
+            hi += 1u64
+        }
+    }
+
+    if focal_hits.len() > 16u64 {
+        focal_hits.truncate(16u64)
+    }
+
+    let neighbor_map: Map<u32, NeighborRef> = Map.new<u32, NeighborRef>()
+    let focal_files: Vec<str> = []
+    let seen_files: Set<str> = Set.new<str>()
+    let f_idx: u64 = 0u64
+    while f_idx < focal_hits.len() {
+        let hit = focal_hits[f_idx]
+        if seen_files.insert(hit.rel_path.clone()) {
+            focal_files.push(hit.rel_path.clone())
+        }
+        let nrs = graph_view.neighbors_1hop(hit.sym_id, 6u64)
+        let ni: u64 = 0u64
+        while ni < nrs.len() {
+            let nr = nrs[ni].clone()
+            if !seen_syms.contains(nr.sym_id) && !neighbor_map.contains(nr.sym_id) {
+                neighbor_map.insert(nr.sym_id, move nr)
+            }
+            ni += 1u64
+        }
+        f_idx += 1u64
+    }
+
+    let neighbors: Vec<NeighborRef> = []
+    let nr_keys = neighbor_map.keys_view()
+    let nk: u64 = 0u64
+    while nk < nr_keys.len() {
+        if neighbor_map.get_view(nr_keys[nk]) is .Some(nr) {
+            neighbors.push(nr.to_owned())
+        }
+        nk += 1u64
+    }
+    neighbors.sort_by { a, b => compare_neighbors(a, b) }
+    if neighbors.len() > 24u64 {
+        neighbors.truncate(24u64)
+    }
+
+    let affected: Vec<AffectedTest> = if include_tests && !focal_files.is_empty() {
+        graph_view.affected_tests(focal_files.view_of(), 16u64)
+    } else {
+        []
+    }
+
+    let sid_opt = active_session_id(req.session_id)
+    let focal_blocks: Vec<str> = []
+    let planned_commits: Vec<PlannedCommit> = []
+    let stubbed_count: u64 = 0u64
+    let diffed_count: u64 = 0u64
+
+    let hi2: u64 = 0u64
+    while hi2 < focal_hits.len() {
+        let hit = focal_hits[hi2]
+        let body = GraphQueryProvider.read_lines(cwd, hit.rel_path, hit.start_line, hit.end_line)
+        match sid_opt {
+            .Some(sid) => {
+                let (delivery, planned) = plan_symbol_delivery(epistemic, sid, hit, body, fresh)
+                match delivery {
+                    .Full { content, turn } => {
+                        focal_blocks.push("### ${hit.fqn} (${hit.rel_path}:${hit.start_line}-${hit.end_line}, t#${turn})\n${content}")
+                        if planned is .Some(pc) {
+                            planned_commits.push(move pc)
+                        }
+                    }
+                    .UnchangedStub { stub, .. } => {
+                        stubbed_count += 1u64
+                        focal_blocks.push(move stub)
+                    }
+                    .SymbolDiff { diff, .. } => {
+                        diffed_count += 1u64
+                        focal_blocks.push(move diff)
+                        if planned is .Some(pc) {
+                            planned_commits.push(move pc)
+                        }
+                    }
+                }
+            }
+            .None => {
+                focal_blocks.push("### ${hit.fqn} (${hit.rel_path}:${hit.start_line}-${hit.end_line})\n${body}")
+            }
+        }
+        hi2 += 1u64
+    }
+
+    let neighbor_lines: Vec<str> = []
+    let ni2: u64 = 0u64
+    while ni2 < neighbors.len() {
+        let nr = neighbors[ni2]
+        let sig = GraphQueryProvider.read_lines(cwd, nr.rel_path, nr.start_line, nr.sig_end_line)
+        let sig_lines = sig.lines()
+        let first_line = if sig_lines.is_empty() {
+            nr.fqn.clone()
+        } else {
+            sig_lines[0u64].trim()
+        }
+        neighbor_lines.push("- [${nr.direction} ${nr.edge_kind}] ${nr.rel_path}:${nr.start_line} `${first_line}`")
+        ni2 += 1u64
+    }
+
+    let test_paths: Vec<str> = []
+    let test_lines: Vec<str> = []
+    let ti: u64 = 0u64
+    while ti < affected.len() {
+        let t = affected[ti]
+        test_paths.push(t.rel_path.clone())
+        test_lines.push("- ${t.rel_path} (${t.reason})")
+        ti += 1u64
+    }
+
+    let diff_section = if include_git_diff && !focal_files.is_empty() {
+        match pool.git_dirty_files(cwd) {
+            .Some(dirty_list) => {
+                let dirty_set: Set<str> = Set.new<str>()
+                let di: u64 = 0u64
+                while di < dirty_list.len() {
+                    dirty_set.insert(normalize_rel_path(dirty_list[di]))
+                    di += 1u64
+                }
+                let dirty_focal: Vec<str> = []
+                let fi2: u64 = 0u64
+                while fi2 < focal_files.len() {
+                    let f = focal_files[fi2]
+                    if dirty_set.contains(f) {
+                        dirty_focal.push(f.clone())
+                    }
+                    fi2 += 1u64
+                }
+                if dirty_focal.is_empty() {
+                    ""
+                } else {
+                    let raw_diff = pool.git_diff_for_files(cwd, dirty_focal.view_of()).unwrap_or("")
+                    if raw_diff.len() > MAX_DIFF_BYTES {
+                        let clipped = trim_end_ws(slice_utf8_prefix_capsule(raw_diff, MAX_DIFF_BYTES))
+                        "${clipped}\n... [diff truncated]"
+                    } else {
+                        move raw_diff
+                    }
+                }
+            }
+            .None => ""
+        }
+    } else {
+        ""
+    }
+
+    let sections: Vec<(str, str)> = [
+        ("Focal Symbols", std.text.join(focal_blocks, "\n\n")),
+        ("1-Hop Signatures", std.text.join(neighbor_lines, "\n")),
+        ("Affected Tests", std.text.join(test_lines, "\n")),
+        ("Recent Git Diff", diff_section),
+    ]
+
+    let (text, ccr_hash) = pack_under_budget(sections.view_of(), budget_tokens, "graph_capsule")
+    if sid_opt is .Some(sid) {
+        commit_surviving_plans(mut epistemic, sid, text, planned_commits.view_of())
+    }
+    let delivered_tokens = kite_ctx.core.estimate_tokens(text)
+
+    CapsuleResponse {
+        text: move text
+        delivered_tokens: delivered_tokens
+        budget_tokens: budget_tokens
+        focal_count: focal_hits.len()
+        stubbed_count: stubbed_count
+        diffed_count: diffed_count
+        neighbor_count: neighbors.len()
+        affected_tests: move test_paths
+        elapsed_ms: 0.0
+        ccr_hash: move ccr_hash
+    }
+}
+
+/// Run a ranked semantic symbol exploration query with 1-hop neighbors and paths.
+pub fn execute_graph_explore(
+    mut pool: GraphPool,
+    req: GraphExploreRequest,
+    mut epistemic: CapsuleEpistemicCache,
+) -> GraphExploreResponse needs { GraphQueryProvider, kite_ctx.core.CcrSink } fails { kite_ctx.core.CtxError } {
+    let cwd = normalize_rel_path(req.cwd.trim())
+    let limit = clamp_u64(req.limit.unwrap_or(8u64), 1u64, 32u64)
+    let budget_tokens = clamp_budget(req.budget_tokens)
+    let fresh = req.fresh.unwrap_or(false)
+
+    let graph_view = pool.get_or_open_view(cwd)?
+    let explore = graph_view.explore(req.query, limit)
+
+    let sid_opt = active_session_id(req.session_id)
+    let blocks: Vec<str> = []
+    let planned_commits: Vec<PlannedCommit> = []
+    let i: u64 = 0u64
+    while i < explore.symbols.len() {
+        let hit = explore.symbols[i]
+        let body = GraphQueryProvider.read_lines(cwd, hit.rel_path, hit.start_line, hit.end_line)
+        match sid_opt {
+            .Some(sid) => {
+                let (delivery, planned) = plan_symbol_delivery(epistemic, sid, hit, body, fresh)
+                match delivery {
+                    .Full { content, turn } => {
+                        blocks.push("### ${hit.fqn} (${hit.rel_path}:${hit.start_line}-${hit.end_line}, t#${turn})\n${content}")
+                        if planned is .Some(pc) {
+                            planned_commits.push(move pc)
+                        }
+                    }
+                    .UnchangedStub { stub, .. } => {
+                        blocks.push(move stub)
+                    }
+                    .SymbolDiff { diff, .. } => {
+                        blocks.push(move diff)
+                        if planned is .Some(pc) {
+                            planned_commits.push(move pc)
+                        }
+                    }
+                }
+            }
+            .None => {
+                blocks.push("### ${hit.fqn} (${hit.rel_path}:${hit.start_line}-${hit.end_line})\n${body}")
+            }
+        }
+        i += 1u64
+    }
+
+    let path_lines: Vec<str> = []
+    let pi: u64 = 0u64
+    while pi < explore.paths.len() {
+        let p = explore.paths[pi]
+        path_lines.push("- ${p.from_fqn} --[${p.edge_kind}]--> ${p.to_fqn}")
+        pi += 1u64
+    }
+
+    let sections: Vec<(str, str)> = [
+        ("Symbols", std.text.join(blocks, "\n\n")),
+        ("Paths", std.text.join(path_lines, "\n")),
+    ]
+    let (text, _ccr) = pack_under_budget(sections.view_of(), budget_tokens, "graph_explore")
+    if sid_opt is .Some(sid) {
+        commit_surviving_plans(mut epistemic, sid, text, planned_commits.view_of())
+    }
+    let delivered_tokens = kite_ctx.core.estimate_tokens(text)
+
+    GraphExploreResponse {
+        text: move text
+        symbols: explore.symbols
+        neighbors: explore.neighbors
+        paths: explore.paths
+        delivered_tokens: delivered_tokens
+        elapsed_ms: 0.0
+    }
+}
+
+/// Compute reverse-dependency blast radius and affected tests for `req.target`.
+pub fn execute_graph_impact(
+    mut pool: GraphPool,
+    req: GraphImpactRequest,
+) -> GraphImpactResponse needs { GraphQueryProvider } fails { kite_ctx.core.CtxError } {
+    let cwd = normalize_rel_path(req.cwd.trim())
+    let max_depth = clamp_u64(req.max_depth.unwrap_or(3u64), 1u64, 6u64)
+    let limit = clamp_u64(req.limit.unwrap_or(32u64), 1u64, 128u64)
+
+    let graph_view = pool.get_or_open_view(cwd)?
+    let nodes = graph_view.impact(req.target, max_depth, limit)
+
+    let touched_files: Vec<str> = []
+    let seen: Set<str> = Set.new<str>()
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let rel = normalize_rel_path(nodes[i].rel_path)
+        if seen.insert(rel.clone()) {
+            touched_files.push(move rel)
+        }
+        i += 1u64
+    }
+    if touched_files.is_empty() {
+        touched_files.push(req.target.clone())
+    }
+    let affected_tests = graph_view.affected_tests(touched_files.view_of(), limit)
+
+    let lines: Vec<str> = ["Impact for `${req.target}` (${nodes.len()} node(s)):"]
+    let ni: u64 = 0u64
+    while ni < nodes.len() {
+        let n = nodes[ni]
+        lines.push("- d${n.depth} [${n.via_edge}] ${n.fqn} (${n.rel_path})")
+        ni += 1u64
+    }
+    if !affected_tests.is_empty() {
+        lines.push("Affected tests (${affected_tests.len()}):")
+        let ti: u64 = 0u64
+        while ti < affected_tests.len() {
+            let t = affected_tests[ti]
+            lines.push("- ${t.rel_path} (${t.reason})")
+            ti += 1u64
+        }
+    }
+
+    GraphImpactResponse {
+        text: std.text.join(lines, "\n")
+        target: req.target.clone()
+        nodes: move nodes
+        affected_tests: move affected_tests
+        elapsed_ms: 0.0
+    }
+}
+
+/// Resolve tests affected by explicit or git-modified workspace files.
+pub fn execute_graph_affected(
+    mut pool: GraphPool,
+    req: GraphAffectedRequest,
+) -> GraphAffectedResponse needs { GraphQueryProvider } fails { kite_ctx.core.CtxError } {
+    let cwd = normalize_rel_path(req.cwd.trim())
+    let limit = clamp_u64(req.limit.unwrap_or(32u64), 1u64, 128u64)
+
+    let graph_view = pool.get_or_open_view(cwd)?
+    let changed_files: Vec<str> = match req.files {
+        .Some(list) => {
+            if !list.is_empty() {
+                let norm: Vec<str> = []
+                let i: u64 = 0u64
+                while i < list.len() {
+                    norm.push(normalize_rel_path(list[i]))
+                    i += 1u64
+                }
+                move norm
+            } else {
+                let dirty = pool.git_dirty_files(cwd).unwrap_or([])
+                dirty.sort()
+                move dirty
+            }
+        }
+        .None => {
+            let dirty = pool.git_dirty_files(cwd).unwrap_or([])
+            dirty.sort()
+            move dirty
+        }
+    }
+
+    let affected_tests = graph_view.affected_tests(changed_files.view_of(), limit)
+    let lines: Vec<str> = [
+        "Affected tests for ${changed_files.len()} changed file(s): ${affected_tests.len()}"
+    ]
+    let ti: u64 = 0u64
+    while ti < affected_tests.len() {
+        let t = affected_tests[ti]
+        lines.push("- ${t.rel_path} (${t.reason})")
+        ti += 1u64
+    }
+
+    GraphAffectedResponse {
+        text: std.text.join(lines, "\n")
+        changed_files: move changed_files
+        affected_tests: move affected_tests
+        elapsed_ms: 0.0
+    }
+}

@@ -1,0 +1,679 @@
+namespace kite_ctx.core.analysis
+
+// Pure DOM grab payload normalizer for Design Mode and browser inspection.
+// Allowlists 16 key computed CSS properties, elides noisy <svg>/<style>/<script> subtrees,
+// redacts common secrets (bearer tokens, API keys, passwords, optional emails),
+// caps inline outer_html at 1536 bytes, and optionally spills overflow via kite_ctx.core.CcrSink.
+
+/// Default maximum byte length of normalized inline `outer_html`.
+pub const DEFAULT_DOM_GRAB_MAX_HTML_BYTES: u64 = 1536u64
+
+/// Allowlisted computed CSS properties retained on normalized DOM grabs (16 total).
+pub fn allowed_computed_style_props() -> Vec<str> {
+    [
+        "display",
+        "position",
+        "width",
+        "height",
+        "margin",
+        "padding",
+        "gap",
+        "flex-direction",
+        "align-items",
+        "justify-content",
+        "grid-template-columns",
+        "font-family",
+        "font-size",
+        "font-weight",
+        "color",
+        "background-color",
+    ]
+}
+
+fn is_allowed_style_prop(prop: str) -> bool {
+    let props = allowed_computed_style_props()
+    let i: u64 = 0u64
+    while i < props.len() {
+        if props.get_view(i) is .Some(p) {
+            if p == prop {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn is_sensitive_attr(name: str) -> bool {
+    let trimmed = name.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    let exact: Vec<str> = [
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "token",
+        "access-token",
+        "access_token",
+        "refresh-token",
+        "refresh_token",
+        "id-token",
+        "id_token",
+        "api-key",
+        "api_key",
+        "x-api-key",
+        "apikey",
+        "authorization",
+        "auth",
+        "cookie",
+        "set-cookie",
+        "session",
+        "sessionid",
+        "session_id",
+        "credential",
+        "private-key",
+        "private_key",
+        "client-secret",
+        "client_secret",
+    ]
+    let i: u64 = 0u64
+    while i < exact.len() {
+        if exact.get_view(i) is .Some(e) {
+            if e == lower {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    lower.contains("password")
+        || lower.contains("secret")
+        || lower.ends_with("-token")
+        || lower.ends_with("_token")
+        || lower.ends_with("-key")
+        || lower.ends_with("_key")
+}
+
+/// Configuration controlling DOM grab normalization and redaction.
+@derive(Eq, Show, std.Json)
+pub struct DomGrabConfig {
+    pub max_html_bytes: u64
+    pub redact_emails: bool
+    pub elide_scripts: bool
+}
+
+pub fn DomGrabConfig.default() -> DomGrabConfig {
+    DomGrabConfig {
+        max_html_bytes: DEFAULT_DOM_GRAB_MAX_HTML_BYTES
+        redact_emails: false
+        elide_scripts: true
+    }
+}
+
+/// Raw DOM element payload captured from browser DevTools inspection.
+@derive(Show)
+pub struct DomGrabInput {
+    pub tag: str
+    pub selector: Option<str>
+    pub aria_name: Option<str>
+    pub text_preview: Option<str>
+    pub outer_html: str
+    pub computed_styles: Map<str, str>
+    pub attributes: Map<str, str>
+    pub ancestor_path: Vec<str>
+    pub source_location: Option<str>
+}
+
+pub fn DomGrabInput.default() -> DomGrabInput {
+    DomGrabInput {
+        tag: ""
+        selector: .None
+        aria_name: .None
+        text_preview: .None
+        outer_html: ""
+        computed_styles: Map.new()
+        attributes: Map.new()
+        ancestor_path: []
+        source_location: .None
+    }
+}
+
+/// Metadata describing inline HTML truncation and optional CCR spill.
+@derive(Eq, Show, std.Json)
+pub struct DomGrabSpill {
+    pub ccr_hash: Option<str>
+    pub raw_bytes: u64
+    pub inline_bytes: u64
+    pub truncated: bool
+    pub summary: str
+}
+
+/// Compact, secret-redacted DOM grab ready for agent prompt injection.
+@derive(Show)
+pub struct NormalizedDomGrab {
+    pub tag: str
+    pub selector: Option<str>
+    pub aria_name: Option<str>
+    pub text_preview: Option<str>
+    pub outer_html: str
+    pub computed_styles: Map<str, str>
+    pub attributes: Map<str, str>
+    pub ancestor_path: Vec<str>
+    pub source_location: Option<str>
+    pub raw_tokens: u64
+    pub normalized_tokens: u64
+    pub spill: DomGrabSpill
+}
+
+fn bytes_into_str_or(move b: std.bytes.Bytes, fallback: str) -> str {
+    try {
+        std.bytes.Bytes.into_str(move b)?
+    } catch {
+        std.Malformed { .. } => fallback.clone()
+    }
+}
+
+fn compile_matcher_opt(pattern: str) -> Option<regex.Matcher> {
+    try {
+        Option.Some(regex.Matcher.compile(pattern, .{})?)
+    } catch {
+        regex.Refused { .. } => Option.None
+    }
+}
+pub fn normalize_css_prop_name(name: str) -> str {
+    let trimmed: view str = name.trim_view()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 4u64)
+    let at: u64 = 0u64
+    let idx: u64 = 0u64
+    let last_dash = false
+    while at < trimmed.len() {
+        let b = trimmed.byte(at)
+        if b >= 65u8 && b <= 90u8 {
+            if idx > 0u64 && !last_dash {
+                out.push_byte(45u8)
+            }
+            out.push_byte(b + 32u8)
+            last_dash = false
+            at += 1u64
+            idx += 1u64
+        } else {
+            let dec = std.text.decode_char(trimmed, at)
+            if b == 45u8 {
+                last_dash = true
+            } else {
+                last_dash = false
+            }
+            let slice: view str = trimmed[at..(at + dec.len)]
+            out.push_str(slice)
+            at += dec.len
+            idx += 1u64
+        }
+    }
+    bytes_into_str_or(move out, trimmed.to_owned())
+}
+
+/// Retain only the 16 allowlisted computed CSS properties, normalized to kebab-case.
+pub fn filter_computed_styles(styles: Map<str, str>) -> Map<str, str> {
+    let filtered: Map<str, str> = Map.new()
+    styles.for_each { key, value =>
+        let norm = normalize_css_prop_name(key)
+        if is_allowed_style_prop(norm) {
+            let clean_val: view str = value.trim_view()
+            if !clean_val.is_empty() {
+                filtered.insert(move norm, clean_val.to_owned())
+            }
+        }
+    }
+    filtered
+}
+
+fn replace_pattern_with_len(input: str, pattern: str, prefix: str, suffix: str, min_len: u64) -> str {
+    let .Some(matcher) = compile_matcher_opt(pattern) else { return input.clone() }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let pos: u64 = 0u64
+    let n = input.len()
+    while pos < n {
+        match regex.find_at(matcher, input, pos) {
+            .None => {
+                let tail: view str = input[pos..n]
+                out.push_str(tail)
+                break
+            }
+            .Some(span) => {
+                if span.lo > pos {
+                    let pre: view str = input[pos..span.lo]
+                    out.push_str(pre)
+                }
+                let match_len = span.hi - span.lo
+                if match_len > min_len {
+                    out.push_str(prefix)
+                    out.push_u64(match_len)
+                    out.push_str(suffix)
+                } else {
+                    let kept: view str = input[span.lo..span.hi]
+                    out.push_str(kept)
+                }
+                pos = if span.hi > pos { span.hi } else { pos + 1u64 }
+            }
+        }
+    }
+    bytes_into_str_or(move out, input.clone())
+}
+
+fn replace_pattern_static(input: str, pattern: str, replacement: str) -> str {
+    let .Some(matcher) = compile_matcher_opt(pattern) else { return input.clone() }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let pos: u64 = 0u64
+    let n = input.len()
+    while pos < n {
+        match regex.find_at(matcher, input, pos) {
+            .None => {
+                let tail: view str = input[pos..n]
+                out.push_str(tail)
+                break
+            }
+            .Some(span) => {
+                if span.lo > pos {
+                    let pre: view str = input[pos..span.lo]
+                    out.push_str(pre)
+                }
+                out.push_str(replacement)
+                pos = if span.hi > pos { span.hi } else { pos + 1u64 }
+            }
+        }
+    }
+    bytes_into_str_or(move out, input.clone())
+}
+
+fn replace_group1_redacted(input: str, pattern: str, suffix: str) -> str {
+    let .Some(matcher) = compile_matcher_opt(pattern) else { return input.clone() }
+    let matches = matcher.captures_all(input)
+    if matches.is_empty() {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let pos: u64 = 0u64
+    let n = input.len()
+    let mi: u64 = 0u64
+    while mi < matches.len() {
+        if matches.get_view(mi) is .Some(caps) {
+            if caps.group(0u64) is .Some(whole) {
+                if whole.0 >= pos {
+                    if whole.0 > pos {
+                        let pre: view str = input[pos..whole.0]
+                        out.push_str(pre)
+                    }
+                    if caps.group(1u64) is .Some(g1) {
+                        let g1_str: view str = input[g1.0..g1.1]
+                        out.push_str(g1_str)
+                    }
+                    out.push_str(suffix)
+                    if caps.group(2u64) is .Some(g2) {
+                        let g2_str: view str = input[g2.0..g2.1]
+                        out.push_str(g2_str)
+                    }
+                    pos = whole.1
+                }
+            }
+        }
+        mi += 1u64
+    }
+    if pos < n {
+        let tail: view str = input[pos..n]
+        out.push_str(tail)
+    }
+    bytes_into_str_or(move out, input.clone())
+}
+
+/// Elide noisy `<script>`, `<svg>`, `<style>`, oversized inline `style`/`d`, and base64 blobs.
+pub fn elide_dom_noise(html: str, elide_scripts: bool) -> str {
+    if html.is_empty() {
+        return ""
+    }
+    let s = if elide_scripts {
+        replace_pattern_with_len(html, "(?is)<script\\b[^>]*>.*?</script>", "<script [elided: ", " chars]/>", 0u64)
+    } else {
+        html.clone()
+    }
+    s = replace_pattern_with_len(s, "(?is)<svg\\b[^>]*>.*?</svg>", "<svg [elided: ", " chars]/>", 48u64)
+    s = replace_pattern_with_len(s, "(?is)<style\\b[^>]*>.*?</style>", "<style [elided: ", " chars]/>", 48u64)
+    s = replace_pattern_with_len(s, "(?is)\\sstyle\\s*=\\s*(?:\"[^\"]{64,}\"|'[^']{64,}')", " style=\"[elided: ", " chars]\"", 0u64)
+    s = replace_pattern_with_len(s, "(?is)\\sd\\s*=\\s*(?:\"[^\"]{64,}\"|'[^']{64,}')", " d=\"[elided: ", " chars]\"", 0u64)
+    s = replace_pattern_with_len(s, "data:[a-zA-Z0-9.+/-]+;base64,[A-Za-z0-9+/=]{256,}", "[base64-data-uri: ", " chars]", 0u64)
+    s = replace_pattern_with_len(s, "[A-Za-z0-9+/]{512,}={0,2}", "[base64: ", " chars]", 0u64)
+    s
+}
+
+/// Redact bearer tokens, API keys, password input values, sensitive kv pairs, PAN cards, and optional emails.
+pub fn redact_dom_text(input: str, redact_emails: bool) -> str {
+    if input.is_empty() {
+        return ""
+    }
+    let lower = std.text.ascii_lower_str(input)
+    let s = input.clone()
+    if lower.contains("<input") && lower.contains("password") && lower.contains("value") {
+        // Password input value after type="password"
+        s = replace_group1_redacted(
+            s,
+            "(?is)(<input\\b[^>]*\\btype\\s*=\\s*[\"']?password[\"']?[^>]*\\bvalue\\s*=\\s*)(?:\"[^\"]*\"|'[^']*'|[^\\s>]+)",
+            "\"[REDACTED]\"",
+        )
+        // Password input value before type="password"
+        s = replace_group1_redacted(
+            s,
+            "(?is)(<input\\b[^>]*\\bvalue\\s*=\\s*)(?:\"[^\"]*\"|'[^']*'|[^\\s>]+)([^>]*\\btype\\s*=\\s*[\"']?password[\"']?)",
+            "\"[REDACTED]\"",
+        )
+    }
+    if lower.contains("value=") || lower.contains("val=") {
+        // AX sensitive field value
+        s = replace_kv_redacted(
+            s,
+            "(?im)^([^\\n]*(?:password|passwd|passcode|pin|cc-number|cc-csc|cc-exp|credit[- ]card|card[- ]number|cvv|cvc|secret|api[- ]key|token)[^\\n]*\\b(?:value|val)=)(\"[^\"]*\"|'[^']*'|\\S+)",
+        )
+    }
+    if s.contains("eyJ") {
+        // JWTs
+        s = replace_pattern_static(s, "\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b", "[REDACTED]")
+    }
+    if lower.contains("bearer ") || lower.contains("basic ") {
+        // Bearer / Basic tokens
+        s = replace_group1_redacted(s, "(?i)\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/-]+=*", " [REDACTED]")
+    }
+    if s.contains(":") || s.contains("=") {
+        if lower.contains("auth") || lower.contains("key") || lower.contains("cookie") {
+            // Auth / API key / Cookie headers
+            s = replace_header_kv_redacted(
+                s,
+                "(?i)\\b(authorization|x-api-key|api[-_]?key|set-cookie|cookie)\\b(\\s*[:=]\\s*)(?:\"[^\"]*\"|'[^']*'|[^\\s,;}\\]]+(?:\\s+[^\\s,;}\\]]+)?)",
+            )
+        }
+        if lower.contains("pass") || lower.contains("pwd") || lower.contains("secret") || lower.contains("token") || lower.contains("cc-") || lower.contains("cvv") || lower.contains("cvc") || lower.contains("card") {
+            // Sensitive key=value pairs
+            s = replace_header_kv_redacted(
+                s,
+                "(?i)\\b(password|passwd|pwd|secret|token|cc-number|cc-csc|cc-exp|cvv|cvc|credit[_-]?card)\\b(\\s*[:=]\\s*)(?:\"[^\"]*\"|'[^']*'|[^\\s,;}\\]]+)",
+            )
+        }
+    }
+    if s.contains("sk-") || s.contains("ghp_") || s.contains("AIza") {
+        // Known API token prefixes
+        s = replace_pattern_static(s, "\\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,})\\b", "[REDACTED]")
+    }
+    if s.len() >= 16u64 {
+        // Credit card PANs
+        s = replace_pattern_static(s, "\\b(?:\\d{4}[- ]?){3}\\d{4}\\b", "[REDACTED]")
+    }
+    if redact_emails && s.contains("@") {
+        s = replace_pattern_static(s, "(?i)\\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}\\b", "[REDACTED_EMAIL]")
+    }
+    s
+}
+
+fn replace_kv_redacted(input: str, pattern: str) -> str {
+    let .Some(matcher) = compile_matcher_opt(pattern) else { return input.clone() }
+    let matches = matcher.captures_all(input)
+    if matches.is_empty() {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let pos: u64 = 0u64
+    let n = input.len()
+    let mi: u64 = 0u64
+    while mi < matches.len() {
+        if matches.get_view(mi) is .Some(caps) {
+            if caps.group(0u64) is .Some(whole) {
+                if whole.0 >= pos {
+                    if whole.0 > pos {
+                        let pre: view str = input[pos..whole.0]
+                        out.push_str(pre)
+                    }
+                    if caps.group(1u64) is .Some(g1) {
+                        let prefix: view str = input[g1.0..g1.1]
+                        out.push_str(prefix)
+                    }
+                    if caps.group(2u64) is .Some(g2) {
+                        let val: view str = input[g2.0..g2.1]
+                        if val.starts_with("\"") {
+                            out.push_str("\"[REDACTED]\"")
+                        } else if val.starts_with("'") {
+                            out.push_str("'[REDACTED]'")
+                        } else {
+                            out.push_str("[REDACTED]")
+                        }
+                    } else {
+                        out.push_str("[REDACTED]")
+                    }
+                    pos = whole.1
+                }
+            }
+        }
+        mi += 1u64
+    }
+    if pos < n {
+        let tail: view str = input[pos..n]
+        out.push_str(tail)
+    }
+    bytes_into_str_or(move out, input.clone())
+}
+
+fn replace_header_kv_redacted(input: str, pattern: str) -> str {
+    let .Some(matcher) = compile_matcher_opt(pattern) else { return input.clone() }
+    let matches = matcher.captures_all(input)
+    if matches.is_empty() {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let pos: u64 = 0u64
+    let n = input.len()
+    let mi: u64 = 0u64
+    while mi < matches.len() {
+        if matches.get_view(mi) is .Some(caps) {
+            if caps.group(0u64) is .Some(whole) {
+                if whole.0 >= pos {
+                    if whole.0 > pos {
+                        let pre: view str = input[pos..whole.0]
+                        out.push_str(pre)
+                    }
+                    let val_start = whole.0
+                    if caps.group(1u64) is .Some(g1) {
+                        let key: view str = input[g1.0..g1.1]
+                        out.push_str(key)
+                        val_start = g1.1
+                    }
+                    if caps.group(2u64) is .Some(g2) {
+                        let sep: view str = input[g2.0..g2.1]
+                        out.push_str(sep)
+                        val_start = g2.1
+                    }
+                    let val_part: view str = if val_start < whole.1 { input[val_start..whole.1] } else { "" }
+                    if val_part.starts_with("\"") {
+                        out.push_str("\"[REDACTED]\"")
+                    } else if val_part.starts_with("'") {
+                        out.push_str("'[REDACTED]'")
+                    } else {
+                        out.push_str("[REDACTED]")
+                    }
+                    pos = whole.1
+                }
+            }
+        }
+        mi += 1u64
+    }
+    if pos < n {
+        let tail: view str = input[pos..n]
+        out.push_str(tail)
+    }
+    bytes_into_str_or(move out, input.clone())
+}
+
+fn redact_attributes(attrs: Map<str, str>, redact_emails: bool) -> Map<str, str> {
+    let is_password_input = false
+    attrs.for_each { k, v =>
+        if std.text.eq_ignore_ascii_case(k, "type") && std.text.eq_ignore_ascii_case(v.trim_view(), "password") {
+            is_password_input = true
+        }
+    }
+    let out: Map<str, str> = Map.new()
+    attrs.for_each { k, v =>
+        if is_sensitive_attr(k) || (is_password_input && std.text.eq_ignore_ascii_case(k, "value")) {
+            out.insert(k.clone(), "[REDACTED]")
+        } else {
+            out.insert(k.clone(), redact_dom_text(v, redact_emails))
+        }
+    }
+    out
+}
+
+/// Truncate `text` to at most `max_bytes` using valid UTF-8 boundaries, keeping a head slice,
+/// an optional marker (e.g. `<<ccr:HASH>>`), and a tail slice.
+pub fn truncate_utf8_head_tail(
+    text: str,
+    max_bytes: u64,
+    head_ratio: f64,
+    marker: Option<str>,
+) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let sep = match marker {
+        .Some(m) => "\n...\n${m}\n...\n"
+        .None => "\n...\n"
+    }
+    if max_bytes <= sep.len() {
+        let end = text.floor_char_boundary(max_bytes)
+        let s: view str = text[0u64..end]
+        return s.to_owned()
+    }
+    let budget = max_bytes - sep.len()
+    let ratio = if head_ratio < 0.0 {
+        0.0
+    } else if head_ratio > 1.0 {
+        1.0
+    } else {
+        head_ratio
+    }
+    let head_budget = (budget.to_f64() * ratio).to_u64()
+    let tail_budget = if budget > head_budget { budget - head_budget } else { 0u64 }
+
+    let head_end = text.floor_char_boundary(head_budget)
+    let raw_tail_start = if text.len() > tail_budget { text.len() - tail_budget } else { 0u64 }
+    let tail_start = raw_tail_start
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1u64
+    }
+    if tail_start < head_end {
+        tail_start = head_end
+    }
+
+    let out = std.bytes.Bytes.with_capacity(max_bytes)
+    let head: view str = text[0u64..head_end]
+    let tail: view str = text[tail_start..text.len()]
+    out.push_str(head)
+    out.push_str(sep)
+    out.push_str(tail)
+    bytes_into_str_or(move out, text.clone())
+}
+
+/// Normalize a raw `DomGrabInput` without CCR spilling (100% pure).
+pub fn normalize_dom_grab(input: DomGrabInput, config: DomGrabConfig) -> NormalizedDomGrab {
+    normalize_dom_grab_inner(input, config, .None)
+}
+
+/// Normalize a raw `DomGrabInput`, spilling redacted overflow via `kite_ctx.core.CcrSink`.
+pub fn normalize_dom_grab_ccr(
+    input: DomGrabInput,
+    config: DomGrabConfig,
+) -> NormalizedDomGrab needs { kite_ctx.core.CcrSink } {
+    let max_bytes = if config.max_html_bytes > 128u64 { config.max_html_bytes } else { 128u64 }
+    let elided = elide_dom_noise(input.outer_html, config.elide_scripts)
+    let cleaned = redact_dom_text(elided, config.redact_emails)
+    let spilled_hash: Option<str> = .None
+    if cleaned.len() > max_bytes {
+        let preview = truncate_utf8_head_tail(cleaned, max_bytes, 0.65, .None)
+        let label = "dom:${input.tag}"
+        spilled_hash = try {
+            Option.Some(kite_ctx.core.CcrSink.put(cleaned, preview, "dom_grab", label)?)
+        } catch {
+            _ => Option.None
+        }
+    }
+    normalize_dom_grab_inner(input, config, spilled_hash)
+}
+
+fn normalize_dom_grab_inner(
+    input: DomGrabInput,
+    config: DomGrabConfig,
+    ccr_hash: Option<str>,
+) -> NormalizedDomGrab {
+    let max_bytes = if config.max_html_bytes > 128u64 { config.max_html_bytes } else { 128u64 }
+    let computed_styles = filter_computed_styles(input.computed_styles)
+    let attributes = redact_attributes(input.attributes, config.redact_emails)
+    let aria_name: Option<str> = match input.aria_name {
+        .Some(s) => Option.Some(redact_dom_text(s, config.redact_emails))
+        .None => Option.None
+    }
+    let text_preview: Option<str> = match input.text_preview {
+        .Some(s) => Option.Some(redact_dom_text(s, config.redact_emails))
+        .None => Option.None
+    }
+
+    let raw_bytes = input.outer_html.len()
+    let raw_tokens = kite_ctx.core.estimate_tokens(input.outer_html)
+
+    let elided = elide_dom_noise(input.outer_html, config.elide_scripts)
+    let cleaned = redact_dom_text(elided, config.redact_emails)
+
+    let outer_html = ""
+    let truncated = false
+    let summary = ""
+    let final_hash: Option<str> = .None
+
+    if cleaned.len() <= max_bytes {
+        let cleaned_len = cleaned.len()
+        outer_html = move cleaned
+        truncated = false
+        final_hash = .None
+        summary = "dom_grab <${input.tag}> inline (${cleaned_len} / ${raw_bytes} raw bytes, ${computed_styles.len()} styles kept)"
+    } else {
+        truncated = true
+        final_hash = ccr_hash.clone()
+        let capped = match final_hash {
+            .Some(h) => {
+                let marker = "<<ccr:${h}>>"
+                truncate_utf8_head_tail(cleaned, max_bytes, 0.65, .Some(marker))
+            }
+            .None => truncate_utf8_head_tail(cleaned, max_bytes, 0.65, .None)
+        }
+        let capped_len = capped.len()
+        let styles_len = computed_styles.len()
+        summary = match final_hash {
+            .Some(h) => "dom_grab <${input.tag}> capped at ${capped_len}/${raw_bytes} bytes (spilled <<ccr:${h}>>, ${styles_len} styles kept)"
+            .None => "dom_grab <${input.tag}> capped at ${capped_len}/${raw_bytes} bytes (no CCR store, ${styles_len} styles kept)"
+        }
+        outer_html = move capped
+    }
+
+    let inline_bytes = outer_html.len()
+    let normalized_tokens = kite_ctx.core.estimate_tokens(outer_html)
+
+    NormalizedDomGrab {
+        tag: input.tag.clone()
+        selector: input.selector.clone()
+        aria_name: aria_name
+        text_preview: text_preview
+        outer_html: outer_html
+        computed_styles: computed_styles
+        attributes: attributes
+        ancestor_path: input.ancestor_path.clone()
+        source_location: input.source_location.clone()
+        raw_tokens: raw_tokens
+        normalized_tokens: normalized_tokens
+        spill: DomGrabSpill {
+            ccr_hash: final_hash.clone()
+            raw_bytes: raw_bytes
+            inline_bytes: inline_bytes
+            truncated: truncated
+            summary: summary
+        }
+    }
+}

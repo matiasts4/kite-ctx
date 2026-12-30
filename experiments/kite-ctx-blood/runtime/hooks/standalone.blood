@@ -1,0 +1,657 @@
+namespace kite_ctx.runtime.hooks
+
+// Port of `kite-ctx/src/standalone.rs` to Blood v0.0.28.
+// Self-contained on `kite_ctx.core` + sibling `hooks.blood` + `std`.
+
+pub const STANDALONE_VERSION: str = "0.1.0"
+pub const CORE_MCP_SCHEMA_TOKENS_EST: u64 = 620u64
+
+/// Invocation style determined from the active binary name.
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub enum CliBinaryMode {
+    KiteSubcommand
+    StandaloneBinary
+}
+
+/// Preferred lowest-overhead integration tier for a coding-agent host.
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub enum HostDeliveryTier {
+    NativePlugin
+    LifecycleHooks
+    CompactMcpFallback
+}
+
+pub fn HostDeliveryTier.as_str(tier: HostDeliveryTier) -> str {
+    match tier {
+        .NativePlugin => "native_plugin"
+        .LifecycleHooks => "lifecycle_hooks"
+        .CompactMcpFallback => "compact_mcp_fallback"
+    }
+}
+
+pub fn HostDeliveryTier.label(tier: HostDeliveryTier) -> str {
+    match tier {
+        .NativePlugin => "Tier 1 · Native Plugin + Hooks"
+        .LifecycleHooks => "Tier 2 · Lifecycle Hooks + Rule"
+        .CompactMcpFallback => "Tier 3 · Compact MCP Fallback"
+    }
+}
+
+/// Setup mode controlling which integration layers `kite-ctx setup` wires.
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub enum StandaloneSetupMode {
+    Optimal
+    Hooks
+    Mcp
+    Full
+}
+
+pub fn StandaloneSetupMode.parse(raw: str) -> StandaloneSetupMode fails { kite_ctx.core.CtxError } {
+    let key = std.text.ascii_lower_str(raw.trim())
+    match key {
+        "optimal" | "auto" => .Optimal
+        "hooks" | "plugin" => .Hooks
+        "mcp" => .Mcp
+        "full" | "all" => .Full
+        other => fail kite_ctx.core.CtxError.InvalidInput {
+            message: "unknown setup mode '${other}' (expected optimal|hooks|mcp|full)"
+        }
+    }
+}
+
+/// Declarative per-host delivery capability profile.
+@derive(Eq, Show, std.Json)
+pub struct HostDeliveryProfile {
+    pub host: str
+    pub display_name: str
+    pub installed: bool
+    pub hooks_installed: bool
+    pub mcp_installed: bool
+    pub optimal_tier: HostDeliveryTier
+    pub primary_mechanism: str
+    pub optional_batch_mcp: str
+    pub estimated_turn0_tokens_optimal: u64
+    pub estimated_turn0_tokens_with_core_mcp: u64
+    pub rationale: str
+}
+
+/// Result returned when exporting a native plugin bundle to disk.
+@derive(Eq, Show, std.Json)
+pub struct PluginExportReport {
+    pub host: str
+    pub output_dir: str
+    pub binary: str
+    pub includes_mcp: bool
+    pub files: Vec<str>
+}
+
+// ============================================================================
+// Binary mode & command prefix helpers
+// ============================================================================
+
+priv fn path_basename_lower(raw: str) -> str {
+    let trimmed = trim_quotes_str(raw.trim())
+    let n = trimmed.len()
+    let end = n
+    while end > 0u64 {
+        let seg_start = end
+        while seg_start > 0u64 {
+            let b = trimmed.byte(seg_start - 1u64)
+            if b == '/' || b == '\\' {
+                break
+            }
+            seg_start -= 1u64
+        }
+        if seg_start < end {
+            let v: view str = trimmed[seg_start..end]
+            return std.text.ascii_lower_str(v.to_owned())
+        }
+        end -= 1u64
+    }
+    std.text.ascii_lower_str(trimmed)
+}
+
+/// Detect whether `bin` refers to the standalone `kite-ctx` executable or the `kite` companion CLI.
+pub fn detect_binary_mode(bin: str) -> CliBinaryMode {
+    let base = path_basename_lower(bin)
+    match base {
+        "kite-ctx" | "kite-ctx.exe" | "kite-ctx.cmd" => .StandaloneBinary
+        _ => .KiteSubcommand
+    }
+}
+
+/// True when `bin` points to a standalone `kite-ctx` executable.
+pub fn is_standalone_ctx_bin(bin: str) -> bool {
+    detect_binary_mode(bin) == .StandaloneBinary
+}
+
+/// True when `raw_cmd` invokes either `kite` or standalone `kite-ctx`.
+pub fn is_kite_or_ctx_binary_name(raw_cmd: str) -> bool {
+    let base = path_basename_lower(raw_cmd)
+    match base {
+        "kite" | "kite.exe" | "kite.cmd" | "kite-code" | "kite-code.exe"
+        | "kite-ctx" | "kite-ctx.exe" | "kite-ctx.cmd" => true
+        _ => false
+    }
+}
+
+/// True when a raw hook config string already contains Kite or standalone `kite-ctx` hooks.
+pub fn raw_contains_kite_ctx_hook(raw: str) -> bool {
+    raw.contains("kite ctx hook-")
+        || raw.contains("kite ctx session-start")
+        || raw.contains("kite-ctx hook-")
+        || raw.contains("kite-ctx session-start")
+        || raw.contains("kite-harness")
+        || raw.contains("\"kite-ctx\"")
+}
+
+/// Format subcommand arguments following `bin` (`ctx <sub_args>` for `kite`, `<sub_args>` for `kite-ctx`).
+pub fn format_ctx_sub_args(bin: str, sub_args: str) -> str {
+    let trimmed = sub_args.trim()
+    let clean = if trimmed.starts_with("ctx ") {
+        let v: view str = trimmed[4u64..trimmed.len()]
+        v.to_owned()
+    } else {
+        trimmed
+    }
+    match detect_binary_mode(bin) {
+        .StandaloneBinary => clean
+        .KiteSubcommand => "ctx $clean"
+    }
+}
+
+/// Build an argv vector for `bin` invoking a `ctx` subcommand (`["ctx", ...]` vs `[...]`).
+pub fn format_ctx_argv(bin: str, tail: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if !is_standalone_ctx_bin(bin) {
+        out.push("ctx")
+    }
+    for arg in tail {
+        out.push(arg.clone())
+    }
+    out
+}
+
+/// Format a fail-open shell hook command for either `kite` or standalone `kite-ctx`.
+pub fn format_standalone_hook_cmd(bin: str, sub_args: str, fallback_json: Option<str>) -> str {
+    let effective_bin = if bin.trim().is_empty() { "kite-ctx" } else { bin.trim() }
+    let effective_sub = format_ctx_sub_args(effective_bin, sub_args)
+    if effective_bin == "kite" || effective_bin == "kite-ctx" {
+        return format_fail_open_hook_command("$effective_bin $effective_sub", fallback_json)
+    }
+    match fallback_json {
+        .Some(fb) => "if exist \"$effective_bin\" (\"$effective_bin\" $effective_sub || echo $fb) else (echo $fb)"
+        .None => "if exist \"$effective_bin\" (\"$effective_bin\" $effective_sub || exit /b 0) else (exit /b 0)"
+    }
+}
+
+/// Rewrite a shell command for either `kite ctx exec -- ...` or standalone `kite-ctx exec -- ...`.
+pub fn rewrite_hook_command_for_bin(command: str, bin: str) -> Option<str> {
+    let .Some(rewritten) = rewrite_hook_command(command) else {
+        return .None
+    }
+    if !is_standalone_ctx_bin(bin) {
+        return .Some(rewritten)
+    }
+    let clean_bin = if bin.trim().is_empty() { "kite-ctx" } else { bin.trim() }
+    .Some(rewritten.replace("kite ctx exec -- ", "$clean_bin exec -- "))
+}
+
+/// Evaluate a host hook input and rewrite emitted `kite ctx exec -- ` invocations to `<bin> exec -- `
+/// when running as the standalone `kite-ctx` binary.
+pub fn evaluate_hook_input_for_bin(
+    agent_hint: Option<AgentTarget>,
+    stdin_json: str,
+    command_override: Option<str>,
+    bin: str,
+) -> Option<str> needs { std.sys.Env } {
+    let .Some(raw) = evaluate_hook_input(agent_hint, stdin_json, command_override) else {
+        return .None
+    }
+    if !is_standalone_ctx_bin(bin) {
+        return .Some(raw)
+    }
+    let clean_bin = if bin.trim().is_empty() { "kite-ctx" } else { bin.trim() }
+    let escaped = json_escape_inner(clean_bin)
+    .Some(raw.replace("kite ctx exec -- ", "$escaped exec -- "))
+}
+
+priv fn json_escape_inner(s: str) -> str {
+    let encoded = j_str(s).encode()
+    if encoded.len() >= 2u64 {
+        let v: view str = encoded[1u64..encoded.len() - 1u64]
+        return v.to_owned()
+    }
+    s.clone()
+}
+
+// ============================================================================
+// Rule, skill, plugin, and MCP entry renderers
+// ============================================================================
+
+/// Compact standalone routing rule (~230 tokens) using `kite-ctx` CLI commands.
+pub fn render_standalone_ctx_rule(bin: str, include_mcp_hint: bool) -> str {
+    let cmd = if is_standalone_ctx_bin(bin) {
+        if bin.trim().is_empty() { "kite-ctx" } else { bin.trim() }
+    } else {
+        "kite ctx"
+    }
+    let batch_hint = if include_mcp_hint {
+        "- **Batch multi-op work (`1/N` turns)**: use `ctx_batch_search` (`>=2` queries), `ctx_outline` / `ctx_read_slices` (files `>800` lines or `>=3` files), and `ctx_run_checks` (`>=2` lint/test commands) — or `$cmd tool <search|outline|slice|check>` in shell."
+    } else {
+        "- **Batch multi-op work (`1/N` turns)**: for `>=2` searches, large-file outlines, or multi-check runs, invoke `$cmd tool <search|outline|slice|check>` to avoid redundant turns."
+    }
+    "## Kite Context Engine (`$cmd`) — Token & Cache Hygiene\n\n- **Native small reads first**: Keep 1-2 small files (`<=800` lines) on built-in file reads; avoid shelling out for trivial reads.\n$batch_hint\n- **Lossless CCR retrieval**: When command output ends with `<<ccr:HASH>>`, inspect only what you need via `$cmd retrieve <hash> --search <term>` or `--lines N-M`.\n- **Session snapshot & cache stability**: Read the `SessionStart` workspace snapshot before running `ls` or `git status`. Avoid mid-session model switching.\n- **Diagnostics**: Audit live savings and cache health with `$cmd stats`, `$cmd doctor`, `$cmd benchmark`, and `$cmd bench-replay`."
+}
+
+/// Render a standalone Cursor `.mdc` rule file for `kite-ctx`.
+pub fn render_cursor_standalone_rule(bin: str, include_mcp_hint: bool) -> str {
+    let body = render_standalone_ctx_rule(bin, include_mcp_hint)
+    "---\ndescription: Kite Context Engine token optimization, lossless CCR retrieval, and prompt cache hygiene.\nalwaysApply: true\n---\n\n$body\n"
+}
+
+/// Build a compact `SKILL.md` for native plugin bundles (Claude Code / Antigravity).
+pub fn render_standalone_skill_md(bin: str, include_mcp_hint: bool) -> str {
+    let body = render_standalone_ctx_rule(bin, include_mcp_hint)
+    "---\nname: kite-ctx\ndescription: \"Optimize context windows, compress noisy shell and MCP outputs with lossless CCR retrieval, deduplicate file reads, and protect KV prompt caches using kite-ctx.\"\n---\n\n$body\n"
+}
+
+/// Render a standalone OpenCode `.ts` plugin invoking `bin` (`kite-ctx` or `kite`).
+pub fn render_opencode_standalone_plugin(bin: str) -> str {
+    let clean_bin = if bin.trim().is_empty() { "kite-ctx" } else { bin.trim() }
+    let escaped_bin = j_str(clean_bin).encode()
+    let prefix = if is_standalone_ctx_bin(clean_bin) { "" } else { "\"ctx\", " }
+    "// kite-ctx OpenCode plugin — fail-open lifecycle hooks (SessionStart, PreToolUse, PostToolUse, PreCompact, Stop, SessionEnd).\nimport { execFileSync } from \"node:child_process\";\n\nconst KITE_CTX_BIN = $escaped_bin;\n\nfunction runCtxHook(args: string[], stdinPayload?: string): Record<string, unknown> | null {\n  try {\n    const out = execFileSync(KITE_CTX_BIN, args, {\n      input: stdinPayload,\n      encoding: \"utf8\",\n      timeout: 4000,\n      stdio: [stdinPayload !== undefined ? \"pipe\" : \"ignore\", \"pipe\", \"ignore\"],\n      windowsHide: true,\n    });\n    const trimmed = out.trim();\n    return trimmed ? (JSON.parse(trimmed) as Record<string, unknown>) : {};\n  } catch {\n    return null;\n  }\n}\n\nexport default {\n  id: \"kite-ctx\",\n  name: \"Kite Context Engine\",\n  async server() {\n    return {\n      \"session.created\": async (input: any) => {\n        runCtxHook([${prefix}\"session-start\"], JSON.stringify({ session_id: input?.sessionID ?? input?.session_id ?? \"\", cwd: input?.cwd ?? process.cwd() }));\n      },\n      \"tool.execute.before\": async (input: any, output: any) => {\n        const tool = String(input?.tool ?? input?.name ?? \"\").toLowerCase();\n        if (tool !== \"bash\" && tool !== \"shell\") return;\n        const args = output?.args ?? input?.args;\n        if (!args || typeof args.command !== \"string\") return;\n        const parsed = runCtxHook([${prefix}\"hook-rewrite\", \"--agent\", \"opencode\", \"--command\", args.command]);\n        if (parsed && typeof parsed.command === \"string\" && parsed.command.trim() && parsed.command !== args.command) {\n          args.command = parsed.command;\n        }\n      },\n      \"tool.execute.after\": async (input: any, output: any) => {\n        const payload = JSON.stringify({\n          session_id: input?.sessionID ?? input?.sessionId ?? input?.session_id ?? \"\",\n          tool_name: input?.tool ?? input?.name ?? \"\",\n          tool_input: input?.args ?? {},\n          tool_response: output?.output ?? output?.text ?? \"\",\n          is_error: Boolean(output?.isError ?? output?.is_error),\n        });\n        const parsed = runCtxHook([${prefix}\"hook-event\", \"--agent\", \"opencode\", \"--event\", \"PostToolUse\"], payload);\n        const msg = parsed?.additionalContext ?? parsed?.systemMessage;\n        if (typeof msg === \"string\" && msg.trim() && typeof output?.output === \"string\") {\n          output.output = `$${output.output}\\n\\n$${msg}`;\n        }\n      },\n      \"session.compacting\": async (input: any) => {\n        runCtxHook([${prefix}\"hook-event\", \"--agent\", \"opencode\", \"--event\", \"PreCompact\"], JSON.stringify({ session_id: input?.sessionID ?? input?.session_id ?? \"\", cwd: input?.cwd ?? process.cwd() }));\n      },\n      \"session.idle\": async (input: any) => {\n        runCtxHook([${prefix}\"hook-event\", \"--agent\", \"opencode\", \"--event\", \"Stop\"], JSON.stringify({ session_id: input?.sessionID ?? input?.session_id ?? \"\", cwd: input?.cwd ?? process.cwd() }));\n      },\n      \"session.deleted\": async (input: any) => {\n        runCtxHook([${prefix}\"hook-event\", \"--agent\", \"opencode\", \"--event\", \"SessionEnd\"], JSON.stringify({ session_id: input?.sessionID ?? input?.session_id ?? \"\", cwd: input?.cwd ?? process.cwd() }));\n      },\n    };\n  },\n};\n"
+}
+
+/// Build a standard JSON MCP entry for `kite-ctx mcp`.
+pub fn build_ctx_mcp_json_entry(bin: str, toolset: str) -> std.json.Value {
+    let clean_bin = if bin.trim().is_empty() { "kite-ctx" } else { bin.trim() }
+    let args = format_ctx_argv(clean_bin, ["mcp", "--tools", toolset.clone()])
+    let items: Vec<std.json.Value> = []
+    for a in args {
+        items.push(j_str(a))
+    }
+    j_obj(["command", "args"], [j_str(clean_bin), j_list(items)])
+}
+
+/// Build an OpenCode local MCP entry for `kite-ctx mcp`.
+pub fn build_opencode_ctx_mcp_entry(bin: str, toolset: str) -> std.json.Value {
+    let clean_bin = if bin.trim().is_empty() { "kite-ctx" } else { bin.trim() }
+    let cmd: Vec<std.json.Value> = [j_str(clean_bin)]
+    let args = format_ctx_argv(clean_bin, ["mcp", "--tools", toolset.clone()])
+    for a in args {
+        cmd.push(j_str(a))
+    }
+    j_obj(
+        ["type", "command", "enabled"],
+        [j_str("local"), j_list(cmd), std.json.Value.Bool { value: true }],
+    )
+}
+
+// ============================================================================
+// Host-optimal delivery matrix
+// ============================================================================
+
+/// Return the optimal delivery tier for a supported host name.
+pub fn optimal_tier_for_host(host: str) -> HostDeliveryTier {
+    let key = std.text.ascii_lower_str(host.trim())
+    match key {
+        "claude" | "opencode" | "antigravity" => .NativePlugin
+        "cursor" | "codex" | "gemini" | "copilot" | "grok" => .LifecycleHooks
+        _ => .CompactMcpFallback
+    }
+}
+
+priv fn host_display_name_local(host: str) -> str {
+    match host {
+        "antigravity" => "Antigravity"
+        "claude" => "Claude Code"
+        "opencode" => "OpenCode"
+        "cursor" => "Cursor"
+        "codex" => "Codex"
+        "gemini" => "Gemini CLI"
+        "copilot" => "Copilot CLI"
+        "grok" => "Grok"
+        other => other.clone()
+    }
+}
+
+priv fn host_installed_local(host: str, home: str) -> bool needs { std.sys.Fs } {
+    match host {
+        "antigravity" => {
+            let g = std.path.join(home, ".gemini")
+            fs_exists_safe(std.path.join(g, "config"))
+                || fs_exists_safe(std.path.join(g, "antigravity"))
+                || fs_exists_safe(std.path.join(g, "antigravity-cli"))
+        }
+        "claude" => fs_exists_safe(std.path.join(home, ".claude")) || fs_exists_safe(std.path.join(home, ".claude.json"))
+        "opencode" => fs_exists_safe(std.path.join(std.path.join(home, ".config"), "opencode"))
+        "cursor" => fs_exists_safe(std.path.join(home, ".cursor"))
+        "codex" => fs_exists_safe(std.path.join(home, ".codex"))
+        "gemini" => {
+            let g = std.path.join(home, ".gemini")
+            fs_exists_safe(std.path.join(g, "settings.json"))
+                || fs_exists_safe(std.path.join(g, "GEMINI.md"))
+                || fs_exists_safe(std.path.join(g, "skills"))
+        }
+        "copilot" => fs_exists_safe(std.path.join(home, ".copilot"))
+        "grok" => fs_exists_safe(std.path.join(home, ".grok"))
+        _ => false
+    }
+}
+
+priv fn host_hooks_path_local(host: str, home: str) -> str {
+    match host {
+        "antigravity" => std.path.join(std.path.join(std.path.join(std.path.join(home, ".gemini"), "config"), "plugins"), "kite-harness/hooks.json")
+        "claude" => std.path.join(std.path.join(home, ".claude"), "settings.json")
+        "opencode" => std.path.join(std.path.join(std.path.join(home, ".config"), "opencode"), "plugins/kite-harness.ts")
+        "cursor" => std.path.join(std.path.join(home, ".cursor"), "hooks.json")
+        "codex" => std.path.join(std.path.join(home, ".codex"), "hooks.json")
+        "gemini" => std.path.join(std.path.join(home, ".gemini"), "settings.json")
+        "copilot" => std.path.join(std.path.join(home, ".copilot"), "hooks.json")
+        "grok" => std.path.join(std.path.join(home, ".grok"), "settings.json")
+        _ => ""
+    }
+}
+
+priv fn host_mcp_path_local(host: str, home: str) -> str {
+    match host {
+        "antigravity" => std.path.join(std.path.join(std.path.join(home, ".gemini"), "config"), "mcp_config.json")
+        "claude" => std.path.join(home, ".claude.json")
+        "opencode" => std.path.join(std.path.join(std.path.join(home, ".config"), "opencode"), "opencode.json")
+        "cursor" => std.path.join(std.path.join(home, ".cursor"), "mcp.json")
+        "codex" => std.path.join(std.path.join(home, ".codex"), "config.toml")
+        "gemini" => std.path.join(std.path.join(home, ".gemini"), "settings.json")
+        "copilot" => std.path.join(std.path.join(home, ".copilot"), "mcp-config.json")
+        "grok" => std.path.join(std.path.join(home, ".grok"), "settings.json")
+        _ => ""
+    }
+}
+
+priv fn host_has_hooks_local(host: str, home: str) -> bool needs { std.sys.Fs } {
+    let p = host_hooks_path_local(host, home)
+    if p.is_empty() {
+        return false
+    }
+    match fs_read_text_opt(p) {
+        .Some(raw) => raw_contains_kite_ctx_hook(raw)
+        .None => false
+    }
+}
+
+/// Check whether `kite-ctx` MCP server is configured for `host` under `home`.
+pub fn host_has_kite_ctx_mcp(host: str, home: str) -> bool needs { std.sys.Fs } {
+    let key = std.text.ascii_lower_str(host.trim())
+    let p = host_mcp_path_local(key, home)
+    if p.is_empty() {
+        return false
+    }
+    let .Some(raw) = fs_read_text_opt(p) else {
+        return false
+    }
+    if key == "codex" {
+        let lines = raw.lines()
+        for line in lines {
+            let t = line.trim()
+            if t == "[mcp_servers.kite-ctx]" || t == "[mcp_servers.\"kite-ctx\"]" || t == "[mcp_servers.'kite-ctx']" {
+                return true
+            }
+        }
+        return false
+    }
+    raw.contains("\"kite-ctx\"")
+}
+
+/// Build the complete Host-Optimal Delivery Matrix (all 8 known hosts + Generic MCP fallback).
+pub fn build_host_delivery_matrix(home: str, bin: str) -> Vec<HostDeliveryProfile> needs { std.sys.Fs } {
+    let optimal_rule_tokens = kite_ctx.core.estimate_tokens(render_standalone_ctx_rule(bin, false))
+    let with_mcp_rule_tokens = kite_ctx.core.estimate_tokens(render_standalone_ctx_rule(bin, true))
+    let mcp_core_tokens = CORE_MCP_SCHEMA_TOKENS_EST
+    let mcp_sub = format_ctx_sub_args(bin, "mcp")
+
+    let hosts: [str] = ["antigravity", "claude", "opencode", "cursor", "codex", "gemini", "copilot", "grok"]
+    let profiles: Vec<HostDeliveryProfile> = []
+
+    for host in hosts {
+        let tier = optimal_tier_for_host(host)
+        let primary = match host {
+            "claude" => "Claude Code Plugin (.claude-plugin/ + hooks.json + SKILL.md) or settings.json hooks"
+            "opencode" => "Native TypeScript Plugin (~/.config/opencode/plugins/kite-ctx.ts)"
+            "antigravity" => "Native Plugin Directory (~/.gemini/config/plugins/kite-ctx/ + rules)"
+            "cursor" => "Native hooks.json + .cursor/rules/kite-ctx.mdc"
+            "codex" => "Native ~/.codex/hooks.json + ~/.codex/AGENTS.md"
+            "gemini" => "Native ~/.gemini/settings.json hooks + GEMINI.md"
+            "copilot" => "Native ~/.copilot/hooks.json + instructions/kite-ctx.md"
+            _ => "Native ~/.grok/settings.json hooks + GROK.md"
+        }
+        let rationale = match host {
+            "claude" => "Zero mandatory MCP schema tax; native PreToolUse/PostToolUse/SessionStart/Stop hooks intercept shell & loops directly."
+            "opencode" => "In-process JS plugin hooks tool.execute.before/after and session lifecycle with minimal overhead."
+            "antigravity" => "Plugin manifest bundles hooks.json, always_on rules, and SKILL.md without extra MCP schema overhead."
+            "cursor" => "Direct preToolUse/postToolUse/stop hooks avoid MCP overhead; opt-in core MCP adds 1/N batch tools."
+            "codex" => "Fail-open lifecycle hooks compress commands and track loop envelopes; opt-in config.toml MCP adds batch tools."
+            "gemini" => "BeforeTool/AfterTool/SessionStart/PreCompress hooks run natively with zero MCP schema bloat."
+            "copilot" => "Lifecycle hooks compress shell outputs and protect loops; opt-in mcp-config.json adds batch tools."
+            _ => "Direct PreToolUse/PostToolUse/SessionStart hooks keep Turn-0 context lean."
+        }
+        profiles.push(HostDeliveryProfile {
+            host: host.clone()
+            display_name: host_display_name_local(host)
+            installed: host_installed_local(host, home)
+            hooks_installed: host_has_hooks_local(host, home)
+            mcp_installed: host_has_kite_ctx_mcp(host, home)
+            optimal_tier: tier
+            primary_mechanism: primary
+            optional_batch_mcp: "$bin $mcp_sub --tools core (~${mcp_core_tokens} schema tokens)"
+            estimated_turn0_tokens_optimal: optimal_rule_tokens
+            estimated_turn0_tokens_with_core_mcp: with_mcp_rule_tokens + mcp_core_tokens
+            rationale: rationale
+        })
+    }
+
+    profiles.push(HostDeliveryProfile {
+        host: "generic-mcp"
+        display_name: "Any MCP Host (Zed, Windsurf, Cline, Roo, VS Code)"
+        installed: false
+        hooks_installed: false
+        mcp_installed: false
+        optimal_tier: .CompactMcpFallback
+        primary_mechanism: "Compact stdio MCP server (`$bin $mcp_sub --tools core`) + `mcp-proxy` wrapper"
+        optional_batch_mcp: "$bin $mcp_sub --tools full"
+        estimated_turn0_tokens_optimal: mcp_core_tokens
+        estimated_turn0_tokens_with_core_mcp: mcp_core_tokens
+        rationale: "Fallback when a host has no native plugin or hook API; core toolset keeps schema tax minimal and auto-prunes unused tools."
+    })
+
+    profiles
+}
+
+// ============================================================================
+// Native plugin bundle exporter
+// ============================================================================
+
+priv fn make_plugin_hook_cmd(bin: str, sub_args: str, fallback: Option<str>) -> std.json.Value {
+    j_obj(
+        ["type", "timeout", "command"],
+        [
+            j_str("command"),
+            std.json.Value.Number { value: std.json.Number { text: "5" } },
+            j_str(format_standalone_hook_cmd(bin, sub_args, fallback)),
+        ],
+    )
+}
+
+priv fn wrap_claude_plugin_hook(clean_bin: str, matcher: str, sub: str, fb: Option<str>) -> std.json.Value {
+    j_list([j_obj(["matcher", "hooks"], [j_str(matcher), j_list([make_plugin_hook_cmd(clean_bin, sub, fb)])])])
+}
+
+/// Export a clean, ready-to-install native plugin directory for Claude Code, OpenCode, or Antigravity.
+pub fn export_native_plugin(
+    host: str,
+    out_dir: str,
+    bin: str,
+    include_mcp: bool,
+    toolset: str,
+) -> PluginExportReport needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let key = std.text.ascii_lower_str(host.trim())
+    let clean_bin = if bin.trim().is_empty() { "kite-ctx" } else { bin.trim() }
+    try {
+        std.sys.Fs.make_dir_all(out_dir)?
+    } catch {
+        e => fail kite_ctx.core.CtxError.Io { message: "failed to create output dir '$out_dir': ${e.kind}" }
+    }
+    let written: Vec<str> = []
+
+    match key {
+        "claude" => {
+            let meta_dir = std.path.join(out_dir, ".claude-plugin")
+            let hooks_dir = std.path.join(out_dir, "hooks")
+            let skill_dir = std.path.join(std.path.join(out_dir, "skills"), "kite-ctx")
+
+            let plugin_json = j_obj(
+                ["name", "version", "description", "author", "license", "keywords"],
+                [
+                    j_str("kite-ctx"),
+                    j_str(STANDALONE_VERSION),
+                    j_str("Zero-ML Rust + SQLite context optimization engine: shell/MCP compression with lossless CCR retrieval, 1/N batch tools, env facts, and failure-loop guard."),
+                    j_obj(["name"], [j_str("Kite Code Authors")]),
+                    j_str("Apache-2.0"),
+                    j_list([j_str("context"), j_str("tokens"), j_str("compression"), j_str("kv-cache"), j_str("mcp"), j_str("hooks")]),
+                ],
+            ).encode()
+            let plugin_path = std.path.join(meta_dir, "plugin.json")
+            fs_write_string_atomic(plugin_path, "$plugin_json\n")?
+            written.push(plugin_path)
+
+            let mp_plugin = j_obj(
+                ["name", "source", "version", "description"],
+                [
+                    j_str("kite-ctx"),
+                    j_str("./"),
+                    j_str(STANDALONE_VERSION),
+                    j_str("Zero-ML Rust context optimization, lossless CCR retrieval, and KV-cache protection for Claude Code."),
+                ],
+            )
+            let marketplace_json = j_obj(
+                ["name", "owner", "plugins"],
+                [
+                    j_str("kite-ctx"),
+                    j_obj(["name"], [j_str("Kite Code Authors")]),
+                    j_list([move mp_plugin]),
+                ],
+            ).encode()
+            let mp_path = std.path.join(meta_dir, "marketplace.json")
+            fs_write_string_atomic(mp_path, "$marketplace_json\n")?
+            written.push(mp_path)
+
+            let hooks_inner = j_obj(
+                ["SessionStart", "PreToolUse", "PostToolUse", "PreCompact", "Stop", "SessionEnd"],
+                [
+                    wrap_claude_plugin_hook(clean_bin, "*", "session-start", .Some("{}")),
+                    wrap_claude_plugin_hook(clean_bin, "Bash|PowerShell", "hook-rewrite --agent claude", .None),
+                    wrap_claude_plugin_hook(clean_bin, "*", "hook-event --agent claude --event PostToolUse", .Some("{}")),
+                    wrap_claude_plugin_hook(clean_bin, "*", "hook-event --agent claude --event PreCompact", .Some("{}")),
+                    wrap_claude_plugin_hook(clean_bin, "*", "hook-event --agent claude --event Stop", .Some("{}")),
+                    wrap_claude_plugin_hook(clean_bin, "*", "hook-event --agent claude --event SessionEnd", .Some("{}")),
+                ],
+            )
+            let hooks_json = j_obj(["hooks"], [move hooks_inner]).encode()
+            let hooks_path = std.path.join(hooks_dir, "hooks.json")
+            fs_write_string_atomic(hooks_path, "$hooks_json\n")?
+            written.push(hooks_path)
+
+            let skill_path = std.path.join(skill_dir, "SKILL.md")
+            fs_write_string_atomic(skill_path, render_standalone_skill_md(clean_bin, include_mcp))?
+            written.push(skill_path)
+
+            if include_mcp {
+                let mcp_path = std.path.join(out_dir, ".mcp.json")
+                let mcp_json = j_obj(["mcpServers"], [j_obj(["kite-ctx"], [build_ctx_mcp_json_entry(clean_bin, toolset)])]).encode()
+                fs_write_string_atomic(mcp_path, "$mcp_json\n")?
+                written.push(mcp_path)
+            }
+        }
+        "opencode" => {
+            let plugin_path = std.path.join(std.path.join(out_dir, "plugins"), "kite-ctx.ts")
+            fs_write_string_atomic(plugin_path, render_opencode_standalone_plugin(clean_bin))?
+            written.push(plugin_path)
+
+            let rule = render_standalone_ctx_rule(clean_bin, include_mcp)
+            let agents_path = std.path.join(out_dir, "AGENTS.md")
+            fs_write_string_atomic(agents_path, "<!-- kite-harness:ctx:start -->\n$rule\n<!-- kite-harness:ctx:end -->\n")?
+            written.push(agents_path)
+
+            if include_mcp {
+                let cfg_path = std.path.join(out_dir, "opencode.mcp.snippet.json")
+                let snippet = j_obj(["mcp"], [j_obj(["kite-ctx"], [build_opencode_ctx_mcp_entry(clean_bin, toolset)])]).encode()
+                fs_write_string_atomic(cfg_path, "$snippet\n")?
+                written.push(cfg_path)
+            }
+        }
+        "antigravity" => {
+            let rules_dir = std.path.join(out_dir, "rules")
+            let skills_dir = std.path.join(std.path.join(out_dir, "skills"), "kite-ctx")
+
+            let plugin_json = j_obj(
+                ["name", "version", "description", "hooks"],
+                [
+                    j_str("kite-ctx"),
+                    j_str(STANDALONE_VERSION),
+                    j_str("Zero-ML Rust context optimization and lossless CCR hooks for Antigravity"),
+                    j_str("./hooks.json"),
+                ],
+            ).encode()
+            let plugin_path = std.path.join(out_dir, "plugin.json")
+            fs_write_string_atomic(plugin_path, "$plugin_json\n")?
+            written.push(plugin_path)
+
+            let pre = j_obj(
+                ["matcher", "hooks"],
+                [j_str("run_command"), j_list([make_plugin_hook_cmd(clean_bin, "hook-rewrite --agent antigravity", .Some("{\"decision\":\"allow\"}"))])],
+            )
+            let agy_hooks = j_obj(
+                ["SessionStart", "PreToolUse", "PostToolUse", "PreCompact", "Stop", "SessionEnd"],
+                [
+                    j_list([make_plugin_hook_cmd(clean_bin, "session-start", .Some("{}"))]),
+                    j_list([move pre]),
+                    j_list([make_plugin_hook_cmd(clean_bin, "hook-event --agent antigravity --event PostToolUse", .Some("{}"))]),
+                    j_list([make_plugin_hook_cmd(clean_bin, "hook-event --agent antigravity --event PreCompact", .Some("{}"))]),
+                    j_list([make_plugin_hook_cmd(clean_bin, "hook-event --agent antigravity --event Stop", .Some("{}"))]),
+                    j_list([make_plugin_hook_cmd(clean_bin, "hook-event --agent antigravity --event SessionEnd", .Some("{}"))]),
+                ],
+            )
+            let hooks_path = std.path.join(out_dir, "hooks.json")
+            let hooks_json = j_obj(["kite-ctx"], [move agy_hooks]).encode()
+            fs_write_string_atomic(hooks_path, "$hooks_json\n")?
+            written.push(hooks_path)
+
+            let rule_body = render_standalone_ctx_rule(clean_bin, include_mcp)
+            let rule_path = std.path.join(rules_dir, "kite-ctx.md")
+            fs_write_string_atomic(rule_path, "---\ntrigger: always_on\n---\n\n$rule_body\n")?
+            written.push(rule_path)
+
+            let skill_path = std.path.join(skills_dir, "SKILL.md")
+            fs_write_string_atomic(skill_path, render_standalone_skill_md(clean_bin, include_mcp))?
+            written.push(skill_path)
+
+            if include_mcp {
+                let mcp_path = std.path.join(out_dir, "mcp_config.json")
+                let mcp_json = j_obj(["mcpServers"], [j_obj(["kite-ctx"], [build_ctx_mcp_json_entry(clean_bin, toolset)])]).encode()
+                fs_write_string_atomic(mcp_path, "$mcp_json\n")?
+                written.push(mcp_path)
+            }
+        }
+        other => fail kite_ctx.core.CtxError.InvalidInput {
+            message: "host '${other}' uses Tier 2 lifecycle hooks instead of a native plugin directory; run `kite-ctx setup --host ${other}`"
+        }
+    }
+
+    PluginExportReport {
+        host: key
+        output_dir: out_dir.clone()
+        binary: clean_bin
+        includes_mcp: include_mcp
+        files: move written
+    }
+}

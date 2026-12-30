@@ -1,0 +1,759 @@
+namespace kite_ctx.core.cmd_filters
+
+/// Result emitted by deterministic CLI output compressors.
+/// Mirrors Rust `kite_ctx::cmd_filters::FilterOutput`.
+@derive(Eq, Show)
+pub struct FilterOutput {
+    pub text: str
+    pub filter_name: str
+    pub compressed: bool
+}
+
+/// Head and tail line counts kept when truncating custom filter output.
+@derive(Copy, Eq, Show, std.Json)
+pub struct HeadTailKeep {
+    pub head: u64
+    pub tail: u64
+}
+
+/// Declarative custom filter rule loaded from `.kite/ctx-filters.json` or `~/.kite/ctx/filters.json`.
+/// Mirrors Rust `kite_ctx::cmd_filters::CustomFilterRule`.
+@derive(Eq, Show, std.Json)
+pub struct CustomFilterRule {
+    pub name: str
+    pub program: str
+    pub subcommand: Option<str> = .None
+    pub strip_prefixes: Vec<str> = []
+    pub keep_prefixes: Vec<str> = []
+    pub max_lines: Option<u64> = .None
+    pub head_tail_keep: Option<HeadTailKeep> = .None
+}
+
+priv fn git_value_flags() -> Vec<str> {
+    [
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--super-prefix",
+        "--exec-path",
+        "--config-env"
+    ]
+}
+
+priv fn cargo_value_flags() -> Vec<str> {
+    [
+        "-C",
+        "-Z",
+        "--manifest-path",
+        "--target-dir",
+        "--color",
+        "--config",
+        "--explain"
+    ]
+}
+
+priv fn npx_value_flags() -> Vec<str> {
+    [
+        "--prefix",
+        "-p",
+        "--package",
+        "-c",
+        "--call",
+        "--userconfig",
+        "--cache",
+        "--node-options"
+    ]
+}
+
+priv fn pkg_value_flags() -> Vec<str> {
+    [
+        "--prefix",
+        "-C",
+        "--dir",
+        "--cwd",
+        "--filter",
+        "--workspace",
+        "-w",
+        "--userconfig",
+        "--cache",
+        "--loglevel"
+    ]
+}
+
+/// Strip ANSI escape sequences from a string using the `ansi` crate.
+pub fn strip_ansi_text(input: str) -> str {
+    if !input.contains("\x1b") {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let pending = ansi.Pending.None
+    ansi.strip_into(input, mut pending, ansi.Strip.All, mut out)
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed { .. } => input.clone()
+    }
+}
+
+/// Trim ASCII whitespace from the start of a borrowed slice.
+pub fn trim_start_view(s: view str) -> view str {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    s[i..n]
+}
+
+/// Trim ASCII whitespace from the end of a borrowed slice.
+pub fn trim_end_view(s: view str) -> view str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end]
+}
+
+/// Trim trailing ASCII whitespace and return an owned string.
+pub fn trim_end_owned(s: str) -> str {
+    let v: view str = trim_end_view(s)
+    v.to_owned()
+}
+
+/// Check whether a byte is an ASCII letter (`a..=z` or `A..=Z`).
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Check whether a byte is an ASCII digit (`0..=9`).
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Check whether a slice is non-empty and contains only ASCII digits.
+pub fn all_ascii_digits(s: view str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if !is_ascii_digit(s.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Return `2` if `s` starts with a Windows drive prefix like `C:\` or `C:/`, otherwise `0`.
+pub fn windows_drive_prefix_len(s: view str) -> u64 {
+    if s.len() >= 3u64 && is_ascii_alpha(s.byte(0u64)) && s.byte(1u64) == ':' && (s.byte(2u64) == '\\' || s.byte(2u64) == '/') {
+        return 2u64
+    }
+    0u64
+}
+
+/// Check whether a lowercased line contains any whitespace character.
+priv fn contains_whitespace(s: view str) -> bool {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Check whether a string appears in a slice of flag literals.
+priv fn slice_contains_str(flags: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    let n = flags.len()
+    while i < n {
+        if flags[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Check whether a slice of prefixes contains any prefix matching `s`.
+priv fn starts_with_any_prefix(s: view str, prefixes: [str]) -> bool {
+    let i: u64 = 0u64
+    let n = prefixes.len()
+    while i < n {
+        if s.starts_with(prefixes[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Check whether a line contains common error/failure keywords (case-insensitive).
+pub fn contains_error_signal(s: view str) -> bool {
+    let lower = std.text.ascii_lower_str(s.to_owned())
+    lower.contains("error") || lower.contains("failed") || lower.contains("panic") || lower.contains("exception")
+}
+
+/// Count Unicode scalar characters in `s`.
+pub fn char_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n {
+        let dec = std.text.decode_char(s, at)
+        count += 1u64
+        at += dec.len
+    }
+    count
+}
+
+/// Take the first `max_chars` Unicode scalar characters of `s`.
+pub fn take_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n && count < max_chars {
+        let dec = std.text.decode_char(s, at)
+        count += 1u64
+        at += dec.len
+    }
+    s[0u64..at].clone()
+}
+
+/// Return byte offset corresponding to the `char_idx`-th Unicode scalar character.
+pub fn byte_offset_for_char(s: str, char_idx: u64) -> u64 {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n && count < char_idx {
+        let dec = std.text.decode_char(s, at)
+        count += 1u64
+        at += dec.len
+    }
+    at
+}
+
+/// Take the last `max_chars` Unicode scalar characters of `s`.
+pub fn take_last_chars(s: str, max_chars: u64) -> str {
+    let total = char_count(s)
+    if total <= max_chars {
+        return s.clone()
+    }
+    let start_char = total - max_chars
+    let start_byte = byte_offset_for_char(s, start_char)
+    s[start_byte..s.len()].clone()
+}
+
+/// Count lines in `s` (matching Rust `str::lines().count()`).
+pub fn count_lines(s: str) -> u64 {
+    if s.is_empty() {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n {
+        let _end = std.bytes.next_line(s, mut at)
+        count += 1u64
+    }
+    count
+}
+
+/// Split `s` into lines while stripping trailing `\r`.
+pub fn split_lines_owned(s: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(s, mut at)
+        let line: view str = s[start..end]
+        if !line.is_empty() && line.byte(line.len() - 1u64) == '\r' {
+            let trimmed_cr: view str = line[0u64..line.len() - 1u64]
+            lines.push(trimmed_cr.to_owned())
+        } else {
+            lines.push(line.to_owned())
+        }
+    }
+    lines
+}
+
+/// Strip matching leading and trailing quote characters (`"` or `'`).
+priv fn trim_quotes(s: view str) -> view str {
+    let start: u64 = 0u64
+    let end = s.len()
+    while start < end && (s.byte(start) == '"' || s.byte(start) == '\'') {
+        start += 1u64
+    }
+    while end > start && (s.byte(end - 1u64) == '"' || s.byte(end - 1u64) == '\'') {
+        end -= 1u64
+    }
+    s[start..end]
+}
+
+/// Normalize executable name across Unix/Windows paths (`C:\...\git.exe` -> `git`).
+/// Mirrors Rust `kite_ctx::cmd_filters::normalize_bin_name`.
+pub fn normalize_bin_name(raw: str) -> str {
+    let trimmed: view str = trim_quotes(raw.trim_view())
+    let base: view str = trimmed
+    let n = trimmed.len()
+    let end = n
+    let found = false
+    while end > 0u64 && !found {
+        let seg_start = end
+        while seg_start > 0u64 {
+            let b = trimmed.byte(seg_start - 1u64)
+            if b == '/' || b == '\\' {
+                break
+            }
+            seg_start -= 1u64
+        }
+        if seg_start < end {
+            base = trimmed[seg_start..end]
+            found = true
+        } else {
+            end -= 1u64
+        }
+    }
+    let lower = std.text.ascii_lower_str(base.to_owned())
+    let suffixes: [str] = [".exe", ".cmd", ".bat", ".ps1"]
+    let i: u64 = 0u64
+    while i < suffixes.len() {
+        let suf = suffixes[i]
+        let stripped = try {
+            std.text.strip_suffix(lower, suf)?
+        } catch {
+            NotFound => ""
+        }
+        if !stripped.is_empty() {
+            return stripped
+        }
+        i += 1u64
+    }
+    lower
+}
+
+/// Normalize an `npx` tool token (`C:\...\vitest.cmd` or `vitest@2.1` -> `vitest`).
+pub fn normalize_npx_tool(raw: str) -> str {
+    let base = normalize_bin_name(raw)
+    if !base.starts_with("@") {
+        let at_idx = try {
+            base.find("@")?
+        } catch {
+            NotFound => base.len()
+        }
+        if at_idx < base.len() {
+            return base[0u64..at_idx].clone()
+        }
+    }
+    base
+}
+
+/// Skip leading flags (including known flags that take a separate value) to locate
+/// the subcommand or tool argument index inside `args`.
+/// Mirrors Rust `kite_ctx::cmd_filters::resolve_subcommand_index`.
+pub fn resolve_subcommand_index(args: [str], value_flags: [str], skip_plus_prefix: bool) -> Option<u64> {
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let arg = args[i]
+        if arg == "--" {
+            if i + 1u64 < n {
+                return .Some(i + 1u64)
+            }
+            return .None
+        }
+        if slice_contains_str(value_flags, arg) {
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("-") || (skip_plus_prefix && arg.starts_with("+")) {
+            i += 1u64
+            continue
+        }
+        return .Some(i)
+    }
+    .None
+}
+
+/// Resolve `(index, normalized_subcommand)` for binaries that accept global flags before
+/// their subcommand (`git`, `cargo`, `npx`, `npm`, `pnpm`, `yarn`, `bun`).
+/// Mirrors Rust `kite_ctx::cmd_filters::resolve_subcommand_for_bin`.
+pub fn resolve_subcommand_for_bin(bin: str, args: [str]) -> Option<(u64, str)> {
+    match bin {
+        "git" => match resolve_subcommand_index(args, git_value_flags(), false) {
+            .Some(idx) => .Some((idx, std.text.ascii_lower_str(args[idx])))
+            .None => .None
+        }
+        "cargo" => match resolve_subcommand_index(args, cargo_value_flags(), true) {
+            .Some(idx) => .Some((idx, std.text.ascii_lower_str(args[idx])))
+            .None => .None
+        }
+        "npx" => match resolve_subcommand_index(args, npx_value_flags(), false) {
+            .Some(idx) => .Some((idx, normalize_npx_tool(args[idx])))
+            .None => .None
+        }
+        "npm" | "pnpm" | "yarn" | "bun" => match resolve_subcommand_index(args, pkg_value_flags(), false) {
+            .Some(idx) => .Some((idx, std.text.ascii_lower_str(args[idx])))
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+/// Canonical feature label (`<bin> <subcommand>` or `<bin>`) for ledger & discovery telemetry.
+/// Mirrors Rust `kite_ctx::cmd_filters::canonical_command_label`.
+pub fn canonical_command_label(command: [str]) -> str {
+    if command.is_empty() {
+        return ""
+    }
+    let bin = normalize_bin_name(command[0u64])
+    if bin.is_empty() {
+        return ""
+    }
+    let rest: Vec<str> = []
+    let i: u64 = 1u64
+    while i < command.len() {
+        rest.push(command[i].clone())
+        i += 1u64
+    }
+    if resolve_subcommand_for_bin(bin, rest) is .Some((_, sub)) {
+        return "$bin $sub"
+    }
+    if !rest.is_empty() {
+        let arg1: view str = rest[0u64].trim_view()
+        if !arg1.is_empty() && !arg1.starts_with("-") && !contains_whitespace(arg1) && arg1.len() <= 40u64 {
+            let owned = arg1.to_owned()
+            return "$bin $owned"
+        }
+    }
+    bin
+}
+
+/// Combine stdout/stderr cleanly after stripping ANSI sequences.
+/// Mirrors Rust `kite_ctx::cmd_filters::merge_streams`.
+pub fn merge_streams(stdout: str, stderr: str) -> str {
+    let out = strip_ansi_text(stdout)
+    let err = strip_ansi_text(stderr)
+    let out_empty = out.trim_view().is_empty()
+    let err_empty = err.trim_view().is_empty()
+    if out_empty && err_empty {
+        return ""
+    }
+    if !out_empty && err_empty {
+        return out
+    }
+    if out_empty && !err_empty {
+        return err
+    }
+    let o = trim_end_owned(out)
+    let e = trim_end_owned(err)
+    "$o\n$e"
+}
+
+/// Apply matching declarative custom filter rules while preserving error diagnostics.
+/// Mirrors Rust `kite_ctx::cmd_filters::apply_custom_filter_rules`.
+pub fn apply_custom_filter_rules(
+    rules: [CustomFilterRule],
+    bin: str,
+    rest: [str],
+    combined: str,
+    exit_code: i32
+) -> Option<str> {
+    let first_sub = if rest.is_empty() { "" } else { rest[0u64] }
+    let matched_idx: Option<u64> = .None
+    let r_i: u64 = 0u64
+    while r_i < rules.len() {
+        let r = rules[r_i]
+        let prog_ok = normalize_bin_name(r.program) == bin
+        let sub_ok = match r.subcommand {
+            .Some(sub) => std.text.eq_ignore_ascii_case(sub, first_sub)
+            .None => true
+        }
+        if prog_ok && sub_ok {
+            matched_idx = .Some(r_i)
+            break
+        }
+        r_i += 1u64
+    }
+    let .Some(idx) = matched_idx else {
+        return .None
+    }
+    let rule = rules[idx]
+
+    let lines = split_lines_owned(combined)
+    let kept: Vec<str> = []
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        let trimmed: view str = line.trim_view()
+        let is_err = exit_code != 0 || contains_error_signal(trimmed)
+        if is_err {
+            kept.push(line.clone())
+            i += 1u64
+            continue
+        }
+        if !rule.strip_prefixes.is_empty() && starts_with_any_prefix(trimmed, rule.strip_prefixes) {
+            i += 1u64
+            continue
+        }
+        if !rule.keep_prefixes.is_empty() && !starts_with_any_prefix(trimmed, rule.keep_prefixes) {
+            i += 1u64
+            continue
+        }
+        kept.push(line.clone())
+        i += 1u64
+    }
+
+    if rule.head_tail_keep is .Some(ht) {
+        let head = ht.head
+        let tail = ht.tail
+        if kept.len() > head + tail && (head > 0u64 || tail > 0u64) {
+            let omitted = kept.len() - (head + tail)
+            let head_parts: Vec<str> = []
+            let h: u64 = 0u64
+            while h < head {
+                head_parts.push(kept[h].clone())
+                h += 1u64
+            }
+            let out = std.text.join(head_parts, "\n")
+            let name = rule.name
+            let marker = "... ($omitted lines omitted by custom filter '$name')"
+            if !out.is_empty() {
+                out.push("\n")
+            }
+            out.push(marker)
+            if tail > 0u64 {
+                let tail_parts: Vec<str> = []
+                let t = kept.len() - tail
+                while t < kept.len() {
+                    tail_parts.push(kept[t].clone())
+                    t += 1u64
+                }
+                out.push("\n")
+                out.push(std.text.join(tail_parts, "\n"))
+            }
+            return .Some(out)
+        }
+    }
+
+    if rule.max_lines is .Some(max) {
+        if max > 0u64 && kept.len() > max {
+            let omitted = kept.len() - max
+            let head_parts: Vec<str> = []
+            let h: u64 = 0u64
+            while h < max {
+                head_parts.push(kept[h].clone())
+                h += 1u64
+            }
+            let out = std.text.join(head_parts, "\n")
+            let name = rule.name
+            out.push("\n... ($omitted lines omitted by custom filter '$name')")
+            return .Some(out)
+        }
+    }
+
+    .Some(std.text.join(kept, "\n"))
+}
+
+/// Build a bounded CCR-backed preview that preserves head lines, deduplicated error/failure lines,
+/// and trailing tail lines so end-of-log diagnostics are never truncated away.
+/// Mirrors Rust `kite_ctx::cmd_filters::spill_tail_preserving_ccr_preview`.
+pub fn spill_tail_preserving_ccr_preview(
+    raw_source: str,
+    body: str,
+    max_body_chars: u64,
+    label: str,
+    search_hint: str,
+    ccr_hash: Option<str>
+) -> str {
+    let _ = raw_source
+    let total_chars = char_count(body)
+    if total_chars <= max_body_chars {
+        return body.clone()
+    }
+    let head_budget = (max_body_chars * 45u64) / 100u64
+    let tail_budget = (max_body_chars * 45u64) / 100u64
+
+    let head = take_chars(body, head_budget)
+    let tail = take_last_chars(body, tail_budget)
+    let mid_start = byte_offset_for_char(body, char_count(head))
+    let mid: view str = if mid_start <= body.len() { body[mid_start..body.len()] } else { "" }
+
+    let errors: Vec<str> = []
+    let seen = Set.new<str>()
+    let mid_lines = split_lines_owned(mid.to_owned())
+    let i: u64 = 0u64
+    while i < mid_lines.len() && errors.len() < 12u64 {
+        let t: view str = mid_lines[i].trim_view()
+        if !t.is_empty() {
+            let lower = std.text.ascii_lower_str(t.to_owned())
+            let is_sig = lower.contains("error") || lower.contains("fail") || lower.contains("panic") || lower.contains("assertion")
+            let t_owned = t.to_owned()
+            if is_sig && !tail.contains(t_owned) && seen.insert(t_owned.clone()) {
+                errors.push(take_chars(t_owned, 240u64))
+            }
+        }
+        i += 1u64
+    }
+
+    let out = trim_end_owned(head)
+    if !errors.is_empty() {
+        out.push("\n... [key error/failure signals] ...\n")
+        out.push(std.text.join(errors, "\n"))
+    }
+    if ccr_hash is .Some(hash) {
+        out.push("\n... [full $label output in CCR — `kite ctx retrieve $hash --search $search_hint`] <<ccr:$hash>>")
+    } else {
+        out.push("\n... [middle output omitted]")
+    }
+    let tail_trimmed: view str = trim_start_view(tail)
+    if !tail_trimmed.is_empty() {
+        out.push("\n")
+        out.push(tail_trimmed.to_owned())
+    }
+    out
+}
+
+/// Self-contained pure lossless compaction used by `common`/`fs`/`ops` without depending
+/// on an unported `lossless.blood` module.
+pub fn compact_lossless_basic(text: str, kind: kite_ctx.core.ContentKind) -> str {
+    let clean = strip_ansi_text(text)
+    if clean.is_empty() {
+        return ""
+    }
+    let lines = split_lines_owned(clean)
+    let out: Vec<str> = []
+    let blank_run: u64 = 0u64
+    let prev_line = ""
+    let has_prev = false
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let trimmed_end = trim_end_owned(lines[i])
+        if trimmed_end.trim_view().is_empty() {
+            blank_run += 1u64
+            if blank_run <= 1u64 && !out.is_empty() {
+                out.push("")
+            }
+            i += 1u64
+            continue
+        }
+        blank_run = 0u64
+        if kind == .Paths && has_prev && trimmed_end == prev_line {
+            i += 1u64
+            continue
+        }
+        prev_line = trimmed_end.clone()
+        has_prev = true
+        out.push(trimmed_end)
+        i += 1u64
+    }
+    while !out.is_empty() && out[out.len() - 1u64].is_empty() {
+        let _ = try { out.pop()? } catch { NotFound => "" }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Route executed command output through deterministic FS, Ops, Python, custom, and generic filters.
+/// Git/Rust/JS commands live in sibling namespace `kite_ctx.core.cmd_filters_lang` and fall through cleanly.
+pub fn filter_command_output(
+    command: [str],
+    stdout: str,
+    stderr: str,
+    exit_code: i32
+) -> FilterOutput {
+    let empty_rules: [CustomFilterRule] = []
+    filter_command_output_with_rules(command, stdout, stderr, exit_code, empty_rules, .None)
+}
+
+/// Route executed command output with explicit custom filter rules and optional CCR hash.
+pub fn filter_command_output_with_rules(
+    command: [str],
+    stdout: str,
+    stderr: str,
+    exit_code: i32,
+    rules: [CustomFilterRule],
+    ccr_hash: Option<str>
+) -> FilterOutput {
+    let combined = merge_streams(stdout, stderr)
+    if combined.is_empty() {
+        return FilterOutput { text: "", filter_name: "empty", compressed: false }
+    }
+
+    if command.is_empty() {
+        let folded = compact_lossless_basic(combined, .Log)
+        let compressed = folded.len() < combined.len()
+        return FilterOutput {
+            text: folded
+            filter_name: "generic_log"
+            compressed: compressed
+        }
+    }
+
+    let bin = normalize_bin_name(command[0u64])
+    let rest: Vec<str> = []
+    let i: u64 = 1u64
+    while i < command.len() {
+        rest.push(command[i].clone())
+        i += 1u64
+    }
+
+    if !rules.is_empty() {
+        if apply_custom_filter_rules(rules, bin, rest, combined, exit_code) is .Some(filtered) {
+            if filtered.len() < combined.len() {
+                return FilterOutput {
+                    text: filtered
+                    filter_name: "custom"
+                    compressed: true
+                }
+            }
+        }
+    }
+
+    let routed: Option<(str, str)> = match bin {
+        "gh" => filter_gh_with_ccr(rest, combined, ccr_hash)
+        "docker" => filter_docker_with_ccr(rest, combined, exit_code, ccr_hash)
+        "kubectl" => filter_kubectl(rest, combined, exit_code, ccr_hash)
+        "aws" => filter_aws(rest, combined, exit_code, ccr_hash)
+        "curl" => filter_curl_with_ccr(combined, ccr_hash)
+        "pytest" => filter_pytest(combined, exit_code)
+        "pip" | "pip3" => filter_pip(combined, exit_code)
+        "ruff" | "mypy" => filter_python_lint(combined)
+        "grep" | "rg" => filter_search_with_ccr(combined, ccr_hash)
+        "ls" | "dir" | "tree" | "find" => filter_listing(combined)
+        _ => .None
+    }
+
+    if routed is .Some((name, filtered)) {
+        let compressed = filtered.len() < combined.len()
+        let text = if filtered.len() <= combined.len() { filtered } else { combined }
+        return FilterOutput { text: text, filter_name: name, compressed: compressed }
+    }
+
+    let kind = kite_ctx.core.detect_content_kind(combined)
+    let folded = compact_lossless_basic(combined, kind)
+    let compressed = folded.len() < combined.len()
+    FilterOutput {
+        text: folded
+        filter_name: "generic"
+        compressed: compressed
+    }
+}

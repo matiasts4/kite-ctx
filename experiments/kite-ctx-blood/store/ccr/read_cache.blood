@@ -1,0 +1,1864 @@
+namespace kite_ctx.store.ccr
+
+/// Maximum age (6 hours) before `"default"` session reads stop emitting `[Unchanged]` stubs.
+pub const DEFAULT_SESSION_READ_TTL_SECS: i64 = 21600i64
+
+/// Read strategy controlling how much file detail is returned to an agent.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ReadMode {
+    Auto
+    Full
+    Signatures
+    Map
+    Diff
+    Lines { start: u64, end: u64 }
+}
+
+pub fn ReadMode.parse(spec: str) -> ReadMode fails { kite_ctx.core.CtxError } {
+    let s = std.text.ascii_lower_str(spec.trim())
+    match s {
+        "" => .Auto
+        "auto" => .Auto
+        "full" => .Full
+        "signatures" => .Signatures
+        "sigs" => .Signatures
+        "map" => .Map
+        "diff" => .Diff
+        _ => {
+            if s.starts_with("lines:") {
+                let rest = s[6u64..s.len()].clone()
+                let parts = rest.split("-")
+                if parts.len() == 2u64 {
+                    let start = parse_u64_strict(parts[0u64].trim()) catch {
+                        _ => fail kite_ctx.core.CtxError.InvalidInput { message: "invalid line start in '${spec}'" }
+                    }
+                    let end = parse_u64_strict(parts[1u64].trim()) catch {
+                        _ => fail kite_ctx.core.CtxError.InvalidInput { message: "invalid line end in '${spec}'" }
+                    }
+                    if start == 0u64 || end < start {
+                        fail kite_ctx.core.CtxError.InvalidInput { message: "line range must satisfy 1 <= start <= end in '${spec}'" }
+                    }
+                    return .Lines { start: start, end: end }
+                }
+            }
+            fail kite_ctx.core.CtxError.InvalidInput {
+                message: "unsupported read mode '${spec}' (expected auto|full|signatures|map|diff|lines:N-M)"
+            }
+        }
+    }
+}
+
+pub fn ReadMode.label(mode: ReadMode) -> str {
+    match mode {
+        .Auto => "auto"
+        .Full => "full"
+        .Signatures => "signatures"
+        .Map => "map"
+        .Diff => "diff"
+        .Lines { start, end } => "lines:${start}-${end}"
+    }
+}
+
+priv fn parse_u64_strict(s: str) -> u64 fails { Malformed } {
+    if s.is_empty() {
+        fail Malformed { at: 0u64 }
+    }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail Malformed { at: i }
+        }
+        val = val * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    val
+}
+
+/// Lifecycle state tracked for every file read inside a session.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ReadStatus {
+    Fresh
+    Stale
+    Superseded
+}
+
+pub fn ReadStatus.as_str(status: ReadStatus) -> str {
+    match status {
+        .Fresh => "fresh"
+        .Stale => "stale"
+        .Superseded => "superseded"
+    }
+}
+
+/// Result returned by `read_file_cached`.
+@derive(Eq, Show, std.Json)
+pub struct ReadResult {
+    pub path: str
+    pub sha256: str
+    pub mode: str
+    pub content: str
+    pub raw_tokens: u64
+    pub delivered_tokens: u64
+    pub tokens_saved: u64
+    pub deduplicated: bool
+    pub delta_diff: bool
+    pub ccr_hash: str
+    pub turn_index: u64
+}
+
+/// Structured symbol span extracted by the multi-language structural outliner.
+@derive(Eq, Show, std.Json)
+pub struct OutlineSymbol {
+    pub start_line: u64
+    pub end_line: u64
+    pub signature: str
+}
+
+priv struct PriorRead {
+    id: i64
+    sha256: str
+    line_start: u64
+    line_end: u64
+    turn_index: u64
+    ccr_hash: str
+    content_snapshot: str
+}
+
+priv fn sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn db_exec_r(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let _ = db.exec_params(sql, params) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+}
+
+priv fn db_query_r(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    db.query_params(sql, params) catch {
+        e => fail kite_ctx.store.map_sql_err(e)
+    }
+}
+
+priv fn extract_slice(text: str, start: u64, end: u64) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let lines = text.lines()
+    if lines.len() == 0u64 {
+        return ""
+    }
+    let s = if start < 1u64 { 1u64 } else { start }
+    if s > lines.len() {
+        s = lines.len()
+    }
+    let e = if end < s { s } else { end }
+    if e > lines.len() {
+        e = lines.len()
+    }
+    let out: Vec<str> = []
+    let i = s - 1u64
+    while i < e {
+        out.push(lines[i].clone())
+        i += 1u64
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn fetch_fresh_reads(mut db: bsqlite.Database, session_id: str, canonical_path: str) -> Vec<PriorRead> needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let min_created_at: i64 = if session_id == "default" {
+        kite_ctx.store.now_unix_secs() - DEFAULT_SESSION_READ_TTL_SECS
+    } else {
+        std.i64.MIN
+    }
+    let sql = "SELECT id, sha256, line_start, line_end, turn_index, COALESCE(ccr_hash, ''), content_snapshot FROM read_records WHERE session_id = ?1 AND canonical_path = ?2 AND status = 'fresh' AND created_at >= ?3 ORDER BY id DESC"
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id.clone()),
+        bsqlite.OwnedVal.text(canonical_path.clone()),
+        bsqlite.OwnedVal.Int(min_created_at),
+    ]
+    let rs = db_query_r(mut db, sql, p.view_of())?
+    let out: Vec<PriorRead> = []
+    let r: u64 = 0u64
+    while r < rs.rows.len() {
+        let vals = rs.rows[r].vals.view_of()
+        let ls = vals[2u64].as_i64() ?? 0i64
+        let le = vals[3u64].as_i64() ?? 0i64
+        let ti = vals[4u64].as_i64() ?? 0i64
+        out.push(PriorRead {
+            id: vals[0u64].as_i64() ?? 0i64
+            sha256: (vals[1u64].as_str() ?? "").clone()
+            line_start: if ls < 0i64 { 0u64 } else { ls.to_u64() }
+            line_end: if le < 0i64 { 0u64 } else { le.to_u64() }
+            turn_index: if ti < 0i64 { 0u64 } else { ti.to_u64() }
+            ccr_hash: (vals[5u64].as_str() ?? "").clone()
+            content_snapshot: (vals[6u64].as_str() ?? "").clone()
+        })
+        r += 1u64
+    }
+    out
+}
+
+priv fn fetch_max_turn_index(mut db: bsqlite.Database, session_id: str, canonical_path: str) -> u64 needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let sql = "SELECT COALESCE(MAX(turn_index), 0) FROM read_records WHERE session_id = ?1 AND canonical_path = ?2"
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id.clone()),
+        bsqlite.OwnedVal.text(canonical_path.clone()),
+    ]
+    let rs = db_query_r(mut db, sql, p.view_of())?
+    if rs.rows.len() > 0u64 {
+        let v = rs.rows[0u64].vals[0u64].as_i64() ?? 0i64
+        if v < 0i64 { 0u64 } else { v.to_u64() }
+    } else {
+        0u64
+    }
+}
+
+priv fn mark_prior_status(mut db: bsqlite.Database, id: i64, status: ReadStatus) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(ReadStatus.as_str(status)),
+        bsqlite.OwnedVal.Int(id),
+    ]
+    db_exec_r(mut db, "UPDATE read_records SET status = ?1 WHERE id = ?2", p.view_of())?
+}
+
+priv fn insert_read_record(
+    mut db: bsqlite.Database,
+    session_id: str,
+    canonical_path: str,
+    sha256: str,
+    mode: str,
+    line_start: u64,
+    line_end: u64,
+    turn_index: u64,
+    ccr_hash: str,
+    content_snapshot: str,
+    tokens: u64
+) needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let now = kite_ctx.store.now_unix_secs()
+    let sql = "INSERT INTO read_records (session_id, canonical_path, sha256, mode, line_start, line_end, turn_index, status, ccr_hash, content_snapshot, tokens, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'fresh', ?8, ?9, ?10, ?11)"
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id.clone()),
+        bsqlite.OwnedVal.text(canonical_path.clone()),
+        bsqlite.OwnedVal.text(sha256.clone()),
+        bsqlite.OwnedVal.text(mode.clone()),
+        bsqlite.OwnedVal.Int(line_start.to_i64()),
+        bsqlite.OwnedVal.Int(line_end.to_i64()),
+        bsqlite.OwnedVal.Int(turn_index.to_i64()),
+        bsqlite.OwnedVal.text(ccr_hash.clone()),
+        bsqlite.OwnedVal.text(content_snapshot.clone()),
+        bsqlite.OwnedVal.Int(tokens.to_i64()),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    db_exec_r(mut db, sql, p.view_of())?
+}
+
+priv fn find_covering_fresh_read_idx(fresh_reads: [PriorRead], file_sha: str, req_start: u64, req_end: u64) -> Option<u64> {
+    if req_start == 0u64 || req_end < req_start {
+        return .None
+    }
+    let matching_indices: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < fresh_reads.len() {
+        let r = fresh_reads[i]
+        if r.sha256 == file_sha && r.line_start > 0u64 && r.line_end >= r.line_start {
+            matching_indices.push(i)
+        }
+        i += 1u64
+    }
+    if matching_indices.len() == 0u64 {
+        return .None
+    }
+    for mi in matching_indices {
+        let r = fresh_reads[mi]
+        if r.line_start <= req_start && req_end <= r.line_end {
+            return .Some(mi)
+        }
+    }
+    // Check interval-union coverage across multiple fresh slices (e.g. 1-50 + 51-100 covers 1-100).
+    let intervals: Vec<(u64, u64)> = []
+    for mi in matching_indices {
+        let r = fresh_reads[mi]
+        intervals.push((r.line_start, r.line_end))
+    }
+    intervals.sort_by { a, b =>
+        if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else if a.1 < b.1 {
+            .Less
+        } else if a.1 > b.1 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let covered_until = req_start - 1u64
+    for iv in intervals {
+        if iv.0 > covered_until + 1u64 {
+            break
+        }
+        if iv.1 > covered_until {
+            covered_until = iv.1
+        }
+        if covered_until >= req_end {
+            return .Some(matching_indices[0u64])
+        }
+    }
+    .None
+}
+
+/// Core session-scoped file read cache operating directly on UTF-8 content.
+/// Performs zero SQLite/FTS5 writes on unchanged stub cache hits.
+pub fn read_file_cached(
+    mut db: bsqlite.Database,
+    session_id: str,
+    canonical_path: str,
+    full_text: str,
+    mode: ReadMode,
+    fresh: bool
+) -> ReadResult needs { std.sys.Clock, std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let file_sha = kite_ctx.core.sha256_hex(full_text)
+    let short_sha = file_sha[0u64..12u64].clone()
+    let lines_cnt = full_text.lines().len()
+    let total_lines: u64 = if lines_cnt < 1u64 { 1u64 } else { lines_cnt }
+
+    let (req_start, req_end) = match mode {
+        .Lines { start, end } => {
+            let s = if start < total_lines { start } else { total_lines }
+            let e = if end < total_lines { end } else { total_lines }
+            (s, e)
+        }
+        _ => (1u64, total_lines)
+    }
+
+    let raw_slice = extract_slice(full_text, req_start, req_end)
+    let raw_tokens = kite_ctx.core.estimate_tokens(raw_slice)
+    let fresh_reads = fetch_fresh_reads(mut db, session_id, canonical_path)?
+    let next_turn = fetch_max_turn_index(mut db, session_id, canonical_path)? + 1u64
+
+    // Case 1: Unchanged file already read in this session covering the requested range.
+    // Checked BEFORE ccr_put so stub cache hits perform zero SQLite/FTS5 writes.
+    let is_structural = match mode {
+        .Signatures => true
+        .Map => true
+        _ => false
+    }
+    if !fresh && !is_structural {
+        if find_covering_fresh_read_idx(fresh_reads.view_of(), file_sha, req_start, req_end) is .Some(prev_idx) {
+            let prev_turn = fresh_reads[prev_idx].turn_index
+            let prev_ccr = fresh_reads[prev_idx].ccr_hash.clone()
+            let stub = "[Unchanged since read #${prev_turn} — sha256:${short_sha} lines:${req_start}-${req_end}. Pass --fresh or kite ctx retrieve ${prev_ccr} for full text]"
+            let delivered_tokens = kite_ctx.core.estimate_tokens(stub)
+            return ReadResult {
+                path: canonical_path.clone()
+                sha256: move file_sha
+                mode: "stub"
+                content: move stub
+                raw_tokens: raw_tokens
+                delivered_tokens: delivered_tokens
+                tokens_saved: sat_sub(raw_tokens, delivered_tokens)
+                deduplicated: true
+                delta_diff: false
+                ccr_hash: move prev_ccr
+                turn_index: prev_turn
+            }
+        }
+    }
+
+    // Cache full snapshot in CCR only on cache miss / delta / structural read.
+    let ccr_hash = if !full_text.is_empty() {
+        ccr_put(mut db, full_text, "file:${canonical_path}", "read_cache", "read", DEFAULT_CCR_TTL_SECS, DEFAULT_CCR_MAX_ENTRIES)?
+    } else {
+        ""
+    }
+
+    // Case 2: File changed on disk since prior read -> emit delta diff for Auto/Diff.
+    let is_auto_or_diff = match mode {
+        .Auto => true
+        .Diff => true
+        _ => false
+    }
+    if fresh_reads.len() > 0u64 && is_auto_or_diff && !fresh {
+        let prev_sha = fresh_reads[0u64].sha256.clone()
+        if prev_sha != file_sha {
+            let prev_snap = fresh_reads[0u64].content_snapshot.clone()
+            let prev_turn = fresh_reads[0u64].turn_index
+            let diff_body = compute_line_diff(prev_snap, full_text, canonical_path)
+            let combined = "[Modified since read #${prev_turn} (sha256:${short_sha}, ${total_lines} lines) — showing diff delta]\n${diff_body}"
+            let is_delta = kite_ctx.core.estimate_tokens(combined) < raw_tokens
+            let content = if is_delta { move combined } else { raw_slice.clone() }
+            let out_mode = if is_delta { "diff" } else { "full" }
+
+            for old in fresh_reads {
+                if old.sha256 != file_sha {
+                    mark_prior_status(mut db, old.id, .Stale)?
+                }
+            }
+            let delivered_tokens = kite_ctx.core.estimate_tokens(content)
+            insert_read_record(mut db, session_id, canonical_path, file_sha, out_mode, 1u64, total_lines, next_turn, ccr_hash, full_text, delivered_tokens)?
+            return ReadResult {
+                path: canonical_path.clone()
+                sha256: move file_sha
+                mode: out_mode
+                content: move content
+                raw_tokens: raw_tokens
+                delivered_tokens: delivered_tokens
+                tokens_saved: sat_sub(raw_tokens, delivered_tokens)
+                deduplicated: false
+                delta_diff: is_delta
+                ccr_hash: move ccr_hash
+                turn_index: next_turn
+            }
+        }
+    }
+
+    // Case 3: Fresh delivery in requested structural/slice/full mode.
+    let content = match mode {
+        .Auto => raw_slice
+        .Full => raw_slice
+        .Lines { start: _, end: _ } => raw_slice
+        .Signatures => extract_signatures(canonical_path, full_text)
+        .Map => extract_map(canonical_path, full_text)
+        .Diff => {
+            if fresh_reads.len() > 0u64 {
+                compute_line_diff(fresh_reads[0u64].content_snapshot, full_text, canonical_path)
+            } else {
+                raw_slice
+            }
+        }
+    }
+
+    let (stored_start, stored_end) = if is_structural {
+        (0u64, 0u64)
+    } else {
+        (req_start, req_end)
+    }
+
+    for prev in fresh_reads {
+        if prev.sha256 != file_sha {
+            mark_prior_status(mut db, prev.id, .Stale)?
+        } else if stored_start == 0u64 && stored_end == 0u64 {
+            if prev.line_start == 0u64 && prev.line_end == 0u64 {
+                mark_prior_status(mut db, prev.id, .Superseded)?
+            }
+        } else if prev.line_start > 0u64 && stored_start <= prev.line_start && prev.line_end <= stored_end {
+            mark_prior_status(mut db, prev.id, .Superseded)?
+        }
+    }
+
+    let delivered_tokens = kite_ctx.core.estimate_tokens(content)
+    let mode_label = ReadMode.label(mode)
+    insert_read_record(mut db, session_id, canonical_path, file_sha, mode_label, stored_start, stored_end, next_turn, ccr_hash, full_text, delivered_tokens)?
+
+    ReadResult {
+        path: canonical_path.clone()
+        sha256: move file_sha
+        mode: move mode_label
+        content: move content
+        raw_tokens: raw_tokens
+        delivered_tokens: delivered_tokens
+        tokens_saved: sat_sub(raw_tokens, delivered_tokens)
+        deduplicated: false
+        delta_diff: false
+        ccr_hash: move ccr_hash
+        turn_index: next_turn
+    }
+}
+
+/// Count read records per lifecycle status `(fresh, stale, superseded)` for a session.
+pub fn read_lifecycle_counts(mut db: bsqlite.Database, session_id: str) -> (u64, u64, u64) needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let sql = "SELECT status, COUNT(*) FROM read_records WHERE session_id = ?1 GROUP BY status"
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id.clone())]
+    let rs = db_query_r(mut db, sql, p.view_of())?
+    let fresh_cnt: u64 = 0u64
+    let stale_cnt: u64 = 0u64
+    let sup_cnt: u64 = 0u64
+    let r: u64 = 0u64
+    while r < rs.rows.len() {
+        let status = rs.rows[r].vals[0u64].as_str() ?? ""
+        let cnt_raw = rs.rows[r].vals[1u64].as_i64() ?? 0i64
+        let cnt = if cnt_raw < 0i64 { 0u64 } else { cnt_raw.to_u64() }
+        match status {
+            "fresh" => fresh_cnt = cnt
+            "stale" => stale_cnt = cnt
+            "superseded" => sup_cnt = cnt
+            _ => {}
+        }
+        r += 1u64
+    }
+    (fresh_cnt, stale_cnt, sup_cnt)
+}
+
+// ---------------------------------------------------------------------------
+// Multi-language structural outliner (15+ formats)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum LangGroup {
+    Rust
+    TsJs
+    Python
+    Go
+    CCpp
+    Java
+    Kotlin
+    CSharp
+    Swift
+    HtmlComponent
+    Css
+    Shell
+    Markdown
+    Json
+    YamlToml
+    Sql
+    RubyPhp
+    Generic
+}
+
+priv fn path_extension_lower(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0u64 {
+        let b = path.byte(i - 1u64)
+        if b == 47u8 || b == 92u8 {
+            return ""
+        }
+        if b == 46u8 {
+            return std.text.ascii_lower_str(path[i..n].clone())
+        }
+        i -= 1u64
+    }
+    ""
+}
+
+priv fn path_file_name_lower(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0u64 {
+        let b = path.byte(i - 1u64)
+        if b == 47u8 || b == 92u8 {
+            return std.text.ascii_lower_str(path[i..n].clone())
+        }
+        i -= 1u64
+    }
+    std.text.ascii_lower_str(path)
+}
+
+priv fn lang_from_path(path: str) -> LangGroup {
+    let ext = path_extension_lower(path)
+    match ext {
+        "rs" => .Rust
+        "ts" => .TsJs
+        "tsx" => .TsJs
+        "js" => .TsJs
+        "jsx" => .TsJs
+        "mjs" => .TsJs
+        "mts" => .TsJs
+        "cjs" => .TsJs
+        "cts" => .TsJs
+        "py" => .Python
+        "pyi" => .Python
+        "go" => .Go
+        "c" => .CCpp
+        "h" => .CCpp
+        "cpp" => .CCpp
+        "cc" => .CCpp
+        "cxx" => .CCpp
+        "hpp" => .CCpp
+        "hh" => .CCpp
+        "hxx" => .CCpp
+        "java" => .Java
+        "kt" => .Kotlin
+        "kts" => .Kotlin
+        "cs" => .CSharp
+        "swift" => .Swift
+        "html" => .HtmlComponent
+        "htm" => .HtmlComponent
+        "vue" => .HtmlComponent
+        "svelte" => .HtmlComponent
+        "astro" => .HtmlComponent
+        "css" => .Css
+        "scss" => .Css
+        "less" => .Css
+        "sh" => .Shell
+        "bash" => .Shell
+        "zsh" => .Shell
+        "ps1" => .Shell
+        "psm1" => .Shell
+        "md" => .Markdown
+        "mdx" => .Markdown
+        "json" => .Json
+        "jsonc" => .Json
+        "yaml" => .YamlToml
+        "yml" => .YamlToml
+        "toml" => .YamlToml
+        "sql" => .Sql
+        "rb" => .RubyPhp
+        "php" => .RubyPhp
+        _ => {
+            let name = path_file_name_lower(path)
+            if name == "makefile" || name == "dockerfile" {
+                .Shell
+            } else {
+                .Generic
+            }
+        }
+    }
+}
+
+priv fn is_toml_path(path: str) -> bool {
+    path_extension_lower(path) == "toml"
+}
+
+priv struct LexerState {
+    block_comment_depth: u64
+    raw_string_hashes: Option<u64>
+    py_triple_byte: u8
+    backtick_string: bool
+    html_comment: bool
+    md_fence_byte: u8
+    embedded_lang: Option<LangGroup>
+}
+
+priv fn new_lexer_state() -> LexerState {
+    LexerState {
+        block_comment_depth: 0u64
+        raw_string_hashes: .None
+        py_triple_byte: 0u8
+        backtick_string: false
+        html_comment: false
+        md_fence_byte: 0u8
+        embedded_lang: .None
+    }
+}
+
+priv fn trim_start_view(s: str) -> view str {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    s[i..n]
+}
+
+priv fn trim_end_str(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end].clone()
+}
+
+priv fn is_ascii_alnum_or_us(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+priv fn is_ascii_alpha_or_us(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+priv fn scan_code_line(line: str, lang: LangGroup, mut state: LexerState) -> str {
+    if lang == .Markdown {
+        let t: view str = trim_start_view(line)
+        if state.md_fence_byte != 0u8 {
+            let expected = if state.md_fence_byte == 96u8 { "```" } else { "~~~" }
+            if t.starts_with(expected) {
+                state.md_fence_byte = 0u8
+            }
+            return ""
+        }
+        if t.starts_with("```") {
+            state.md_fence_byte = 96u8
+            return ""
+        }
+        if t.starts_with("~~~") {
+            state.md_fence_byte = 126u8
+            return ""
+        }
+        return line.clone()
+    }
+
+    if lang == .Python {
+        return scan_python_line(line, mut state)
+    }
+
+    if lang == .HtmlComponent {
+        let trimmed_lower = std.text.ascii_lower_str(line.trim())
+        if state.html_comment {
+            let end_pos = line.find("-->") catch {
+                _ => return ""
+            }
+            state.html_comment = false
+            return line[(end_pos + 3u64)..line.len()].clone()
+        }
+        let has_start = line.find("<!--") catch {
+            _ => std.u64.MAX
+        }
+        if has_start != std.u64.MAX {
+            let rest_start = has_start + 4u64
+            let rel_end = line.find_from("-->", rest_start) catch {
+                _ => std.u64.MAX
+            }
+            if rel_end != std.u64.MAX {
+                let buf = std.bytes.Bytes.with_capacity(line.len())
+                buf.push_str(line[0u64..has_start])
+                buf.push_str(line[(rel_end + 3u64)..line.len()])
+                return std.bytes.Bytes.into_str(move buf) catch {
+                    _ => ""
+                }
+            }
+            state.html_comment = true
+            return line[0u64..has_start].clone()
+        }
+        if state.embedded_lang is .Some(inner) {
+            if (inner == .TsJs && trimmed_lower.starts_with("</script")) || (inner == .Css && trimmed_lower.starts_with("</style")) {
+                state.embedded_lang = .None
+                return line.clone()
+            }
+            return scan_c_like_line(line, inner, mut state)
+        }
+        if trimmed_lower.starts_with("<script") && !trimmed_lower.contains("</script") {
+            state.embedded_lang = .Some(.TsJs)
+        } else if trimmed_lower.starts_with("<style") && !trimmed_lower.contains("</style") {
+            state.embedded_lang = .Some(.Css)
+        }
+        return line.clone()
+    }
+
+    if lang == .YamlToml || lang == .Shell {
+        return strip_hash_comment(line)
+    }
+
+    scan_c_like_line(line, lang, mut state)
+}
+
+priv fn strip_hash_comment(line: str) -> str {
+    let n = line.len()
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if in_double {
+            if b == 92u8 {
+                i += 2u64
+                continue
+            }
+            if b == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39u8 {
+                in_single = false
+            }
+        } else if b == 34u8 {
+            in_double = true
+        } else if b == 39u8 {
+            in_single = true
+        } else if b == 35u8 {
+            return line[0u64..i].clone()
+        }
+        i += 1u64
+    }
+    line.clone()
+}
+
+priv fn scan_python_line(line: str, mut state: LexerState) -> str {
+    let n = line.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let in_quote: u8 = 0u8
+
+    while i < n {
+        let b = line.byte(i)
+        if state.py_triple_byte != 0u8 {
+            let d = state.py_triple_byte
+            if i + 3u64 <= n && line.byte(i) == d && line.byte(i + 1u64) == d && line.byte(i + 2u64) == d {
+                state.py_triple_byte = 0u8
+                i += 3u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if in_quote != 0u8 {
+            out.push_byte(b)
+            if b == 92u8 && i + 1u64 < n {
+                out.push_byte(line.byte(i + 1u64))
+                i += 2u64
+                continue
+            }
+            if b == in_quote {
+                in_quote = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if i + 3u64 <= n && b == 34u8 && line.byte(i + 1u64) == 34u8 && line.byte(i + 2u64) == 34u8 {
+            state.py_triple_byte = 34u8
+            i += 3u64
+            continue
+        }
+        if i + 3u64 <= n && b == 39u8 && line.byte(i + 1u64) == 39u8 && line.byte(i + 2u64) == 39u8 {
+            state.py_triple_byte = 39u8
+            i += 3u64
+            continue
+        }
+        if b == 35u8 {
+            break
+        }
+        if b == 34u8 || b == 39u8 {
+            in_quote = b
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn match_rust_raw_string_start(line: str, i: u64) -> Option<(u64, u64)> {
+    let n = line.len()
+    let prev_ok = i == 0u64 || !is_ascii_alnum_or_us(line.byte(i - 1u64))
+    if !prev_ok {
+        return .None
+    }
+    let b = line.byte(i)
+    let start_r: u64 = if b == 114u8 {
+        i
+    } else if (b == 98u8 || b == 99u8) && i + 1u64 < n && line.byte(i + 1u64) == 114u8 {
+        i + 1u64
+    } else {
+        return .None
+    }
+    let j = start_r + 1u64
+    let hashes: u64 = 0u64
+    while j < n && line.byte(j) == 35u8 {
+        hashes += 1u64
+        j += 1u64
+    }
+    if j < n && line.byte(j) == 34u8 {
+        .Some((j + 1u64 - i, hashes))
+    } else {
+        .None
+    }
+}
+
+priv fn is_rust_lifetime(line: str, i: u64) -> bool {
+    let n = line.len()
+    if i + 1u64 >= n {
+        return false
+    }
+    let next = line.byte(i + 1u64)
+    if !is_ascii_alpha_or_us(next) {
+        return false
+    }
+    if i + 2u64 < n && line.byte(i + 2u64) == 39u8 {
+        return false
+    }
+    true
+}
+
+priv fn scan_c_like_line(line: str, lang: LangGroup, mut state: LexerState) -> str {
+    let n = line.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let in_quote: u8 = 0u8
+
+    while i < n {
+        let b = line.byte(i)
+        if state.raw_string_hashes is .Some(hashes) {
+            if b == 34u8 {
+                let matched = true
+                let h: u64 = 0u64
+                while h < hashes {
+                    if i + 1u64 + h >= n || line.byte(i + 1u64 + h) != 35u8 {
+                        matched = false
+                        break
+                    }
+                    h += 1u64
+                }
+                if matched {
+                    state.raw_string_hashes = .None
+                    i += 1u64 + hashes
+                    continue
+                }
+            }
+            i += 1u64
+            continue
+        }
+
+        if state.block_comment_depth > 0u64 {
+            if lang == .Rust && i + 1u64 < n && b == 47u8 && line.byte(i + 1u64) == 42u8 {
+                state.block_comment_depth += 1u64
+                i += 2u64
+                continue
+            }
+            if i + 1u64 < n && b == 42u8 && line.byte(i + 1u64) == 47u8 {
+                state.block_comment_depth -= 1u64
+                i += 2u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+
+        if state.backtick_string {
+            if b == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if b == 96u8 {
+                state.backtick_string = false
+            }
+            i += 1u64
+            continue
+        }
+
+        if in_quote != 0u8 {
+            out.push_byte(b)
+            if b == 92u8 && i + 1u64 < n {
+                out.push_byte(line.byte(i + 1u64))
+                i += 2u64
+                continue
+            }
+            if b == in_quote {
+                in_quote = 0u8
+            }
+            i += 1u64
+            continue
+        }
+
+        if i + 1u64 < n && b == 47u8 && line.byte(i + 1u64) == 42u8 {
+            state.block_comment_depth = 1u64
+            i += 2u64
+            continue
+        }
+        if i + 1u64 < n && b == 47u8 && line.byte(i + 1u64) == 47u8 {
+            break
+        }
+        if lang == .Sql && i + 1u64 < n && b == 45u8 && line.byte(i + 1u64) == 45u8 {
+            break
+        }
+        if lang == .RubyPhp && b == 35u8 {
+            break
+        }
+
+        if lang == .Rust {
+            if match_rust_raw_string_start(line, i) is .Some(pair) {
+                state.raw_string_hashes = .Some(pair.1)
+                out.push_str("\"\"")
+                i += pair.0
+                continue
+            }
+        }
+
+        if (lang == .TsJs || lang == .Go) && b == 96u8 {
+            state.backtick_string = true
+            out.push_str("\"\"")
+            i += 1u64
+            continue
+        }
+
+        if b == 34u8 || (b == 39u8 && (lang != .Rust || !is_rust_lifetime(line, i))) {
+            in_quote = b
+        }
+
+        out.push_byte(b)
+        i += 1u64
+    }
+
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn count_brace_delta(code_line: str) -> (u64, u64) {
+    let n = code_line.len()
+    let opens: u64 = 0u64
+    let closes: u64 = 0u64
+    let in_quote: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let b = code_line.byte(i)
+        if in_quote != 0u8 {
+            if b == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if b == in_quote {
+                in_quote = 0u8
+            }
+        } else if b == 34u8 || b == 39u8 {
+            in_quote = b
+        } else if b == 123u8 {
+            opens += 1u64
+        } else if b == 125u8 {
+            closes += 1u64
+        }
+        i += 1u64
+    }
+    (opens, closes)
+}
+
+priv fn starts_with_any(s: str, prefixes: [str]) -> bool {
+    for p in prefixes {
+        if s.starts_with(p) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn matches_rust_symbol(trimmed: str, brace_depth: u64) -> bool {
+    if trimmed.starts_with("macro_rules!") {
+        return true
+    }
+    let after_vis = trimmed.clone()
+    if trimmed.starts_with("pub") {
+        let rest: view str = trim_start_view(trimmed[3u64..trimmed.len()])
+        if rest.starts_with("(") {
+            let close = rest.find(")") catch {
+                _ => return false
+            }
+            after_vis = trim_start_view(rest[(close + 1u64)..rest.len()]).to_owned()
+        } else if trimmed.starts_with("pub ") {
+            after_vis = rest.to_owned()
+        }
+    }
+    let is_vis_pub = trimmed.starts_with("pub ") || trimmed.starts_with("pub(")
+    let decls: Vec<str> = [
+        "fn ", "async fn ", "unsafe fn ", "const fn ", "const unsafe fn ", "async unsafe fn ",
+        "extern ", "struct ", "enum ", "trait ", "unsafe trait ", "impl ", "impl<",
+        "unsafe impl ", "mod ",
+    ]
+    if starts_with_any(after_vis, decls.view_of()) {
+        return true
+    }
+    if (is_vis_pub || brace_depth <= 1u64) && !after_vis.starts_with("const fn ") {
+        let items: Vec<str> = ["const ", "static ", "type "]
+        if starts_with_any(after_vis, items.view_of()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn matches_ts_js_symbol(trimmed: str, brace_depth: u64) -> bool {
+    let top_p: Vec<str> = [
+        "export ", "function ", "async function ", "interface ", "type ", "class ",
+        "abstract class ", "enum ", "declare ", "namespace ", "describe(", "describe (",
+        "it(", "it (", "test(", "test (", "suite(",
+        "app.get(", "app.post(", "app.put(", "app.patch(", "app.delete(", "app.use(",
+        "router.get(", "router.post(", "router.put(", "router.patch(", "router.delete(", "router.use(",
+    ]
+    if starts_with_any(trimmed, top_p.view_of()) {
+        return true
+    }
+    if brace_depth == 0u64 && (trimmed.starts_with("const ") || trimmed.starts_with("let ")) {
+        if trimmed.contains("=>") || trimmed.contains("= function") {
+            return true
+        }
+    }
+    if brace_depth >= 1u64 {
+        let mem_p: Vec<str> = [
+            "public ", "private ", "protected ", "static ", "async ",
+            "readonly ", "constructor(", "get ", "set ",
+        ]
+        if starts_with_any(trimmed, mem_p.view_of()) && trimmed.contains("(") {
+            return true
+        }
+        let paren = trimmed.find("(") catch {
+            _ => std.u64.MAX
+        }
+        if paren != std.u64.MAX {
+            let head: view str = trimmed[0u64..paren].trim_view()
+            if !head.is_empty() && head != "if" && head != "for" && head != "while" && head != "switch" && head != "catch" && head != "return" && head != "throw" && head != "await" {
+                let all_ident = true
+                let i: u64 = 0u64
+                while i < head.len() {
+                    let b = head.byte(i)
+                    if !is_ascii_alnum_or_us(b) && b != 36u8 {
+                        all_ident = false
+                        break
+                    }
+                    i += 1u64
+                }
+                if all_ident && (trimmed.ends_with("{") || trimmed.contains("): ")) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn matches_symbol_line(trimmed: str, raw_line: str, lang: LangGroup, brace_depth: u64, is_toml: bool) -> bool {
+    if trimmed.is_empty() {
+        return false
+    }
+    match lang {
+        .Rust => matches_rust_symbol(trimmed, brace_depth)
+        .TsJs => matches_ts_js_symbol(trimmed, brace_depth)
+        .Python => trimmed.starts_with("def ") || trimmed.starts_with("async def ") || trimmed.starts_with("class ")
+        .Go => {
+            trimmed.starts_with("package ")
+                || trimmed.starts_with("func ")
+                || trimmed.starts_with("type ")
+                || (brace_depth == 0u64 && (trimmed.starts_with("const ") || trimmed.starts_with("var ")))
+        }
+        .CCpp => {
+            let p: Vec<str> = ["struct ", "class ", "enum ", "union ", "namespace ", "template<", "template <", "typedef ", "#define "]
+            if starts_with_any(trimmed, p.view_of()) {
+                return true
+            }
+            let kw: Vec<str> = ["if ", "if(", "for ", "for(", "while ", "while(", "switch ", "switch(", "return "]
+            brace_depth <= 1u64 && trimmed.contains("(") && (trimmed.ends_with("{") || trimmed.ends_with(")") || trimmed.ends_with(";")) && !starts_with_any(trimmed, kw.view_of())
+        }
+        .Java => {
+            let p1: Vec<str> = ["package ", "class ", "interface ", "enum ", "record ", "@interface "]
+            if starts_with_any(trimmed, p1.view_of()) {
+                return true
+            }
+            let p2: Vec<str> = ["public ", "private ", "protected ", "static ", "abstract ", "final ", "synchronized "]
+            brace_depth <= 2u64 && starts_with_any(trimmed, p2.view_of()) && (trimmed.contains("class ") || trimmed.contains("interface ") || trimmed.contains("enum ") || trimmed.contains("record ") || trimmed.contains("("))
+        }
+        .Kotlin => {
+            let p: Vec<str> = [
+                "package ", "class ", "data class ", "sealed class ", "sealed interface ",
+                "enum class ", "interface ", "object ", "fun ", "suspend fun ", "inline fun ",
+                "override fun ", "private fun ", "internal fun ", "protected fun ", "typealias ",
+            ]
+            starts_with_any(trimmed, p.view_of())
+        }
+        .CSharp => {
+            let p1: Vec<str> = ["namespace ", "class ", "struct ", "interface ", "enum ", "record ", "delegate "]
+            if starts_with_any(trimmed, p1.view_of()) {
+                return true
+            }
+            let p2: Vec<str> = ["public ", "private ", "internal ", "protected ", "static ", "async ", "override ", "virtual "]
+            brace_depth <= 2u64 && starts_with_any(trimmed, p2.view_of()) && (trimmed.contains("class ") || trimmed.contains("struct ") || trimmed.contains("interface ") || trimmed.contains("record ") || trimmed.contains("("))
+        }
+        .Swift => {
+            let p: Vec<str> = [
+                "struct ", "class ", "enum ", "protocol ", "extension ", "actor ",
+                "func ", "init(", "typealias ", "public ", "private ", "internal ",
+                "open ", "fileprivate ",
+            ]
+            starts_with_any(trimmed, p.view_of())
+        }
+        .HtmlComponent => {
+            let lower = std.text.ascii_lower_str(trimmed)
+            let p: Vec<str> = [
+                "<template", "<script", "<style", "<main", "<header", "<footer",
+                "<nav", "<section", "<form", "<dialog", "<h1", "<h2", "<h3", "<slot",
+            ]
+            starts_with_any(lower, p.view_of()) || (lower.starts_with("<") && !lower.starts_with("</") && lower.contains(" id="))
+        }
+        .Css => {
+            let p: Vec<str> = ["@media ", "@keyframes ", "@layer ", "@mixin ", "@function ", "@font-face"]
+            if starts_with_any(trimmed, p.view_of()) {
+                return true
+            }
+            if brace_depth == 0u64 && trimmed.ends_with("{") {
+                return true
+            }
+            trimmed.starts_with("--") && trimmed.contains(":") && brace_depth <= 1u64
+        }
+        .Shell => {
+            let p: Vec<str> = ["function ", "filter ", "class ", "enum ", "alias "]
+            if starts_with_any(trimmed, p.view_of()) {
+                return true
+            }
+            let idx = trimmed.find("()") catch {
+                _ => return false
+            }
+            let name: view str = trimmed[0u64..idx].trim_view()
+            if name.is_empty() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < name.len() {
+                let b = name.byte(i)
+                if !is_ascii_alnum_or_us(b) && b != 45u8 {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        }
+        .Markdown => trimmed.starts_with("#")
+        .Json => brace_depth >= 1u64 && brace_depth <= 2u64 && trimmed.starts_with("\"") && trimmed.contains("\":")
+        .YamlToml => {
+            if is_toml {
+                (trimmed.starts_with("[") && trimmed.ends_with("]"))
+                    || (!raw_line.starts_with(" ") && !raw_line.starts_with("\t") && trimmed.contains("="))
+            } else {
+                let indent = raw_line.len() - trim_start_view(raw_line).len()
+                indent <= 2u64 && !trimmed.starts_with("-") && trimmed.contains(":") && (trimmed.ends_with(":") || trimmed.contains(": "))
+            }
+        }
+        .Sql => {
+            let up = ascii_upper_str(trimmed)
+            let p: Vec<str> = [
+                "CREATE TABLE ", "CREATE OR REPLACE ", "CREATE VIEW ", "CREATE UNIQUE INDEX ",
+                "CREATE INDEX ", "CREATE FUNCTION ", "CREATE PROCEDURE ", "CREATE TRIGGER ",
+                "CREATE TYPE ", "ALTER TABLE ",
+            ]
+            starts_with_any(up, p.view_of())
+        }
+        .RubyPhp => {
+            let p: Vec<str> = [
+                "module ", "class ", "def ", "namespace ", "interface ", "trait ", "enum ",
+                "function ", "public function ", "private function ", "protected function ", "static function ",
+            ]
+            starts_with_any(trimmed, p.view_of())
+        }
+        .Generic => {
+            let p: Vec<str> = [
+                "fn ", "pub fn ", "def ", "class ", "function ", "export ",
+                "func ", "type ", "struct ", "interface ", "#",
+            ]
+            starts_with_any(trimmed, p.view_of())
+        }
+    }
+}
+
+/// Extract structured symbols with `[start_line, end_line]` spans across 15+ language/config groups,
+/// skipping block comments, Rust raw strings, template literals, Markdown fenced blocks, and Python docstrings.
+pub fn extract_outline_symbols(path: str, text: str) -> Vec<OutlineSymbol> {
+    let lang = lang_from_path(path)
+    let is_toml = is_toml_path(path)
+    let lines = text.lines()
+    let symbols: Vec<OutlineSymbol> = []
+    if lines.len() == 0u64 {
+        return symbols
+    }
+
+    let state = new_lexer_state()
+    let brace_depth: u64 = 0u64
+    let open_brace_syms: Vec<(u64, u64)> = []
+    let indent_stack: Vec<(u64, u64)> = []
+    let md_stack: Vec<(u64, u64)> = []
+    let toml_open: Option<u64> = .None
+    let pending_brace_sym: Option<(u64, u64)> = .None
+
+    let idx: u64 = 0u64
+    while idx < lines.len() {
+        let raw_line = lines[idx]
+        let line_no = idx + 1u64
+        let effective_lang = if lang == .HtmlComponent {
+            state.embedded_lang ?? .HtmlComponent
+        } else {
+            lang
+        }
+        let code_line = scan_code_line(raw_line, lang, mut state)
+        let trimmed = code_line.trim()
+        let (opens, closes) = count_brace_delta(code_line)
+        let depth_before = brace_depth
+
+        if matches_symbol_line(trimmed, raw_line, effective_lang, depth_before, is_toml) {
+            let sym_idx = symbols.len()
+            let sig = trim_end_str(raw_line)
+            symbols.push(OutlineSymbol {
+                start_line: line_no
+                end_line: line_no
+                signature: move sig
+            })
+
+            match effective_lang {
+                .Markdown => {
+                    let level: u64 = 0u64
+                    while level < trimmed.len() && trimmed.byte(level) == 35u8 {
+                        level += 1u64
+                    }
+                    while md_stack.len() > 0u64 {
+                        let top = md_stack[md_stack.len() - 1u64]
+                        if top.1 >= level {
+                            let end_cand = sat_sub(line_no, 1u64)
+                            let st = symbols[top.0].start_line
+                            symbols[top.0].end_line = if end_cand > st { end_cand } else { st }
+                            let _ = md_stack.pop() catch { _ => (0u64, 0u64) }
+                        } else {
+                            break
+                        }
+                    }
+                    md_stack.push((sym_idx, level))
+                }
+                .Python => {
+                    let indent = raw_line.len() - trim_start_view(raw_line).len()
+                    while indent_stack.len() > 0u64 {
+                        let top = indent_stack[indent_stack.len() - 1u64]
+                        if top.1 >= indent {
+                            let end_cand = sat_sub(line_no, 1u64)
+                            let st = symbols[top.0].start_line
+                            symbols[top.0].end_line = if end_cand > st { end_cand } else { st }
+                            let _ = indent_stack.pop() catch { _ => (0u64, 0u64) }
+                        } else {
+                            break
+                        }
+                    }
+                    indent_stack.push((sym_idx, indent))
+                }
+                .YamlToml => {
+                    if is_toml && trimmed.starts_with("[") {
+                        if toml_open is .Some(prev_idx) {
+                            let end_cand = sat_sub(line_no, 1u64)
+                            let st = symbols[prev_idx].start_line
+                            symbols[prev_idx].end_line = if end_cand > st { end_cand } else { st }
+                        }
+                        toml_open = .Some(sym_idx)
+                    }
+                }
+                _ => {
+                    if opens > closes {
+                        open_brace_syms.push((sym_idx, depth_before))
+                        pending_brace_sym = .None
+                    } else if opens == 0u64 && !trimmed.ends_with(";") {
+                        pending_brace_sym = .Some((sym_idx, depth_before))
+                    }
+                }
+            }
+        } else if pending_brace_sym is .Some(p) {
+            if opens > closes {
+                open_brace_syms.push((p.0, p.1))
+                pending_brace_sym = .None
+            } else if trimmed.ends_with(";") || line_no > symbols[p.0].start_line + 4u64 {
+                pending_brace_sym = .None
+            }
+        }
+
+        brace_depth = brace_depth + opens
+        let c: u64 = 0u64
+        while c < closes {
+            brace_depth = sat_sub(brace_depth, 1u64)
+            while open_brace_syms.len() > 0u64 {
+                let top = open_brace_syms[open_brace_syms.len() - 1u64]
+                if brace_depth <= top.1 {
+                    symbols[top.0].end_line = line_no
+                    let _ = open_brace_syms.pop() catch { _ => (0u64, 0u64) }
+                } else {
+                    break
+                }
+            }
+            c += 1u64
+        }
+        idx += 1u64
+    }
+
+    let total_lines = lines.len()
+    for item in md_stack {
+        symbols[item.0].end_line = total_lines
+    }
+    for item in indent_stack {
+        symbols[item.0].end_line = total_lines
+    }
+    if toml_open is .Some(prev_idx) {
+        symbols[prev_idx].end_line = total_lines
+    }
+    symbols
+}
+
+/// Format extracted structural symbols as compact `[start-end] signature` outline lines.
+pub fn extract_file_outline(path: str, text: str) -> str {
+    let symbols = extract_outline_symbols(path, text)
+    if symbols.len() == 0u64 {
+        return extract_slice(text, 1u64, 30u64)
+    }
+    let out: Vec<str> = []
+    for s in symbols {
+        out.push("[${s.start_line}-${s.end_line}] ${s.signature}")
+    }
+    std.text.join(out, "\n")
+}
+
+/// Extract structural API signatures (`line: signature`).
+pub fn extract_signatures(path: str, content: str) -> str {
+    let symbols = extract_outline_symbols(path, content)
+    if symbols.len() == 0u64 {
+        return extract_slice(content, 1u64, 30u64)
+    }
+    let out: Vec<str> = []
+    for s in symbols {
+        out.push("${s.start_line}: ${s.signature}")
+    }
+    std.text.join(out, "\n")
+}
+
+/// Extract high-level module map (imports + declarations + line count).
+pub fn extract_map(path: str, content: str) -> str {
+    let lines = content.lines()
+    let total = lines.len()
+    let lang = lang_from_path(path)
+    let state = new_lexer_state()
+    let imports: Vec<str> = []
+
+    let idx: u64 = 0u64
+    while idx < total {
+        let line = lines[idx]
+        let code = scan_code_line(line, lang, mut state)
+        let t: view str = code.trim_view()
+        if t.starts_with("use ") || t.starts_with("import ") || t.starts_with("from ") || t.starts_with("#include ") || t.starts_with("require(") {
+            let line_no = idx + 1u64
+            imports.push("${line_no}: ${line.trim_view()}")
+        }
+        idx += 1u64
+    }
+
+    let sigs = extract_signatures(path, content)
+    let out: Vec<str> = ["file: ${path} (${total} lines)"]
+    if imports.len() > 0u64 {
+        out.push("imports (${imports.len()}):")
+        let take = if imports.len() > 20u64 { 20u64 } else { imports.len() }
+        let i: u64 = 0u64
+        while i < take {
+            out.push(imports[i].clone())
+            i += 1u64
+        }
+    }
+    if !sigs.is_empty() {
+        out.push("symbols:")
+        out.push(move sigs)
+    }
+    std.text.join(out, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Line-level unified diff (Myers + patience anchor fallback)
+// ---------------------------------------------------------------------------
+
+priv enum DiffOp {
+    Keep { old_line: u64, new_line: u64, text: str }
+    Del { old_line: u64, text: str }
+    Add { new_line: u64, text: str }
+}
+
+priv const MAX_MYERS_EDIT_DISTANCE: u64 = 2000u64
+
+/// Line-level diff yielding unified-style `@@ -old +new @@` hunks.
+pub fn compute_line_diff(old: str, new: str, path: str) -> str {
+    let a = old.lines()
+    let b = new.lines()
+    if a.len() == b.len() {
+        let same = true
+        let k: u64 = 0u64
+        while k < a.len() {
+            if a[k] != b[k] {
+                same = false
+                break
+            }
+            k += 1u64
+        }
+        if same {
+            return ""
+        }
+    }
+
+    let prefix: u64 = 0u64
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1u64
+    }
+    let suffix: u64 = 0u64
+    while suffix < (a.len() - prefix) && suffix < (b.len() - prefix) && a[a.len() - 1u64 - suffix] == b[b.len() - 1u64 - suffix] {
+        suffix += 1u64
+    }
+
+    let ops: Vec<DiffOp> = []
+    let p_i: u64 = 0u64
+    while p_i < prefix {
+        ops.push(.Keep { old_line: p_i + 1u64, new_line: p_i + 1u64, text: a[p_i].clone() })
+        p_i += 1u64
+    }
+
+    let a_mid: Vec<str> = []
+    let am = prefix
+    while am < (a.len() - suffix) {
+        a_mid.push(a[am].clone())
+        am += 1u64
+    }
+    let b_mid: Vec<str> = []
+    let bm = prefix
+    while bm < (b.len() - suffix) {
+        b_mid.push(b[bm].clone())
+        bm += 1u64
+    }
+    diff_slice_bounded(a_mid.view_of(), b_mid.view_of(), prefix, prefix, mut ops)
+
+    let a_suf_start = a.len() - suffix
+    let b_suf_start = b.len() - suffix
+    let s_k: u64 = 0u64
+    while s_k < suffix {
+        ops.push(.Keep { old_line: a_suf_start + s_k + 1u64, new_line: b_suf_start + s_k + 1u64, text: a[a_suf_start + s_k].clone() })
+        s_k += 1u64
+    }
+
+    let changed_indices: Vec<u64> = []
+    let oi: u64 = 0u64
+    while oi < ops.len() {
+        let is_keep = match ops[oi] {
+            .Keep { old_line: _, new_line: _, text: _ } => true
+            _ => false
+        }
+        if !is_keep {
+            changed_indices.push(oi)
+        }
+        oi += 1u64
+    }
+    if changed_indices.len() == 0u64 {
+        return ""
+    }
+
+    let out: Vec<str> = ["--- ${path}", "+++ ${path}"]
+    let context: u64 = 2u64
+    let idx: u64 = 0u64
+    while idx < changed_indices.len() {
+        let start = sat_sub(changed_indices[idx], context)
+        let end = changed_indices[idx] + context + 1u64
+        if end > ops.len() {
+            end = ops.len()
+        }
+        while idx + 1u64 < changed_indices.len() && sat_sub(changed_indices[idx + 1u64], context) <= end {
+            idx += 1u64
+            end = changed_indices[idx] + context + 1u64
+            if end > ops.len() {
+                end = ops.len()
+            }
+        }
+
+        let old_start: u64 = 1u64
+        let found_old = false
+        let new_start: u64 = 1u64
+        let found_new = false
+        let h = start
+        while h < end {
+            match ops[h] {
+                .Keep { old_line, new_line, text: _ } => {
+                    if !found_old {
+                        old_start = old_line
+                        found_old = true
+                    }
+                    if !found_new {
+                        new_start = new_line
+                        found_new = true
+                    }
+                }
+                .Del { old_line, text: _ } => {
+                    if !found_old {
+                        old_start = old_line
+                        found_old = true
+                    }
+                }
+                .Add { new_line, text: _ } => {
+                    if !found_new {
+                        new_start = new_line
+                        found_new = true
+                    }
+                }
+            }
+            if found_old && found_new {
+                break
+            }
+            h += 1u64
+        }
+        out.push("@@ -${old_start} +${new_start} @@")
+
+        let j = start
+        while j < end {
+            match ops[j] {
+                .Keep { old_line: _, new_line: _, text } => out.push(" ${text}")
+                .Del { old_line: _, text } => out.push("-${text}")
+                .Add { new_line: _, text } => out.push("+${text}")
+            }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn diff_slice_bounded(a: [str], b: [str], a_off: u64, b_off: u64, mut ops: Vec<DiffOp>) {
+    if a.len() == 0u64 {
+        let j: u64 = 0u64
+        while j < b.len() {
+            ops.push(.Add { new_line: b_off + j + 1u64, text: b[j].clone() })
+            j += 1u64
+        }
+        return
+    }
+    if b.len() == 0u64 {
+        let i: u64 = 0u64
+        while i < a.len() {
+            ops.push(.Del { old_line: a_off + i + 1u64, text: a[i].clone() })
+            i += 1u64
+        }
+        return
+    }
+
+    if myers_diff_into(a, b, a_off, b_off, MAX_MYERS_EDIT_DISTANCE, mut ops) {
+        return
+    }
+
+    let anchors = patience_anchors(a, b)
+    if anchors.len() == 0u64 {
+        let i: u64 = 0u64
+        while i < a.len() {
+            ops.push(.Del { old_line: a_off + i + 1u64, text: a[i].clone() })
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < b.len() {
+            ops.push(.Add { new_line: b_off + j + 1u64, text: b[j].clone() })
+            j += 1u64
+        }
+        return
+    }
+
+    let prev_a: u64 = 0u64
+    let prev_b: u64 = 0u64
+    for pair in anchors {
+        let ai = pair.0
+        let bj = pair.1
+        if ai > prev_a || bj > prev_b {
+            let sub_a: Vec<str> = []
+            let xa = prev_a
+            while xa < ai {
+                sub_a.push(a[xa].clone())
+                xa += 1u64
+            }
+            let sub_b: Vec<str> = []
+            let xb = prev_b
+            while xb < bj {
+                sub_b.push(b[xb].clone())
+                xb += 1u64
+            }
+            diff_slice_bounded(sub_a.view_of(), sub_b.view_of(), a_off + prev_a, b_off + prev_b, mut ops)
+        }
+        ops.push(.Keep { old_line: a_off + ai + 1u64, new_line: b_off + bj + 1u64, text: a[ai].clone() })
+        prev_a = ai + 1u64
+        prev_b = bj + 1u64
+    }
+    if prev_a < a.len() || prev_b < b.len() {
+        let sub_a: Vec<str> = []
+        let xa = prev_a
+        while xa < a.len() {
+            sub_a.push(a[xa].clone())
+            xa += 1u64
+        }
+        let sub_b: Vec<str> = []
+        let xb = prev_b
+        while xb < b.len() {
+            sub_b.push(b[xb].clone())
+            xb += 1u64
+        }
+        diff_slice_bounded(sub_a.view_of(), sub_b.view_of(), a_off + prev_a, b_off + prev_b, mut ops)
+    }
+}
+
+priv fn myers_diff_into(a: [str], b: [str], a_off: u64, b_off: u64, max_d_cap: u64, mut ops: Vec<DiffOp>) -> bool {
+    let m = a.len()
+    let n = b.len()
+    let max_d = if max_d_cap < (m + n) { max_d_cap } else { m + n }
+    let offset = max_d.to_i64()
+    let v_len = 2u64 * max_d + 1u64
+    let v: Vec<i64> = Vec.filled<i64>(v_len, 0i64)
+    let trace: Vec<Vec<i64>> = []
+
+    let d: u64 = 0u64
+    while d <= max_d {
+        let snap: Vec<i64> = v.clone()
+        trace.push(move snap)
+        let d_i = d.to_i64()
+        let k = 0i64 - d_i
+        while k <= d_i {
+            let go_down = k == (0i64 - d_i) || (k != d_i && v[(k - 1i64 + offset).to_u64()] < v[(k + 1i64 + offset).to_u64()])
+            let x = if go_down {
+                v[(k + 1i64 + offset).to_u64()]
+            } else {
+                v[(k - 1i64 + offset).to_u64()] + 1i64
+            }
+            let y = x - k
+            while x >= 0i64 && y >= 0i64 && x.to_u64() < m && y.to_u64() < n && a[x.to_u64()] == b[y.to_u64()] {
+                x += 1i64
+                y += 1i64
+            }
+            v[(k + offset).to_u64()] = x
+
+            if x >= 0i64 && y >= 0i64 && x.to_u64() >= m && y.to_u64() >= n {
+                let rev_ops: Vec<DiffOp> = []
+                let cx = m.to_i64()
+                let cy = n.to_i64()
+                let step = d.to_i64()
+                while step >= 0i64 {
+                    if step == 0i64 {
+                        while cx > 0i64 && cy > 0i64 {
+                            cx -= 1i64
+                            cy -= 1i64
+                            rev_ops.push(.Keep { old_line: a_off + cx.to_u64() + 1u64, new_line: b_off + cy.to_u64() + 1u64, text: a[cx.to_u64()].clone() })
+                        }
+                        break
+                    }
+                    let prev_v = trace[step.to_u64()].view_of()
+                    let ck = cx - cy
+                    let prev_k = if ck == (0i64 - step) || (ck != step && prev_v[(ck - 1i64 + offset).to_u64()] < prev_v[(ck + 1i64 + offset).to_u64()]) {
+                        ck + 1i64
+                    } else {
+                        ck - 1i64
+                    }
+                    let prev_x = prev_v[(prev_k + offset).to_u64()]
+                    let prev_y = prev_x - prev_k
+                    while cx > prev_x && cy > prev_y {
+                        cx -= 1i64
+                        cy -= 1i64
+                        rev_ops.push(.Keep { old_line: a_off + cx.to_u64() + 1u64, new_line: b_off + cy.to_u64() + 1u64, text: a[cx.to_u64()].clone() })
+                    }
+                    if cx == prev_x {
+                        cy -= 1i64
+                        rev_ops.push(.Add { new_line: b_off + cy.to_u64() + 1u64, text: b[cy.to_u64()].clone() })
+                    } else {
+                        cx -= 1i64
+                        rev_ops.push(.Del { old_line: a_off + cx.to_u64() + 1u64, text: a[cx.to_u64()].clone() })
+                    }
+                    step -= 1i64
+                }
+                let r = rev_ops.len()
+                while r > 0u64 {
+                    ops.push(rev_ops[r - 1u64].clone())
+                    r -= 1u64
+                }
+                return true
+            }
+            k += 2i64
+        }
+        d += 1u64
+    }
+    false
+}
+
+priv fn patience_anchors(a: [str], b: [str]) -> Vec<(u64, u64)> {
+    let a_pos: Map<str, Option<u64>> = Map.new<str, Option<u64>>()
+    let i: u64 = 0u64
+    while i < a.len() {
+        let key = a[i].clone()
+        if a_pos.contains(key) {
+            a_pos.insert(move key, .None)
+        } else {
+            a_pos.insert(move key, .Some(i))
+        }
+        i += 1u64
+    }
+
+    let b_pos: Map<str, Option<u64>> = Map.new<str, Option<u64>>()
+    let j: u64 = 0u64
+    while j < b.len() {
+        let key = b[j].clone()
+        if b_pos.contains(key) {
+            b_pos.insert(move key, .None)
+        } else {
+            b_pos.insert(move key, .Some(j))
+        }
+        j += 1u64
+    }
+
+    let pairs: Vec<(u64, u64)> = []
+    let k: u64 = 0u64
+    while k < a.len() {
+        let line = a[k]
+        if a_pos.get_view_str(line) is .Some(av) {
+            if av is .Some(ai) {
+                if ai == k {
+                    if b_pos.get_view_str(line) is .Some(bv) {
+                        if bv is .Some(bj) {
+                            pairs.push((ai, bj))
+                        }
+                    }
+                }
+            }
+        }
+        k += 1u64
+    }
+    if pairs.len() == 0u64 {
+        return pairs
+    }
+
+    let tails: Vec<u64> = []
+    let tail_pair_idx: Vec<u64> = []
+    let prev_link: Vec<Option<u64>> = Vec.filled<Option<u64>>(pairs.len(), .None)
+
+    let idx: u64 = 0u64
+    while idx < pairs.len() {
+        let bj = pairs[idx].1
+        let lo: u64 = 0u64
+        let hi = tails.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if tails[mid] < bj {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        let pos = lo
+        if pos > 0u64 {
+            prev_link[idx] = .Some(tail_pair_idx[pos - 1u64])
+        }
+        if pos == tails.len() {
+            tails.push(bj)
+            tail_pair_idx.push(idx)
+        } else {
+            tails[pos] = bj
+            tail_pair_idx[pos] = idx
+        }
+        idx += 1u64
+    }
+
+    let lis_rev: Vec<(u64, u64)> = []
+    let cur: Option<u64> = if tail_pair_idx.len() > 0u64 {
+        .Some(tail_pair_idx[tail_pair_idx.len() - 1u64])
+    } else {
+        .None
+    }
+    while cur is .Some(ci) {
+        lis_rev.push(pairs[ci])
+        cur = prev_link[ci]
+    }
+    let lis: Vec<(u64, u64)> = []
+    let r = lis_rev.len()
+    while r > 0u64 {
+        lis.push(lis_rev[r - 1u64])
+        r -= 1u64
+    }
+    lis
+}

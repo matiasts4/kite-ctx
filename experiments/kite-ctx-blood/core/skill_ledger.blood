@@ -1,0 +1,437 @@
+namespace kite_ctx.core.skills
+
+// Content-addressed skill snapshot ledger and fail-closed rollback engine.
+// Pure `caps: []` port of `kite_ctx::skill_ledger`: storage is abstracted through
+// `service SkillBlobStore` with an in-memory layer for deterministic testing.
+
+pub const LEDGER_DIR_NAME: str = ".ledger"
+pub const BLOBS_DIR_NAME: str = "blobs"
+pub const HISTORY_FILE_NAME: str = "history.jsonl"
+pub const MAX_DIFF_CHARS: u64 = 4_000u64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RollbackMode {
+    /// Restore the snapshot recorded by `entry.prev_hash` (undoes that edit).
+    RevertEntryChange
+    /// Restore the snapshot recorded by `entry.new_hash` (restores that version).
+    RestoreEntrySnapshot
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SkillLedgerEntry {
+    pub entry_id: str
+    pub skill_id: str
+    pub op: str
+    pub actor: str
+    pub reason: Option<str> = .None
+    pub prev_hash: Option<str> = .None
+    pub new_hash: str
+    pub timestamp_ms: i64
+    pub diff_summary: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SkillLedgerDiff {
+    pub entry: SkillLedgerEntry
+    pub before: str
+    pub after: str
+    pub unified_diff: str
+}
+
+/// Pure storage contract for immutable content-addressed blobs and append-only ledger entries.
+pub service SkillBlobStore {
+    fn write_blob_raw(hash: str, content: str) fails { kite_ctx.core.CtxError }
+    fn read_blob_raw(hash: str) -> str fails { kite_ctx.core.CtxError }
+    fn has_blob(hash: str) -> bool
+    fn append_entry_line(line: str) fails { kite_ctx.core.CtxError }
+    fn read_history_lines() -> Vec<str> fails { kite_ctx.core.CtxError }
+    fn next_seq() -> u64
+}
+
+pub struct MemLedgerData {
+    pub blobs: Map<str, str>
+    pub history: Vec<str>
+    pub seq: u64
+}
+
+priv fn mem_ledger_new() -> MemLedgerData {
+    MemLedgerData {
+        blobs: Map.new<str, str>()
+        history: Vec.new<str>()
+        seq: 1u64
+    }
+}
+
+/// In-memory `SkillBlobStore` layer with isolated per-`provide` state.
+pub layer SkillBlobStore.Memory: SkillBlobStore {
+    let store: std.sync.Mutex<MemLedgerData> = std.sync.Mutex.new(mem_ledger_new())
+
+    fn write_blob_raw(hash: str, content: str) fails { kite_ctx.core.CtxError } {
+        store.with { mut data =>
+            data.blobs.insert(hash.clone(), content.clone())
+        }
+    }
+
+    fn read_blob_raw(hash: str) -> str fails { kite_ctx.core.CtxError } {
+        let found: Option<str> = store.with { mut data =>
+            match data.blobs.get_view_str(hash) {
+                .Some(v) => .Some(v.to_owned())
+                .None => .None
+            }
+        }
+        match found {
+            .Some(text) => text
+            .None => fail kite_ctx.core.CtxError.NotFound { message: "Missing ledger blob '$hash'" }
+        }
+    }
+
+    fn has_blob(hash: str) -> bool {
+        store.with { mut data =>
+            data.blobs.contains(hash)
+        }
+    }
+
+    fn append_entry_line(line: str) fails { kite_ctx.core.CtxError } {
+        store.with { mut data =>
+            data.history.push(line.clone())
+        }
+    }
+
+    fn read_history_lines() -> Vec<str> fails { kite_ctx.core.CtxError } {
+        store.with { mut data =>
+            data.history.clone()
+        }
+    }
+
+    fn next_seq() -> u64 {
+        store.with { mut data =>
+            let current = data.seq
+            data.seq = current + 1u64
+            current
+        }
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_ascii_hexdigit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+/// Validates a skill identifier token (`1..=64` chars, starts alphanumeric, lowercase/digit/`-`/`_`).
+pub fn validate_skill_id_token(skill_id: str) fails { kite_ctx.core.CtxError } {
+    let n = skill_id.len()
+    if n == 0u64 || n > 64u64 || !is_ascii_alnum(skill_id.byte(0u64)) {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "Invalid skill id '$skill_id'" }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b = skill_id.byte(i)
+        if !(is_ascii_lower(b) || is_ascii_digit(b) || b == 45u8 || b == 95u8) {
+            fail kite_ctx.core.CtxError.InvalidInput { message: "Invalid skill id '$skill_id'" }
+        }
+        i += 1u64
+    }
+}
+
+/// Validates a 64-character ASCII hexadecimal SHA-256 hash token.
+pub fn validate_sha256_token(hash: str) fails { kite_ctx.core.CtxError } {
+    let n = hash.len()
+    if n != 64u64 {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "Invalid SHA-256 hash '$hash'" }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if !is_ascii_hexdigit(hash.byte(i)) {
+            fail kite_ctx.core.CtxError.InvalidInput { message: "Invalid SHA-256 hash '$hash'" }
+        }
+        i += 1u64
+    }
+}
+
+priv fn count_chars(text: str) -> u64 {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        let dec = std.text.decode_char(text, at)
+        count += 1u64
+        at += dec.len
+    }
+    count
+}
+
+priv fn take_chars(text: str, max_chars: u64) -> str {
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    let n = text.len()
+    while at < n && count < max_chars {
+        let dec = std.text.decode_char(text, at)
+        count += 1u64
+        at += dec.len
+    }
+    text[0u64..at].clone()
+}
+
+priv fn split_lines_matching_rust(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() {
+        return out
+    }
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line: view str = text[start..end]
+        out.push(line.to_owned())
+    }
+    out
+}
+
+/// Computes a bounded human-readable diff summary and hunk text between two versions.
+pub fn compute_compact_diff(before: str, after: str) -> (str, str) {
+    let old_lines = split_lines_matching_rust(before)
+    let new_lines = split_lines_matching_rust(after)
+    let old_len = old_lines.len()
+    let new_len = new_lines.len()
+
+    let prefix: u64 = 0u64
+    while prefix < old_len && prefix < new_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1u64
+    }
+
+    let suffix: u64 = 0u64
+    while suffix + prefix < old_len
+        && suffix + prefix < new_len
+        && old_lines[old_len - 1u64 - suffix] == new_lines[new_len - 1u64 - suffix]
+    {
+        suffix += 1u64
+    }
+
+    let old_mid_end = if old_len > suffix { old_len - suffix } else { 0u64 }
+    let new_mid_end = if new_len > suffix { new_len - suffix } else { 0u64 }
+    let removed_count = if old_mid_end > prefix { old_mid_end - prefix } else { 0u64 }
+    let added_count = if new_mid_end > prefix { new_mid_end - prefix } else { 0u64 }
+
+    let summary = "+${added_count} / -${removed_count} lines"
+
+    let diff_lines: Vec<str> = []
+    let context_start = if prefix >= 2u64 { prefix - 2u64 } else { 0u64 }
+    let i = context_start
+    while i < prefix {
+        let ln = old_lines[i]
+        diff_lines.push(" $ln")
+        i += 1u64
+    }
+    let r = prefix
+    while r < old_mid_end {
+        let ln = old_lines[r]
+        diff_lines.push("-$ln")
+        r += 1u64
+    }
+    let a = prefix
+    while a < new_mid_end {
+        let ln = new_lines[a]
+        diff_lines.push("+$ln")
+        a += 1u64
+    }
+    let tail_start = old_mid_end
+    let tail_end = if tail_start + 2u64 < old_len { tail_start + 2u64 } else { old_len }
+    let t = tail_start
+    while t < tail_end {
+        let ln = old_lines[t]
+        diff_lines.push(" $ln")
+        t += 1u64
+    }
+
+    let unified = std.text.join(diff_lines, "\n")
+    if count_chars(unified) > MAX_DIFF_CHARS {
+        let clipped = take_chars(unified, MAX_DIFF_CHARS)
+        clipped.push("\n... [diff truncated]")
+        return (summary, clipped)
+    }
+    (summary, unified)
+}
+
+/// Writes UTF-8 content into the blob store if absent, returning its SHA-256 hex digest.
+pub fn write_blob(content: str) -> str needs { SkillBlobStore } fails { kite_ctx.core.CtxError } {
+    let hash = kite_ctx.core.sha256_hex(content)
+    validate_sha256_token(hash)?
+    if SkillBlobStore.has_blob(hash) {
+        return hash
+    }
+    SkillBlobStore.write_blob_raw(hash, content)?
+    hash
+}
+
+/// Reads a previously stored SHA-256 blob, failing closed if missing or corrupt.
+pub fn read_blob(hash: str) -> str needs { SkillBlobStore } fails { kite_ctx.core.CtxError } {
+    validate_sha256_token(hash)?
+    let text = SkillBlobStore.read_blob_raw(hash)?
+    let actual_hash = kite_ctx.core.sha256_hex(text)
+    if actual_hash != hash {
+        fail kite_ctx.core.CtxError.InvalidInput {
+            message: "Corrupt ledger blob '$hash' (checksum mismatch)"
+        }
+    }
+    text
+}
+
+/// Records a skill create/patch/archive/restore/rollback operation in the append-only ledger.
+pub fn record_skill_change(
+    skill_id: str,
+    op: str,
+    actor: str,
+    reason: Option<str>,
+    before: Option<str>,
+    after: str,
+    timestamp_ms: i64,
+) -> SkillLedgerEntry needs { SkillBlobStore } fails { kite_ctx.core.CtxError } {
+    validate_skill_id_token(skill_id)?
+    let prev_hash: Option<str> = match before {
+        .Some(prev) => .Some(write_blob(prev)?)
+        .None => .None
+    }
+    let new_hash = write_blob(after)?
+    let before_text = match before {
+        .Some(prev) => prev
+        .None => ""
+    }
+    let pair = compute_compact_diff(before_text, after)
+    let diff_summary = pair.0
+
+    let short_tag = new_hash[0u64..8u64].clone()
+    let seq = SkillBlobStore.next_seq()
+    let norm_reason: Option<str> = match reason {
+        .Some(r) => {
+            let trimmed = r.trim()
+            if trimmed.is_empty() {
+                .None
+            } else {
+                .Some(trimmed)
+            }
+        }
+        .None => .None
+    }
+
+    let entry = SkillLedgerEntry {
+        entry_id: "${timestamp_ms}-${seq}-${short_tag}"
+        skill_id: skill_id.clone()
+        op: op.clone()
+        actor: actor.clone()
+        reason: move norm_reason
+        prev_hash: move prev_hash
+        new_hash: move new_hash
+        timestamp_ms: timestamp_ms
+        diff_summary: move diff_summary
+    }
+
+    let line = std.json.encode(entry)
+    SkillBlobStore.append_entry_line(line)?
+    entry
+}
+
+/// Lists ledger entries in reverse-chronological order, optionally filtered by `skill_id`.
+pub fn list_skill_ledger(
+    skill_id: Option<str>,
+    limit: u64,
+) -> Vec<SkillLedgerEntry> needs { SkillBlobStore } fails { kite_ctx.core.CtxError } {
+    if skill_id is .Some(id) {
+        validate_skill_id_token(id)?
+    }
+    let lines = SkillBlobStore.read_history_lines()?
+    let entries: Vec<SkillLedgerEntry> = []
+    let i = lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        let raw_line = lines[i]
+        if raw_line.trim_view().is_empty() {
+            continue
+        }
+        let parsed: Option<SkillLedgerEntry> = try {
+            .Some(std.json.decode<SkillLedgerEntry>(raw_line)?)
+        } catch {
+            _ => .None
+        }
+        if parsed is .Some(entry) {
+            let matches_id = match skill_id {
+                .Some(id) => entry.skill_id == id
+                .None => true
+            }
+            if matches_id {
+                entries.push(move entry)
+                if limit > 0u64 && entries.len() >= limit {
+                    break
+                }
+            }
+        }
+    }
+    entries
+}
+
+priv fn find_entry_by_id(entry_id: str) -> SkillLedgerEntry needs { SkillBlobStore } fails { kite_ctx.core.CtxError } {
+    let entries = list_skill_ledger(.None, 0u64)?
+    let i: u64 = 0u64
+    let n = entries.len()
+    while i < n {
+        if entries[i].entry_id == entry_id {
+            return entries[i].clone()
+        }
+        i += 1u64
+    }
+    fail kite_ctx.core.CtxError.NotFound { message: "Skill ledger entry '$entry_id' not found" }
+}
+
+/// Returns the before/after snapshots and compact diff for one ledger entry.
+pub fn diff_ledger_entry(entry_id: str) -> SkillLedgerDiff needs { SkillBlobStore } fails { kite_ctx.core.CtxError } {
+    let entry = find_entry_by_id(entry_id)?
+    let before = match entry.prev_hash {
+        .Some(prev) => read_blob(prev)?
+        .None => ""
+    }
+    let after = read_blob(entry.new_hash)?
+    let pair = compute_compact_diff(before, after)
+    SkillLedgerDiff {
+        entry: move entry
+        before: move before
+        after: move after
+        unified_diff: pair.1
+    }
+}
+
+/// Resolves the target content for rolling back `entry_id` fail-closed.
+/// Never modifies the ledger or skill file until the target blob passes SHA-256 verification.
+pub fn resolve_rollback_content(
+    entry_id: str,
+    mode: RollbackMode,
+) -> (SkillLedgerEntry, str) needs { SkillBlobStore } fails { kite_ctx.core.CtxError } {
+    let entry = find_entry_by_id(entry_id)?
+    let target_hash = match mode {
+        .RevertEntryChange => {
+            match entry.prev_hash {
+                .Some(prev) => prev.clone()
+                .None => fail kite_ctx.core.CtxError.InvalidInput {
+                    message: "Entry '$entry_id' has no previous snapshot to revert to"
+                }
+            }
+        }
+        .RestoreEntrySnapshot => entry.new_hash.clone()
+    }
+    let content = read_blob(target_hash)?
+    (move entry, move content)
+}

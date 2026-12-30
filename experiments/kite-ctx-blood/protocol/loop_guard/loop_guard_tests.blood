@@ -1,0 +1,430 @@
+namespace kite_ctx.protocol.loop_guard
+
+// ===== state.blood tests =====
+
+test "normalize_basename handles POSIX, Windows, trailing slashes, and quotes" {
+    assert normalize_basename("src/lib/main.rs") == .Some("main.rs")
+    assert normalize_basename("C:\\Users\\Alice\\repo\\src\\app.ts") == .Some("app.ts")
+    assert normalize_basename("  \"dir/sub/\"  ") == .Some("sub")
+    assert normalize_basename("") == .None
+    assert normalize_basename(".") == .None
+    assert normalize_basename("..") == .None
+}
+
+test "failure_signature normalizes paths, hex addresses, and digits" {
+    let a = "thread 'main' panicked at C:\\Users\\Alice\\repo\\src\\main.rs:42:9:\nerror[E0308]: mismatched types at 0x7fff1234"
+    let b = "thread 'main' panicked at /home/bob/repo/src/main.rs:108:3:\nerror[E0308]: mismatched types at 0xdeadbeef"
+    let .Some(sig_a) = failure_signature(a) else {
+        assert false
+        return
+    }
+    let .Some(sig_b) = failure_signature(b) else {
+        assert false
+        return
+    }
+    assert sig_a.len() == 10u64
+    assert sig_a == sig_b
+    assert failure_signature("all good, 0 warnings") == .None
+}
+
+test "content tools ignore error words unless explicitly failed" {
+    let st = SpiralState.new()
+    let read_call = LoopToolCall {
+        name: "read_file"
+        canonical_kind: .Read
+        args_summary: ""
+        command: .None
+        file_paths: ["src/error_handler.rs"]
+        output_text: .Some("assert!(err.is_some()); // Error: expected failure")
+        exit_code: .Some(1)
+        is_error: true
+        cwd: .None
+    }
+    let no_edits: [str] = []
+    st.fold_tool_call(read_call, .None, no_edits, false, .None)
+    assert st.error_outputs == 0u64
+    assert st.repeated_fail_sigs == 0u64
+
+    st.fold_tool_call(read_call, .Some(true), no_edits, false, .None)
+    assert st.error_outputs == 1u64
+}
+
+test "recent is capped at 40 and digest is leakage-safe" {
+    let st = SpiralState.new()
+    let edits: [str] = ["lib.rs"]
+    let i: u64 = 0u64
+    while i < 50u64 {
+        let call = LoopToolCall {
+            name: "run_command"
+            canonical_kind: .Shell
+            args_summary: ""
+            command: .Some("cargo test --test t_$i")
+            file_paths: []
+            output_text: .Some("SECRET_FILE_BODY_LINE\nerror: assertion failed")
+            exit_code: .Some(1)
+            is_error: true
+            cwd: .None
+        }
+        st.fold_tool_call(call, .Some(true), edits, true, .Some(true))
+        i += 1u64
+    }
+    assert st.recent.len() == RECENT_CAP
+    assert st.turns == 50u64
+    assert st.edit_churn() == 50u64
+    assert st.distinct_edit_files() == 1u64
+    assert st.test_runs == 50u64
+    assert st.stagnation() > 0.9
+    let digest = st.recent_digest(5u64, .Some(18.5))
+    assert !digest.contains("SECRET_FILE_BODY_LINE")
+    assert digest.contains("envelope=18.5")
+}
+
+// ===== rules.blood tests =====
+
+priv fn make_stuck_state() -> SpiralState {
+    let st = SpiralState.new()
+    st.turns = 10u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        st.record_edit("src/parser.rs")
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 5u64 {
+        let _ = st.record_error(.Some("error[E0308]: mismatched types"))
+        j += 1u64
+    }
+    st
+}
+
+test "hard backstop cannot be vetoed by judge" {
+    let st = make_stuck_state()
+    let thr = scaled_thresholds(.Default)
+    let veto = JudgeVerdict {
+        stuck: .Some(false)
+        confidence: 0.95
+        reason: "productive"
+        nudge_override: .None
+        effective_tokens: 0.0
+    }
+    assert gate_for_judge(st, thr)
+    assert is_stuck(st, thr)
+    assert assess_abort(st, 10u64, .None, .Some(veto.clone()), thr) == .None
+    assert assess_abort(st, thr.backstop_turns, .None, .Some(veto), thr) == .Some("hard_backstop")
+}
+
+test "nudge_text mirrors files and never tells agent to stop" {
+    let st = make_stuck_state()
+    let msg = nudge_text(st)
+    assert msg.contains("parser.rs (8x)")
+    assert msg.contains("materially different hypothesis")
+    let lower = std.text.ascii_lower_str(msg)
+    assert !lower.contains("abort")
+    assert !lower.contains("give up")
+}
+
+// ===== degenerate.blood tests =====
+
+test "empty terminal turn flagged on normal stop" {
+    let outcome = TerminalTurnOutcome {
+        finish_reason: .Some("end_turn")
+        visible_text: "   \n "
+        tool_calls: 0u64
+        saw_reasoning: false
+        last_user_text: .None
+    }
+    let .Some(verdict) = evaluate_terminal_turn(outcome) else {
+        assert false
+        return
+    }
+    assert verdict.kind == .EmptyTerminalTurn
+}
+
+test "max output exhausted flagged when visible empty" {
+    let reasons: [str] = ["length", "MAX_TOKENS", "incomplete", "max_output_tokens"]
+    let i: u64 = 0u64
+    while i < reasons.len() {
+        let outcome = TerminalTurnOutcome {
+            finish_reason: .Some(reasons[i].clone())
+            visible_text: ""
+            tool_calls: 0u64
+            saw_reasoning: true
+            last_user_text: .None
+        }
+        let .Some(verdict) = evaluate_terminal_turn(outcome) else {
+            assert false
+            return
+        }
+        assert verdict.kind == .MaxOutputExhausted
+        i += 1u64
+    }
+}
+
+test "hanging announcement flagged and exempts open fence and summary" {
+    let hanging = TerminalTurnOutcome {
+        finish_reason: .Some("end_turn")
+        visible_text: "Let me run the unit tests now:"
+        tool_calls: 0u64
+        saw_reasoning: false
+        last_user_text: .Some("Fix the failing parser")
+    }
+    let .Some(verdict) = evaluate_terminal_turn(hanging) else {
+        assert false
+        return
+    }
+    assert verdict.kind == .HangingAnnouncement
+
+    let open_fence = TerminalTurnOutcome {
+        finish_reason: .Some("length")
+        visible_text: "Let me show you:\n```rust\nfn main() {"
+        tool_calls: 0u64
+        saw_reasoning: false
+        last_user_text: .None
+    }
+    assert evaluate_terminal_turn(open_fence) == .None
+
+    let summary_req = TerminalTurnOutcome {
+        finish_reason: .Some("end_turn")
+        visible_text: "I will summarize the changes we made:"
+        tool_calls: 0u64
+        saw_reasoning: false
+        last_user_text: .Some("Please summarize what we changed in plain text.")
+    }
+    assert evaluate_terminal_turn(summary_req) == .None
+}
+
+test "tool calls present never flagged as degenerate" {
+    let outcome = TerminalTurnOutcome {
+        finish_reason: .Some("end_turn")
+        visible_text: ""
+        tool_calls: 1u64
+        saw_reasoning: false
+        last_user_text: .None
+    }
+    assert evaluate_terminal_turn(outcome) == .None
+}
+
+// ===== judge.blood tests =====
+
+test "linear backoff progresses 5 -> 10 -> 15 -> 20 -> 20" {
+    assert next_judge_gap(0u64) == 5u64
+    assert next_judge_gap(5u64) == 10u64
+    assert next_judge_gap(10u64) == 15u64
+    assert next_judge_gap(15u64) == 20u64
+    assert next_judge_gap(20u64) == 20u64
+}
+
+test "judge stale timeout check" {
+    assert !is_judge_stale(100i64, 399i64)
+    assert is_judge_stale(100i64, 400i64)
+}
+
+test "parse_judge_verdict handles fenced JSON and malformed fail-open" {
+    let fenced = "```json\n{\"stuck\": true, \"confidence\": 0.92, \"reason\": \"same_compile_error\", \"nudge_override\": \"Try checking the trait bound.\"}\n```"
+    let v = parse_judge_verdict(fenced)
+    assert v.stuck == .Some(true)
+    assert v.confidence > 0.91 && v.confidence < 0.93
+    assert v.reason == "same_compile_error"
+    assert v.nudge_override == .Some("Try checking the trait bound.")
+
+    let bad = parse_judge_verdict("not valid json at all")
+    assert bad.stuck == .None
+    assert bad.reason == "malformed_judge_output"
+}
+
+// ===== self_heal.blood tests =====
+
+test "self_heal arms after five ignored nudges and expires after TTL" {
+    let tracker = NudgeSelfHealTracker.new()
+    let i: i64 = 0i64
+    while i < 4i64 {
+        let status = tracker.evaluate_round(i * 1000i64, "r0", true)
+        assert status == .Active
+        assert !tracker.is_nudge_suppressed(i * 1000i64)
+        i += 1i64
+    }
+
+    let armed = tracker.evaluate_round(5000i64, "r0", true)
+    assert armed == .SuppressedNudge { since_ms: 5000i64, ignored_streak: 5u64 }
+    assert tracker.is_nudge_suppressed(5000i64 + SELF_HEAL_SUPPRESS_CAP_MS - 1i64)
+    assert !tracker.is_nudge_suppressed(5000i64 + SELF_HEAL_SUPPRESS_CAP_MS)
+
+    let expired = tracker.evaluate_round(5000i64 + SELF_HEAL_SUPPRESS_CAP_MS, "r0", false)
+    assert expired == .Active
+}
+
+test "self_heal lifts immediately on committed reduction even without nudge" {
+    let tracker = NudgeSelfHealTracker.new()
+    let i: u64 = 0u64
+    while i < SELF_HEAL_WINDOW {
+        let _ = tracker.evaluate_round(i.to_i64() * 1000i64, "fold-0", true)
+        i += 1u64
+    }
+    assert tracker.is_nudge_suppressed(10000i64)
+
+    let recovered = tracker.evaluate_round(11000i64, "fold-1", false)
+    assert recovered == .Active
+    assert !tracker.is_nudge_suppressed(11000i64)
+
+    let j: i64 = 0i64
+    while j < 4i64 {
+        assert tracker.evaluate_round(12000i64 + j * 1000i64, "fold-1", true) == .Active
+        j += 1i64
+    }
+}
+
+// ===== shell_edits.blood tests =====
+
+test "strip_heredocs ignores body commands" {
+    let cmd = "cat <<'EOF' > notes.txt\nsed -i 's/a/b/' fake.rs\nrm -rf /tmp/fake\nEOF\necho done"
+    let stripped = strip_heredocs(cmd)
+    assert stripped.contains("cat <<'EOF' > notes.txt")
+    assert stripped.contains("echo done")
+    assert !stripped.contains("fake.rs")
+}
+
+test "shell_edit_targets extracts edits across tools and ignores /dev/null" {
+    let cmd = "sed -i 's/foo/bar/' src/app.rs && echo x > /dev/null && tee -a out.log && python3 -c \"open('cfg.json', 'w').write('{}')\""
+    let edits = shell_edit_targets(cmd)
+    edits.sort()
+    assert edits.len() == 3u64
+    assert edits[0u64] == "app.rs"
+    assert edits[1u64] == "cfg.json"
+    assert edits[2u64] == "out.log"
+}
+
+test "shell_edit_targets extracts apply_patch and node writes" {
+    let cmd = "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: src/lib/foo.ts\n*** Add File: src\\lib\\bar.ts\n*** End Patch\nEOF"
+    let edits = shell_edit_targets(cmd)
+    assert edits.len() == 2u64
+    assert edits[0u64] == "foo.ts"
+    assert edits[1u64] == "bar.ts"
+
+    let node_cmd = "node -e \"fs.writeFileSync('pkg/index.js', 'hi')\""
+    let node_edits = shell_edit_targets(node_cmd)
+    assert node_edits.len() == 1u64
+    assert node_edits[0u64] == "index.js"
+}
+
+test "shell_revert_targets extracts git checkout and restore paths" {
+    let cmd = "git checkout -- src/dev.log && git restore --worktree -- src/state.rs"
+    let reverts = shell_revert_targets(cmd)
+    assert reverts.len() == 2u64
+    assert reverts[0u64] == "dev.log"
+    assert reverts[1u64] == "state.rs"
+}
+
+// ===== stream_guard.blood tests =====
+
+priv fn repeat_str(s: str, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push_str(s)
+        i += 1u64
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed { .. } => ""
+    }
+}
+
+test "text codepoint run trips across chunk boundaries" {
+    let guard = StreamRunawayGuard.new(200u64, 300u64)
+    let v1 = guard.feed_text_delta(repeat_str("a", 120u64))
+    assert !v1.tripped
+    assert v1.max_text_run == 120u64
+
+    let v2 = guard.feed_text_delta(repeat_str("a", 80u64))
+    assert v2.tripped
+    assert v2.reason == .Some(.TextCodepointRun)
+    assert v2.max_text_run == 200u64
+    assert v2.repeat_char == .Some(97u32)
+}
+
+test "text run threshold zero disables lane" {
+    let guard = StreamRunawayGuard.new(0u64, 300u64)
+    let verdict = guard.feed_text_delta(repeat_str("x", 500u64))
+    assert !verdict.tripped
+    assert verdict.reason == .None
+}
+
+test "tool XML flood trips across split chunks" {
+    let guard = StreamRunawayGuard.new(200u64, 300u64)
+    let payload = repeat_str("<invoke><parameter name=\"k\">1</parameter></invoke>", 100u64)
+    let last = guard.verdict()
+    let pos: u64 = 0u64
+    while pos < payload.len() {
+        let end = if pos + 7u64 < payload.len() { pos + 7u64 } else { payload.len() }
+        last = guard.feed_raw_chunk(payload[pos..end])
+        pos = end
+    }
+    assert last.tripped
+    assert last.reason == .Some(.ToolXmlFlood)
+    assert last.tool_xml_fragments >= 300u64
+    assert last.avg_gap_bytes <= TOOL_XML_GAP_AVG_MAX_BYTES
+}
+
+test "spaced prose documentation does not trip tool XML flood" {
+    let guard = StreamRunawayGuard.new(200u64, 300u64)
+    let prose_pad = "This documentation explains how structured XML tool blocks appear in archived transcripts with plenty of surrounding explanation. "
+    let sample = "${prose_pad}<invoke name=\"read\">path</invoke>"
+    let last = guard.verdict()
+    let i: u64 = 0u64
+    while i < 200u64 {
+        last = guard.feed_raw_chunk(sample)
+        i += 1u64
+    }
+    assert !last.tripped
+    assert last.reason == .None
+    assert last.tool_xml_fragments == 400u64
+    assert last.avg_gap_bytes > TOOL_XML_GAP_AVG_MAX_BYTES
+}
+
+// ===== verify_parse.blood tests =====
+
+test "recognizes multi-ecosystem verify commands and rejects listings" {
+    assert is_verify_command("cargo test --package kite-ctx")
+    assert is_verify_command("cargo nextest run")
+    assert is_verify_command("pnpm test")
+    assert is_verify_command("npx vitest run src/App.test.tsx")
+    assert is_verify_command("uv run pytest -q")
+    assert is_verify_command("py -3 -m unittest discover")
+    assert is_verify_command("go test ./...")
+    assert is_verify_command("dotnet test --no-build")
+    assert is_verify_command("mvn test")
+    assert is_verify_command("./gradlew test")
+    assert is_verify_command("bundle exec rspec")
+
+    assert !is_verify_command("pytest --collect-only")
+    assert !is_verify_command("cargo test -- --list")
+    assert !is_verify_command("vitest --help")
+    assert !is_verify_command("mvn test -DskipTests")
+    assert !is_verify_command("./gradlew test -x test")
+}
+
+test "piped tests report hidden exit status and runner_verdict catches failure" {
+    assert status_of_tests("cargo test") == .Some(.Own)
+    assert exit_status_covers("cd sub && cargo test")
+    assert status_of_tests("cargo test | tail -n 5") == .Some(.Hidden)
+    assert !exit_status_covers("cargo test | tail -n 5")
+    assert status_of_tests("cargo test && pytest | head -n 10") == .Some(.Mixed)
+
+    assert runner_verdict("test result: FAILED. 1 passed; 2 failed; 0 ignored") == .Some(true)
+    assert runner_verdict("test result: ok. 12 passed; 0 failed; 0 ignored") == .Some(false)
+}
+
+test "dotnet zero tests ran is not treated as passed" {
+    let zero_tests = "No test is available in bin/Debug/net8.0/App.Tests.dll. Make sure that test discoverer & executors are registered."
+    assert runner_verdict(zero_tests) == .None
+
+    let zero_summary = "Passed!  - Failed:     0, Passed:     0, Skipped:     0, Total:     0"
+    assert runner_verdict(zero_summary) == .None
+
+    let real_pass = "Passed!  - Failed:     0, Passed:     4, Skipped:     0, Total:     4"
+    assert runner_verdict(real_pass) == .Some(false)
+
+    let real_fail = "Failed!  - Failed:     1, Passed:     3, Skipped:     0, Total:     4"
+    assert runner_verdict(real_fail) == .Some(true)
+}

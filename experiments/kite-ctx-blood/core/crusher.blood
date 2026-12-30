@@ -1,0 +1,1438 @@
+namespace kite_ctx.core
+
+/// Detected structural role of a JSON array for anchor slot allocation.
+/// Mirrors Rust `kite_ctx::crusher::DataPattern`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DataPattern {
+    SearchResults
+    Logs
+    TimeSeries
+    Generic
+}
+
+/// Configuration thresholds for Stage-1 lossless tabular compaction and Stage-2 anchor crushing.
+/// Mirrors Rust `kite_ctx::crusher::CrusherConfig`.
+@derive(Eq, Show, std.Json)
+pub struct CrusherConfig {
+    pub min_items_to_crush: u64 = 5u64
+    pub max_items_after_crush: u64 = 15u64
+    pub min_tokens_to_crush: u64 = 200u64
+    pub core_field_fraction: f64 = 0.80
+    pub lossless_min_savings_ratio: f64 = 0.15
+    pub max_flatten_inner_keys: u64 = 6u64
+    pub max_tokens: u64 = 4000u64
+    pub head_ratio: f64 = 0.65
+    pub tail_ratio: f64 = 0.25
+}
+
+pub fn CrusherConfig.default() -> CrusherConfig {
+    CrusherConfig {}
+}
+
+/// Tight voice-assistant configuration keeping dynamic context under ~220 tokens.
+pub fn CrusherConfig.voice() -> CrusherConfig {
+    CrusherConfig {
+        min_items_to_crush: 3u64
+        max_items_after_crush: 6u64
+        min_tokens_to_crush: 120u64
+        core_field_fraction: 0.80
+        lossless_min_savings_ratio: 0.15
+        max_flatten_inner_keys: 6u64
+        max_tokens: 220u64
+        head_ratio: 0.70
+        tail_ratio: 0.25
+    }
+}
+
+/// Result returned by `SmartCrusher`.
+/// Mirrors Rust `kite_ctx::crusher::CrushResult`.
+@derive(Eq, Show, std.Json)
+pub struct CrushResult {
+    pub output: str
+    pub stage: str
+    pub raw_tokens: u64
+    pub compressed_tokens: u64
+    pub ccr_hash: Option<str> = .None
+}
+
+/// Dual-stage JSON compressor:
+/// 1. Stage 1 (Lossless): Tabular `[N]{col:type}` + `@col=["v0","v1"]` dictionary factoring.
+/// 2. Stage 2 (Reversible Lossy): Statistical anchor selection (`front`/`middle`/`back` + anomalies)
+///    paired with a `<<ccr:HASH>>` sentinel stored via `CcrSink`.
+/// Mirrors Rust `kite_ctx::crusher::SmartCrusher`.
+@derive(Eq, Show)
+pub struct SmartCrusher {
+    pub config: CrusherConfig
+}
+
+pub fn SmartCrusher.default() -> SmartCrusher {
+    SmartCrusher { config: CrusherConfig.default() }
+}
+
+pub fn SmartCrusher.new(config: CrusherConfig) -> SmartCrusher {
+    SmartCrusher { config: config.clone() }
+}
+
+pub fn SmartCrusher.config(c: SmartCrusher) -> CrusherConfig {
+    c.config.clone()
+}
+
+/// Fit an already stage-compacted string within `max_tokens` using `head_ratio` and `tail_ratio`,
+/// spilling `original_for_ccr` through `CcrSink` when truncated.
+/// Preserves any trailing `<<ccr:HASH ...>>` directive intact at the tail when clipping.
+pub fn SmartCrusher.fit_budget(
+    c: SmartCrusher,
+    compacted: str,
+    max_tokens_override: Option<u64>,
+    original_for_ccr: str,
+) -> (str, Option<str>) needs { CcrSink } {
+    fit_budget_impl(c, compacted, max_tokens_override, original_for_ccr, true)
+}
+
+/// Pure variant of `fit_budget` that truncates without invoking `CcrSink`.
+pub fn SmartCrusher.fit_budget_pure(
+    c: SmartCrusher,
+    compacted: str,
+    max_tokens_override: Option<u64>,
+    original_for_ccr: str,
+) -> (str, Option<str>) {
+    fit_budget_no_ccr(c, compacted, max_tokens_override, original_for_ccr)
+}
+
+/// Run dual-stage crushing using the ambient `CcrSink` capability service for Stage 2 spillover.
+pub fn SmartCrusher.crush(c: SmartCrusher, raw_json: str) -> CrushResult needs { CcrSink } fails { CtxError } {
+    let raw_tokens = estimate_tokens(raw_json)
+    let trimmed: view str = raw_json.trim_view()
+    let parsed_opt = try_parse_json(trimmed)
+    let .Some(parsed) = parsed_opt else {
+        return CrushResult {
+            output: raw_json.clone()
+            stage: "passthrough"
+            raw_tokens: raw_tokens
+            compressed_tokens: raw_tokens
+            ccr_hash: .None
+        }
+    }
+
+    match parsed {
+        std.json.Value.List { items } => {
+            crush_array_with_ccr(c, items.view_of(), parsed, raw_json, raw_tokens)?
+        }
+        _ => {
+            let env_opt = try_crush_object_envelope_with_ccr(c, parsed, raw_json)?
+            if env_opt is .Some(obj_res) {
+                return obj_res
+            }
+            compact_fallback(parsed, raw_json, raw_tokens)
+        }
+    }
+}
+
+/// Pure variant of `crush` that does not require `CcrSink`; Stage 2 uses `short_hash(raw_json)`.
+pub fn SmartCrusher.crush_pure(c: SmartCrusher, raw_json: str) -> CrushResult fails { CtxError } {
+    let raw_tokens = estimate_tokens(raw_json)
+    let trimmed: view str = raw_json.trim_view()
+    let parsed_opt = try_parse_json(trimmed)
+    let .Some(parsed) = parsed_opt else {
+        return CrushResult {
+            output: raw_json.clone()
+            stage: "passthrough"
+            raw_tokens: raw_tokens
+            compressed_tokens: raw_tokens
+            ccr_hash: .None
+        }
+    }
+
+    match parsed {
+        std.json.Value.List { items } => {
+            crush_array_pure(c, items.view_of(), parsed, raw_json, raw_tokens)
+        }
+        _ => {
+            let env_opt = try_crush_object_envelope_pure(c, parsed, raw_json)
+            if env_opt is .Some(obj_res) {
+                return obj_res
+            }
+            compact_fallback(parsed, raw_json, raw_tokens)
+        }
+    }
+}
+
+/// Stage 1 lossless tabular encoding (`[N]{col:type}` + `@col=["v0","v1"]` dictionary factoring).
+pub fn SmartCrusher.try_tabular_lossless(
+    c: SmartCrusher,
+    items: [std.json.Value],
+    raw_for_budget: str,
+) -> Option<str> {
+    if items.len() < 3u64 {
+        return .None
+    }
+
+    let rows: Vec<FlatRow> = Vec.with_capacity(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item_view = items[i]
+        match item_view {
+            std.json.Value.Object { keys, values } => {
+                let .Some(flat) = flatten_one_level(keys.view_of(), values.view_of(), c.config.max_flatten_inner_keys) else {
+                    return .None
+                }
+                rows.push(move flat)
+            }
+            _ => return .None
+        }
+        i += 1u64
+    }
+
+    let n = rows.len()
+    let key_counts: Map<str, u64> = Map.new()
+    let r: u64 = 0u64
+    while r < n {
+        let row = rows[r]
+        let k_idx: u64 = 0u64
+        while k_idx < row.keys.len() {
+            let k = row.keys[k_idx]
+            let prev: u64 = match key_counts.get_view(k) {
+                .Some(cnt) => cnt
+                .None => 0u64
+            }
+            key_counts.insert(k.clone(), prev + 1u64)
+            k_idx += 1u64
+        }
+        r += 1u64
+    }
+
+    if key_counts.len() == 0u64 {
+        return .None
+    }
+
+    let core_threshold_f = std.f64.ceil(n.to_f64() * c.config.core_field_fraction)
+    let core_threshold = if core_threshold_f < 1.0 { 1u64 } else { core_threshold_f.to_u64() }
+    let has_core_column = false
+    let columns: Vec<str> = Vec.with_capacity(key_counts.len())
+    let ks = key_counts.keys_view()
+    let ki: u64 = 0u64
+    while ki < ks.len() {
+        let k = ks[ki]
+        let cnt: u64 = match key_counts.get_view(k) {
+            .Some(v) => v
+            .None => 0u64
+        }
+        if cnt >= core_threshold {
+            has_core_column = true
+        }
+        columns.push(k.clone())
+        ki += 1u64
+    }
+    if !has_core_column || columns.is_empty() {
+        return .None
+    }
+
+    columns.sort_by { a, b => crusher_compare_str(a, b) }
+
+    let col_types: Vec<str> = Vec.with_capacity(columns.len())
+    let ci: u64 = 0u64
+    while ci < columns.len() {
+        let col = columns[ci]
+        let inferred = infer_column_type(rows, col)
+        col_types.push("${col}:${inferred}")
+        ci += 1u64
+    }
+
+    // Dictionary factoring for repeated string columns.
+    let legends: Vec<str> = []
+    let factored_cols: Map<u64, Map<str, u64>> = Map.new()
+    let fci: u64 = 0u64
+    while fci < columns.len() {
+        let col = columns[fci]
+        let factored = try_factor_column(rows, col)
+        if factored is .Some((legend, map)) {
+            legends.push(move legend)
+            factored_cols.insert(fci, move map)
+        }
+        fci += 1u64
+    }
+
+    let out_lines: Vec<str> = Vec.with_capacity(n + legends.len() + 2u64)
+    let header_cols = std.text.join(col_types, ",")
+    out_lines.push("[${n}]{${header_cols}}")
+
+    let li: u64 = 0u64
+    while li < legends.len() {
+        out_lines.push(legends[li].clone())
+        li += 1u64
+    }
+
+    let ri: u64 = 0u64
+    while ri < n {
+        let row = rows[ri]
+        let cells: Vec<str> = Vec.with_capacity(columns.len())
+        let cidx: u64 = 0u64
+        while cidx < columns.len() {
+            let col = columns[cidx]
+            match row.get_idx(col) {
+                .None => cells.push("")
+                .Some(vidx) => {
+                    let val = row.values[vidx]
+                    match val {
+                        std.json.Value.Str { value } => {
+                            let mapped: Option<u64> = match factored_cols.get_view(cidx) {
+                                .Some(fmap) => match fmap.get_view(value) {
+                                    .Some(idx) => .Some(idx)
+                                    .None => .None
+                                }
+                                .None => .None
+                            }
+                            match mapped {
+                                .Some(idx) => cells.push("${idx}")
+                                .None => cells.push(format_csv_string(value))
+                            }
+                        }
+                        _ => cells.push(format_csv_scalar(val))
+                    }
+                }
+            }
+            cidx += 1u64
+        }
+        out_lines.push(std.text.join(cells, ","))
+        ri += 1u64
+    }
+
+    let candidate = std.text.join(out_lines, "\n")
+    let baseline_len = encode_items_json_len(items, raw_for_budget)
+    let cand_len = candidate.len()
+    let saved = if baseline_len > cand_len { baseline_len - cand_len } else { 0u64 }
+    if saved.to_f64() >= baseline_len.to_f64() * c.config.lossless_min_savings_ratio {
+        .Some(move candidate)
+    } else {
+        .None
+    }
+}
+
+priv struct FlatRow {
+    keys: Vec<str>
+    values: Vec<std.json.Value>
+    index: Map<str, u64>
+}
+
+priv fn FlatRow.get_idx(row: FlatRow, key: str) -> Option<u64> {
+    match row.index.get_view(key) {
+        .Some(idx) => .Some(idx)
+        .None => .None
+    }
+}
+
+priv fn crusher_compare_str(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let limit = if al < bl { al } else { bl }
+    let i: u64 = 0u64
+    while i < limit {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb {
+            return .Less
+        }
+        if ab > bb {
+            return .Greater
+        }
+        i += 1u64
+    }
+    if al < bl {
+        return .Less
+    }
+    if al > bl {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn try_parse_json(trimmed: view str) -> Option<std.json.Value> {
+    if trimmed.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.json.Value.parse(trimmed.to_owned())?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn compact_fallback(parsed: std.json.Value, raw_json: str, raw_tokens: u64) -> CrushResult {
+    let compact = parsed.encode()
+    let best = if compact.len() < raw_json.len() {
+        move compact
+    } else {
+        raw_json.clone()
+    }
+    let compressed_tokens = estimate_tokens(best)
+    CrushResult {
+        output: move best
+        stage: "compact_json"
+        raw_tokens: raw_tokens
+        compressed_tokens: compressed_tokens
+        ccr_hash: .None
+    }
+}
+
+priv fn crush_array_with_ccr(
+    c: SmartCrusher,
+    items: [std.json.Value],
+    parsed: std.json.Value,
+    raw_json: str,
+    raw_tokens: u64,
+) -> CrushResult needs { CcrSink } fails { CtxError } {
+    let stage1 = c.try_tabular_lossless(items, raw_json)
+    let exceeds_budget = items.len() > c.config.max_items_after_crush
+        && items.len() > c.config.min_items_to_crush
+        && raw_tokens > c.config.min_tokens_to_crush
+
+    if !exceeds_budget {
+        if stage1 is .Some(encoded) {
+            let tokens = estimate_tokens(encoded)
+            return CrushResult {
+                output: move encoded
+                stage: "tabular_lossless"
+                raw_tokens: raw_tokens
+                compressed_tokens: tokens
+                ccr_hash: .None
+            }
+        }
+        return compact_fallback(parsed, raw_json, raw_tokens)
+    }
+
+    if stage1 is .Some(encoded) {
+        let tokens = estimate_tokens(encoded)
+        if items.len() <= 40u64 && tokens <= 450u64 {
+            return CrushResult {
+                output: move encoded
+                stage: "tabular_lossless"
+                raw_tokens: raw_tokens
+                compressed_tokens: tokens
+                ccr_hash: .None
+            }
+        }
+    }
+
+    let selected = select_anchors(c, items)
+    let omitted = if items.len() > selected.len() { items.len() - selected.len() } else { 0u64 }
+    let selected_values = gather_selected_values(items, selected)
+    let preview_body = match c.try_tabular_lossless(selected_values.view_of(), raw_json) {
+        .Some(enc) => move enc
+        .None => encode_value_list(selected_values.view_of())
+    }
+
+    let hash = CcrSink.put(raw_json, preview_body, "crusher_anchors", "json")?
+    let total = items.len()
+    let output = "${preview_body}\n<<ccr:${hash} omitted=${omitted} total=${total}>>"
+    let compressed_tokens = estimate_tokens(output)
+    CrushResult {
+        output: move output
+        stage: "statistical_anchors_ccr"
+        raw_tokens: raw_tokens
+        compressed_tokens: compressed_tokens
+        ccr_hash: .Some(move hash)
+    }
+}
+
+priv fn crush_array_pure(
+    c: SmartCrusher,
+    items: [std.json.Value],
+    parsed: std.json.Value,
+    raw_json: str,
+    raw_tokens: u64,
+) -> CrushResult {
+    let stage1 = c.try_tabular_lossless(items, raw_json)
+    let exceeds_budget = items.len() > c.config.max_items_after_crush
+        && items.len() > c.config.min_items_to_crush
+        && raw_tokens > c.config.min_tokens_to_crush
+
+    if !exceeds_budget {
+        if stage1 is .Some(encoded) {
+            let tokens = estimate_tokens(encoded)
+            return CrushResult {
+                output: move encoded
+                stage: "tabular_lossless"
+                raw_tokens: raw_tokens
+                compressed_tokens: tokens
+                ccr_hash: .None
+            }
+        }
+        return compact_fallback(parsed, raw_json, raw_tokens)
+    }
+
+    if stage1 is .Some(encoded) {
+        let tokens = estimate_tokens(encoded)
+        if items.len() <= 40u64 && tokens <= 450u64 {
+            return CrushResult {
+                output: move encoded
+                stage: "tabular_lossless"
+                raw_tokens: raw_tokens
+                compressed_tokens: tokens
+                ccr_hash: .None
+            }
+        }
+    }
+
+    let selected = select_anchors(c, items)
+    let omitted = if items.len() > selected.len() { items.len() - selected.len() } else { 0u64 }
+    let selected_values = gather_selected_values(items, selected)
+    let preview_body = match c.try_tabular_lossless(selected_values.view_of(), raw_json) {
+        .Some(enc) => move enc
+        .None => encode_value_list(selected_values.view_of())
+    }
+
+    let hash = short_hash(raw_json)
+    let total = items.len()
+    let output = "${preview_body}\n<<ccr:${hash} omitted=${omitted} total=${total}>>"
+    let compressed_tokens = estimate_tokens(output)
+    CrushResult {
+        output: move output
+        stage: "statistical_anchors_ccr"
+        raw_tokens: raw_tokens
+        compressed_tokens: compressed_tokens
+        ccr_hash: .Some(move hash)
+    }
+}
+
+priv fn find_largest_array_field(keys: [str], values: [std.json.Value]) -> Option<u64> {
+    let best_idx: Option<u64> = .None
+    let best_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        match values[i] {
+            std.json.Value.List { items } => {
+                if best_idx is .None || items.len() > best_len {
+                    best_idx = .Some(i)
+                    best_len = items.len()
+                }
+            }
+            _ => {}
+        }
+        i += 1u64
+    }
+    best_idx
+}
+
+priv fn try_crush_object_envelope_with_ccr(
+    c: SmartCrusher,
+    parsed: std.json.Value,
+    raw_json: str,
+) -> Option<CrushResult> needs { CcrSink } fails { CtxError } {
+    match parsed {
+        std.json.Value.Object { keys, values } => {
+            let .Some(target_idx) = find_largest_array_field(keys.view_of(), values.view_of()) else {
+                return .None
+            }
+            let target_key = keys[target_idx]
+            let target_val = values[target_idx]
+            if target_val.len() <= c.config.min_items_to_crush {
+                return .None
+            }
+            let inner_raw = target_val.encode()
+            let inner_crush = c.crush(inner_raw)?
+            if inner_crush.compressed_tokens >= inner_crush.raw_tokens {
+                return .None
+            }
+            let header_parts: Vec<str> = []
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if i != target_idx {
+                    let k = keys[i]
+                    let v_enc = values[i].encode()
+                    header_parts.push("${k}: ${v_enc}")
+                }
+                i += 1u64
+            }
+            let prefix = if header_parts.is_empty() {
+                ""
+            } else {
+                let joined = std.text.join(header_parts, " | ")
+                "${joined}\n"
+            }
+            let output = "${prefix}${target_key}:\n${inner_crush.output}"
+            let raw_tokens = estimate_tokens(raw_json)
+            let compressed_tokens = estimate_tokens(output)
+            .Some(CrushResult {
+                output: move output
+                stage: inner_crush.stage
+                raw_tokens: raw_tokens
+                compressed_tokens: compressed_tokens
+                ccr_hash: inner_crush.ccr_hash
+            })
+        }
+        _ => .None
+    }
+}
+
+priv fn try_crush_object_envelope_pure(
+    c: SmartCrusher,
+    parsed: std.json.Value,
+    raw_json: str,
+) -> Option<CrushResult> {
+    match parsed {
+        std.json.Value.Object { keys, values } => {
+            let .Some(target_idx) = find_largest_array_field(keys.view_of(), values.view_of()) else {
+                return .None
+            }
+            let target_key = keys[target_idx]
+            let target_val = values[target_idx]
+            if target_val.len() <= c.config.min_items_to_crush {
+                return .None
+            }
+            let inner_raw = target_val.encode()
+            let inner_crush = try {
+                c.crush_pure(inner_raw)?
+            } catch {
+                _ => return .None
+            }
+            if inner_crush.compressed_tokens >= inner_crush.raw_tokens {
+                return .None
+            }
+            let header_parts: Vec<str> = []
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if i != target_idx {
+                    let k = keys[i]
+                    let v_enc = values[i].encode()
+                    header_parts.push("${k}: ${v_enc}")
+                }
+                i += 1u64
+            }
+            let prefix = if header_parts.is_empty() {
+                ""
+            } else {
+                let joined = std.text.join(header_parts, " | ")
+                "${joined}\n"
+            }
+            let output = "${prefix}${target_key}:\n${inner_crush.output}"
+            let raw_tokens = estimate_tokens(raw_json)
+            let compressed_tokens = estimate_tokens(output)
+            .Some(CrushResult {
+                output: move output
+                stage: inner_crush.stage
+                raw_tokens: raw_tokens
+                compressed_tokens: compressed_tokens
+                ccr_hash: inner_crush.ccr_hash
+            })
+        }
+        _ => .None
+    }
+}
+
+priv fn fit_budget_impl(
+    c: SmartCrusher,
+    compacted: str,
+    max_tokens_override: Option<u64>,
+    original_for_ccr: str,
+    use_ccr: bool,
+) -> (str, Option<str>) needs { CcrSink } {
+    let trimmed_v: view str = compacted.trim_view()
+    let budget_raw = match max_tokens_override {
+        .Some(b) => b
+        .None => c.config.max_tokens
+    }
+    let budget = if budget_raw < 1u64 { 1u64 } else { budget_raw }
+    if trimmed_v.is_empty() || estimate_tokens(trimmed_v.to_owned()) <= budget {
+        return (trimmed_v.to_owned(), .None)
+    }
+
+    let trimmed = trimmed_v.to_owned()
+    let max_chars = if budget * 4u64 < 4u64 { 4u64 } else { budget * 4u64 }
+    let (body, existing_dir) = split_trailing_ccr_directive(trimmed)
+
+    if existing_dir is .Some(directive) {
+        let dir_chars = crusher_count_chars(directive)
+        if dir_chars <= max_chars {
+            let packed = pack_body_with_trailing_directive(
+                body,
+                directive,
+                max_chars,
+                c.config.head_ratio,
+                c.config.tail_ratio,
+            )
+            return (move packed, .None)
+        }
+    }
+
+    let ccr_hash: Option<str> = if use_ccr && max_chars >= 100u64 && !is_bare_ccr_marker(original_for_ccr) {
+        let preview = take_head_chars(trimmed, 240u64).clone()
+        try {
+            let h = CcrSink.put(original_for_ccr, preview, "voice_pack", "voice_context")?
+            .Some(move h)
+        } catch {
+            _ => .None
+        }
+    } else {
+        .None
+    }
+
+    finish_fit_budget(trimmed, budget, max_chars, c.config.head_ratio, c.config.tail_ratio, ccr_hash)
+}
+
+priv fn fit_budget_no_ccr(
+    c: SmartCrusher,
+    compacted: str,
+    max_tokens_override: Option<u64>,
+    _original_for_ccr: str,
+) -> (str, Option<str>) {
+    let trimmed_v: view str = compacted.trim_view()
+    let budget_raw = match max_tokens_override {
+        .Some(b) => b
+        .None => c.config.max_tokens
+    }
+    let budget = if budget_raw < 1u64 { 1u64 } else { budget_raw }
+    if trimmed_v.is_empty() || estimate_tokens(trimmed_v.to_owned()) <= budget {
+        return (trimmed_v.to_owned(), .None)
+    }
+
+    let trimmed = trimmed_v.to_owned()
+    let max_chars = if budget * 4u64 < 4u64 { 4u64 } else { budget * 4u64 }
+    let (body, existing_dir) = split_trailing_ccr_directive(trimmed)
+
+    if existing_dir is .Some(directive) {
+        let dir_chars = crusher_count_chars(directive)
+        if dir_chars <= max_chars {
+            let packed = pack_body_with_trailing_directive(
+                body,
+                directive,
+                max_chars,
+                c.config.head_ratio,
+                c.config.tail_ratio,
+            )
+            return (move packed, .None)
+        }
+    }
+
+    finish_fit_budget(trimmed, budget, max_chars, c.config.head_ratio, c.config.tail_ratio, .None)
+}
+
+priv fn finish_fit_budget(
+    trimmed: str,
+    budget: u64,
+    max_chars: u64,
+    head_ratio: f64,
+    tail_ratio: f64,
+    ccr_hash: Option<str>,
+) -> (str, Option<str>) {
+    let sentinel = match ccr_hash {
+        .Some(hash) => "\n... <<ccr:${hash}>> ...\n"
+        .None => "\n...\n"
+    }
+    let sentinel_chars = crusher_count_chars(sentinel)
+    if max_chars <= sentinel_chars + 8u64 {
+        if ccr_hash is .Some(hash) {
+            let compact_dir = "<<ccr:${hash}>>"
+            if crusher_count_chars(compact_dir) <= max_chars {
+                let packed = pack_body_with_trailing_directive(
+                    trimmed,
+                    compact_dir,
+                    max_chars,
+                    head_ratio,
+                    tail_ratio,
+                )
+                return (move packed, .Some(hash.clone()))
+            }
+        }
+        let clipped = take_head_chars(trimmed, max_chars)
+        return (clipped.clone(), ccr_hash.clone())
+    }
+
+    let usable_chars = max_chars - sentinel_chars
+    let ratio_sum = head_ratio + tail_ratio
+    let safe_sum = if ratio_sum < 0.01 { 0.01 } else { ratio_sum }
+    let head_budget = std.f64.floor(usable_chars.to_f64() * (head_ratio / safe_sum)).to_u64()
+    if head_budget > usable_chars {
+        head_budget = usable_chars
+    }
+    let tail_budget = usable_chars - head_budget
+
+    loop {
+        let head = crusher_trim_end_str(take_head_chars(trimmed, head_budget))
+        let tail = crusher_trim_start_str(take_tail_chars(trimmed, tail_budget))
+        let packed = "${head}${sentinel}${tail}"
+        if estimate_tokens(packed) <= budget || (head_budget == 0u64 && tail_budget == 0u64) {
+            return (move packed, ccr_hash.clone())
+        }
+        let packed_chars = crusher_count_chars(packed)
+        let overflow = if packed_chars > max_chars { packed_chars - max_chars } else { 1u64 }
+        if head_budget >= overflow {
+            head_budget -= overflow
+        } else if tail_budget >= overflow {
+            tail_budget -= overflow
+        } else {
+            head_budget = 0u64
+            tail_budget = 0u64
+        }
+    }
+}
+
+priv fn split_trailing_ccr_directive(text: str) -> (str, Option<str>) {
+    let trimmed = crusher_trim_end_str(text)
+    if !trimmed.ends_with(">>") {
+        return (trimmed.clone(), .None)
+    }
+    let start_opt: Option<u64> = try {
+        .Some(std.text.rfind(trimmed, "<<ccr:")?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if start_opt is .Some(start) {
+        let cand: view str = trimmed[start..trimmed.len()]
+        let first_close: Option<u64> = try {
+            .Some(cand.find(">>")?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        if first_close is .Some(pos) {
+            if pos == cand.len() - 2u64 {
+                let body_part = crusher_trim_end_str(trimmed[0u64..start]).clone()
+                return (move body_part, .Some(cand.to_owned()))
+            }
+        }
+    }
+    (trimmed.clone(), .None)
+}
+
+priv fn pack_body_with_trailing_directive(
+    body: str,
+    directive: str,
+    max_chars: u64,
+    head_ratio: f64,
+    tail_ratio: f64,
+) -> str {
+    let dir_chars = crusher_count_chars(directive)
+    if body.is_empty() || max_chars <= dir_chars + 1u64 {
+        return directive.clone()
+    }
+    let avail = max_chars - dir_chars - 1u64
+    if crusher_count_chars(body) <= avail {
+        return "${body}\n${directive}"
+    }
+    let mid = "\n...\n"
+    let mid_chars = crusher_count_chars(mid)
+    if avail <= mid_chars + 8u64 {
+        let head = crusher_trim_end_str(take_head_chars(body, avail))
+        if head.is_empty() {
+            return directive.clone()
+        }
+        return "${head}\n${directive}"
+    }
+
+    let usable = avail - mid_chars
+    let ratio_sum = head_ratio + tail_ratio
+    let safe_sum = if ratio_sum < 0.01 { 0.01 } else { ratio_sum }
+    let head_budget = std.f64.floor(usable.to_f64() * (head_ratio / safe_sum)).to_u64()
+    if head_budget > usable {
+        head_budget = usable
+    }
+    let tail_budget = usable - head_budget
+    loop {
+        let head = crusher_trim_end_str(take_head_chars(body, head_budget))
+        let tail = crusher_trim_start_str(take_tail_chars(body, tail_budget))
+        let packed = if head.is_empty() && tail.is_empty() {
+            directive.clone()
+        } else if tail.is_empty() {
+            "${head}\n${directive}"
+        } else {
+            "${head}${mid}${tail}\n${directive}"
+        }
+        let packed_chars = crusher_count_chars(packed)
+        if packed_chars <= max_chars || (head_budget == 0u64 && tail_budget == 0u64) {
+            return move packed
+        }
+        let overflow = if packed_chars > max_chars { packed_chars - max_chars } else { 1u64 }
+        if tail_budget >= overflow {
+            tail_budget -= overflow
+        } else if head_budget >= overflow {
+            head_budget -= overflow
+        } else {
+            head_budget = 0u64
+            tail_budget = 0u64
+        }
+    }
+}
+
+priv fn crusher_count_chars(s: str) -> u64 {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n {
+        let dec = std.text.decode_char(s, at)
+        count += 1u64
+        at += dec.len
+    }
+    count
+}
+
+priv fn take_head_chars(s: str, count: u64) -> str {
+    if count == 0u64 {
+        return ""
+    }
+    let taken: u64 = 0u64
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n && taken < count {
+        let dec = std.text.decode_char(s, at)
+        at += dec.len
+        taken += 1u64
+    }
+    s[0u64..at]
+}
+
+priv fn take_tail_chars(s: str, count: u64) -> str {
+    if count == 0u64 {
+        return ""
+    }
+    let total = crusher_count_chars(s)
+    if count >= total {
+        return s.clone()
+    }
+    let skip = total - count
+    let seen: u64 = 0u64
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n && seen < skip {
+        let dec = std.text.decode_char(s, at)
+        at += dec.len
+        seen += 1u64
+    }
+    s[at..n]
+}
+
+priv fn crusher_trim_start_str(s: str) -> str {
+    let start: u64 = 0u64
+    let n = s.len()
+    while start < n {
+        let b = s.byte(start)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    s[start..n]
+}
+
+priv fn crusher_trim_end_str(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end]
+}
+
+priv fn flatten_one_level(
+    keys: [str],
+    values: [std.json.Value],
+    max_inner: u64,
+) -> Option<FlatRow> {
+    let out_keys: Vec<str> = []
+    let out_values: Vec<std.json.Value> = []
+    let out_index: Map<str, u64> = Map.new()
+    let i: u64 = 0u64
+    while i < keys.len() && i < values.len() {
+        let k = keys[i]
+        let v = values[i]
+        match v {
+            std.json.Value.Object { keys: ikeys, values: ivals } => {
+                if ikeys.len() == 0u64 || ikeys.len() > max_inner {
+                    return .None
+                }
+                let j: u64 = 0u64
+                while j < ikeys.len() && j < ivals.len() {
+                    let iv = ivals[j]
+                    if iv.is_object() || iv.is_array() {
+                        return .None
+                    }
+                    let fk = "${k}.${ikeys[j]}"
+                    let pos = out_values.len()
+                    out_index.insert(fk.clone(), pos)
+                    out_keys.push(move fk)
+                    out_values.push(iv.clone())
+                    j += 1u64
+                }
+            }
+            std.json.Value.List { .. } => return .None
+            _ => {
+                let pos = out_values.len()
+                out_index.insert(k.clone(), pos)
+                out_keys.push(k.clone())
+                out_values.push(v.clone())
+            }
+        }
+        i += 1u64
+    }
+    .Some(FlatRow {
+        keys: move out_keys
+        values: move out_values
+        index: move out_index
+    })
+}
+
+priv fn infer_column_type(rows: [FlatRow], col: str) -> str {
+    let missing = false
+    let kind = ""
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let row = rows[i]
+        match row.get_idx(col) {
+            .None => missing = true
+            .Some(vidx) => {
+                let val = row.values[vidx]
+                match val {
+                    std.json.Value.Null => missing = true
+                    _ => {
+                        let k = match val {
+                            std.json.Value.Bool { .. } => "bool"
+                            std.json.Value.Number { value } => {
+                                if is_int_number_text(value.text) { "int" } else { "num" }
+                            }
+                            std.json.Value.Str { .. } => "str"
+                            _ => "json"
+                        }
+                        if kind.is_empty() {
+                            kind = k
+                        } else if kind == k {
+                            // keep
+                        } else if (kind == "int" && k == "num") || (kind == "num" && k == "int") {
+                            kind = "num"
+                        } else {
+                            kind = "any"
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    let base = if kind.is_empty() { "null" } else { kind }
+    if missing {
+        "${base}?"
+    } else {
+        base
+    }
+}
+
+priv fn is_int_number_text(text: str) -> bool {
+    !text.contains(".") && !text.contains("e") && !text.contains("E")
+}
+
+priv struct VocabEntry {
+    value: str
+    freq: u64
+}
+
+priv fn try_factor_column(rows: [FlatRow], col: str) -> Option<(str, Map<str, u64>)> {
+    let counts: Map<str, u64> = Map.new()
+    let str_rows: u64 = 0u64
+    let raw_bytes: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let row = rows[i]
+        let vidx_opt = row.get_idx(col)
+        if vidx_opt is .Some(vidx) {
+            match row.values[vidx] {
+                std.json.Value.Str { value } => {
+                    str_rows += 1u64
+                    raw_bytes += value.len()
+                    let prev: u64 = match counts.get_view(value) {
+                        .Some(c) => c
+                        .None => 0u64
+                    }
+                    counts.insert(value.clone(), prev + 1u64)
+                }
+                _ => {}
+            }
+        }
+        i += 1u64
+    }
+
+    if str_rows < 4u64 || counts.len() == 0u64 || counts.len() * 2u64 > str_rows {
+        return .None
+    }
+
+    let vocab: Vec<VocabEntry> = Vec.with_capacity(counts.len())
+    let ks = counts.keys_view()
+    let ki: u64 = 0u64
+    while ki < ks.len() {
+        let k = ks[ki]
+        let freq: u64 = match counts.get_view(k) {
+            .Some(c) => c
+            .None => 0u64
+        }
+        vocab.push(VocabEntry { value: k.clone(), freq: freq })
+        ki += 1u64
+    }
+
+    vocab.sort_by { a, b =>
+        if a.freq > b.freq {
+            .Less
+        } else if a.freq < b.freq {
+            .Greater
+        } else {
+            crusher_compare_str(a.value, b.value)
+        }
+    }
+
+    let legend_items: Vec<str> = Vec.with_capacity(vocab.len())
+    let vi: u64 = 0u64
+    while vi < vocab.len() {
+        legend_items.push(std.json.encode(vocab[vi].value))
+        vi += 1u64
+    }
+    let joined_legend = std.text.join(legend_items, ",")
+    let legend = "@${col}=[${joined_legend}]"
+
+    let index_bytes: u64 = 0u64
+    let mapping: Map<str, u64> = Map.new()
+    let mi: u64 = 0u64
+    while mi < vocab.len() {
+        let idx_str = "${mi}"
+        index_bytes += idx_str.len() * vocab[mi].freq
+        mapping.insert(vocab[mi].value.clone(), mi)
+        mi += 1u64
+    }
+
+    if legend.len() + index_bytes + 4u64 < raw_bytes {
+        .Some((move legend, move mapping))
+    } else {
+        .None
+    }
+}
+
+priv fn format_csv_string(s: str) -> str {
+    if s.is_empty() {
+        return "\"\""
+    }
+    if s == "null" || s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") {
+        let escaped = s.replace("\"", "\"\"")
+        return "\"${escaped}\""
+    }
+    s.clone()
+}
+
+priv fn format_csv_scalar(val: std.json.Value) -> str {
+    match val {
+        std.json.Value.Null => "null"
+        std.json.Value.Bool { value } => if value { "true" } else { "false" }
+        std.json.Value.Number { value } => value.text.clone()
+        std.json.Value.Str { value } => format_csv_string(value)
+        _ => format_csv_string(val.encode())
+    }
+}
+
+priv fn encode_value_list(items: [std.json.Value]) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            buf.push_byte(',')
+        }
+        buf.push_str(items[i].encode())
+        i += 1u64
+    }
+    buf.push_byte(']')
+    try {
+        std.bytes.Bytes.into_str(move buf)?
+    } catch {
+        _ => "[]"
+    }
+}
+
+priv fn encode_items_json_len(items: [std.json.Value], raw_for_budget: str) -> u64 {
+    let enc = encode_value_list(items)
+    if enc.is_empty() {
+        raw_for_budget.len()
+    } else {
+        enc.len()
+    }
+}
+
+priv fn gather_selected_values(items: [std.json.Value], indices: [u64]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.with_capacity(indices.len())
+    let i: u64 = 0u64
+    while i < indices.len() {
+        out.push(items[indices[i]].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv struct ScoredCandidate {
+    idx: u64
+    score: f64
+}
+
+priv fn select_anchors(c: SmartCrusher, items: [std.json.Value]) -> Vec<u64> {
+    let total = items.len()
+    let budget = if c.config.max_items_after_crush < total { c.config.max_items_after_crush } else { total }
+    if total <= budget {
+        let all: Vec<u64> = Vec.with_capacity(total)
+        let i: u64 = 0u64
+        while i < total {
+            all.push(i)
+            i += 1u64
+        }
+        return all
+    }
+
+    let pattern = detect_data_pattern(items)
+    let (front_ratio, mid_ratio, back_ratio): (f64, f64, f64) = match pattern {
+        DataPattern.SearchResults => (0.60, 0.25, 0.15)
+        DataPattern.Logs => (0.15, 0.25, 0.60)
+        DataPattern.TimeSeries => (0.45, 0.10, 0.45)
+        DataPattern.Generic => (0.35, 0.30, 0.35)
+    }
+
+    let front_rf = std.f64.round(budget.to_f64() * front_ratio)
+    let front_n = if front_rf < 1.0 { 1u64 } else { front_rf.to_u64() }
+    let back_rf = std.f64.round(budget.to_f64() * back_ratio)
+    let back_n = if back_rf < 1.0 { 1u64 } else { back_rf.to_u64() }
+
+    let selected_set: Set<u64> = Set.new()
+    let f_limit = if front_n < total { front_n } else { total }
+    let fi: u64 = 0u64
+    while fi < f_limit {
+        let _ = selected_set.insert(fi)
+        fi += 1u64
+    }
+    let back_start = if total > back_n { total - back_n } else { 0u64 }
+    let bi = back_start
+    while bi < total {
+        let _ = selected_set.insert(bi)
+        bi += 1u64
+    }
+
+    let remaining_budget = if budget > selected_set.len() { budget - selected_set.len() } else { 0u64 }
+    let mid_rf = std.f64.round(budget.to_f64() * mid_ratio).to_u64()
+    let mid_budget = if remaining_budget > mid_rf { remaining_budget } else { mid_rf }
+
+    if mid_budget > 0u64 && selected_set.len() < budget {
+        let scores = score_middle_candidates(items)
+        let candidates: Vec<ScoredCandidate> = []
+        let ci: u64 = 0u64
+        while ci < total {
+            if !selected_set.contains(ci) {
+                candidates.push(ScoredCandidate { idx: ci, score: scores[ci] })
+            }
+            ci += 1u64
+        }
+        candidates.sort_by { a, b =>
+            if a.score > b.score {
+                .Less
+            } else if a.score < b.score {
+                .Greater
+            } else if a.idx < b.idx {
+                .Less
+            } else if a.idx > b.idx {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+
+        let seen_hashes: Set<str> = Set.new()
+        let sel_items = selected_set.items_view()
+        let si: u64 = 0u64
+        while si < sel_items.len() {
+            let h = short_hash(items[sel_items[si]].encode())
+            let _ = seen_hashes.insert(move h)
+            si += 1u64
+        }
+
+        let k: u64 = 0u64
+        while k < candidates.len() {
+            if selected_set.len() >= budget {
+                break
+            }
+            let cidx = candidates[k].idx
+            let h = short_hash(items[cidx].encode())
+            if seen_hashes.insert(move h) {
+                let _ = selected_set.insert(cidx)
+            }
+            k += 1u64
+        }
+    }
+
+    let indices: Vec<u64> = Vec.with_capacity(selected_set.len())
+    let final_items = selected_set.items_view()
+    let xi: u64 = 0u64
+    while xi < final_items.len() {
+        indices.push(final_items[xi])
+        xi += 1u64
+    }
+    indices.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    indices
+}
+
+priv fn detect_data_pattern(items: [std.json.Value]) -> DataPattern {
+    if items.is_empty() {
+        return .Generic
+    }
+    match items[0u64] {
+        std.json.Value.Object { keys, .. } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let k = std.text.ascii_lower_str(keys[i])
+                if k == "score" || k == "rank" || k == "relevance" || k == "url" {
+                    return .SearchResults
+                }
+                i += 1u64
+            }
+            let j: u64 = 0u64
+            while j < keys.len() {
+                let k = std.text.ascii_lower_str(keys[j])
+                if k == "level" || k == "severity" || k == "message" || k == "logger" {
+                    return .Logs
+                }
+                j += 1u64
+            }
+            let m: u64 = 0u64
+            while m < keys.len() {
+                let k = std.text.ascii_lower_str(keys[m])
+                if k == "timestamp" || k == "ts" || k == "time" || k == "date" {
+                    return .TimeSeries
+                }
+                m += 1u64
+            }
+            .Generic
+        }
+        _ => .Generic
+    }
+}
+
+priv fn score_middle_candidates(items: [std.json.Value]) -> Vec<f64> {
+    let n = if items.is_empty() { 1u64 } else { items.len() }
+    let kv_counts: Map<str, u64> = Map.new()
+    let key_counts: Map<str, u64> = Map.new()
+    let lengths: Vec<u64> = Vec.with_capacity(items.len())
+    let max_len: u64 = 1u64
+
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item = items[i]
+        let serialized = item.encode()
+        let slen = serialized.len()
+        lengths.push(slen)
+        if slen > max_len {
+            max_len = slen
+        }
+        match item {
+            std.json.Value.Object { keys, values } => {
+                let j: u64 = 0u64
+                while j < keys.len() && j < values.len() {
+                    let k = keys[j]
+                    let prev_k: u64 = match key_counts.get_view(k) {
+                        .Some(cnt) => cnt
+                        .None => 0u64
+                    }
+                    key_counts.insert(k.clone(), prev_k + 1u64)
+
+                    let v_enc = values[j].encode()
+                    let kv_key = "${k}\x00${v_enc}"
+                    let prev_kv: u64 = match kv_counts.get_view(kv_key) {
+                        .Some(cnt) => cnt
+                        .None => 0u64
+                    }
+                    kv_counts.insert(move kv_key, prev_kv + 1u64)
+                    j += 1u64
+                }
+            }
+            _ => {}
+        }
+        i += 1u64
+    }
+
+    let max_len_f = max_len.to_f64()
+    let n_f = n.to_f64()
+    let rare_key_threshold = std.f64.ceil(n_f * 0.20).to_u64()
+    let common_key_threshold = std.f64.ceil(n_f * 0.80).to_u64()
+    let all_keys = key_counts.keys_view()
+
+    let scores: Vec<f64> = Vec.with_capacity(items.len())
+    let idx: u64 = 0u64
+    while idx < items.len() {
+        let item = items[idx]
+        let norm_len = lengths[idx].to_f64() / max_len_f
+        let val_uniq: f64 = 0.5
+        let struct_uniq: f64 = 0.0
+
+        match item {
+            std.json.Value.Object { keys, values } => {
+                if keys.len() == 0u64 {
+                    val_uniq = 0.0
+                    struct_uniq = 0.0
+                } else {
+                    let present: Set<str> = Set.new()
+                    let vu_sum: f64 = 0.0
+                    let rare_present: u64 = 0u64
+                    let j: u64 = 0u64
+                    while j < keys.len() && j < values.len() {
+                        let k = keys[j]
+                        let _ = present.insert(k.clone())
+                        let v_enc = values[j].encode()
+                        let kv_key = "${k}\x00${v_enc}"
+                        let c: u64 = match kv_counts.get_view(kv_key) {
+                            .Some(cnt) => cnt
+                            .None => 1u64
+                        }
+                        vu_sum += 1.0 - (c.to_f64() / n_f)
+
+                        let kc: u64 = match key_counts.get_view(k) {
+                            .Some(cnt) => cnt
+                            .None => 0u64
+                        }
+                        if kc <= rare_key_threshold {
+                            rare_present += 1u64
+                        }
+                        j += 1u64
+                    }
+                    val_uniq = vu_sum / keys.len().to_f64()
+
+                    let common_missing: u64 = 0u64
+                    let ki: u64 = 0u64
+                    while ki < all_keys.len() {
+                        let ak = all_keys[ki]
+                        let cnt: u64 = match key_counts.get_view(ak) {
+                            .Some(v) => v
+                            .None => 0u64
+                        }
+                        if cnt >= common_key_threshold && !present.contains(ak) {
+                            common_missing += 1u64
+                        }
+                        ki += 1u64
+                    }
+                    let denom = keys.len() + common_missing
+                    let safe_denom = if denom < 1u64 { 1u64 } else { denom }
+                    let su = (rare_present + common_missing).to_f64() / safe_denom.to_f64()
+                    struct_uniq = if su > 1.0 { 1.0 } else { su }
+                }
+            }
+            _ => {}
+        }
+
+        let anomaly_bonus = if is_anomaly_item(item) { 1.0 } else { 0.0 }
+        scores.push(0.4 * val_uniq + 0.3 * norm_len + 0.3 * struct_uniq + anomaly_bonus)
+        idx += 1u64
+    }
+    scores
+}
+
+priv fn is_anomaly_item(item: std.json.Value) -> bool {
+    let lower = std.text.ascii_lower_str(item.encode())
+    lower.contains("\"error\"")
+        || lower.contains("\"fatal\"")
+        || lower.contains("\"panic\"")
+        || lower.contains("\"exception\"")
+        || lower.contains("failed")
+        || lower.contains("\"status\":5")
+}

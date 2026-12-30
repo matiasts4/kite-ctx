@@ -1,0 +1,349 @@
+namespace kite_ctx.runtime.hooks
+
+// Comprehensive unit tests for `hooks.blood` and `standalone.blood`.
+
+test "agent_target_parse_and_roundtrip" {
+    let claude = try { AgentTarget.parse("claude-code")? } catch { _ => .All }
+    assert claude == .Claude
+    std.test.assert_eq("claude str", AgentTarget.as_str(claude), "claude")
+
+    let agy = try { AgentTarget.parse("AGY")? } catch { _ => .All }
+    assert agy == .Antigravity
+    let oc = try { AgentTarget.parse("open-code")? } catch { _ => .All }
+    assert oc == .OpenCode
+    let cop = try { AgentTarget.parse("github-copilot")? } catch { _ => .All }
+    assert cop == .Copilot
+    let all_t = try { AgentTarget.parse("auto")? } catch { _ => .Claude }
+    assert all_t == .All
+
+    let bad = false
+    try {
+        let _ = AgentTarget.parse("nonexistent")?
+    } catch {
+        _ => bad = true
+    }
+    assert bad
+}
+
+test "detect_build_cache_violation_vitest_and_cargo" {
+    // RED: raw vitest related always blocked
+    let r1 = detect_build_cache_violation("npx vitest related --run src/lib/ipc/remote.ts", true, true)
+    assert (r1 is .Some(_))
+    if r1 is .Some((code, _)) {
+        std.test.assert_eq("vitest related worker", code, "raw_vitest_related")
+    }
+    let r2 = detect_build_cache_violation("npx vitest related --run src/App.tsx", false, false)
+    assert (r2 is .Some(_))
+
+    // RED: unfiltered vitest run and npm test blocked in worker mode
+    let r3 = detect_build_cache_violation("npx vitest run", true, true)
+    if r3 is .Some((code, _)) {
+        std.test.assert_eq("unfiltered vitest", code, "unfiltered_worker_vitest")
+    } else {
+        std.test.fail_msg("expected unfiltered_worker_vitest")
+    }
+    let r4 = detect_build_cache_violation("npx vitest run --maxWorkers 4 --reporter verbose", true, true)
+    assert (r4 is .Some(_))
+    let r5 = detect_build_cache_violation("npm test", true, true)
+    assert (r5 is .Some(_))
+    let r6 = detect_build_cache_violation("npm run test", true, true)
+    assert (r6 is .Some(_))
+
+    // GREEN: targeted runs, coordinator runs, and commit/rg exemptions
+    assert (detect_build_cache_violation("npx vitest run src/lib/toast.test.ts", true, true) is .None)
+    assert (detect_build_cache_violation("npx vitest run --reporter verbose src/Foo.test.tsx", true, true) is .None)
+    assert (detect_build_cache_violation("npx vitest run -t \"renders empty\"", true, true) is .None)
+    assert (detect_build_cache_violation("npm test -- src/lib/toast.test.ts", true, true) is .None)
+    assert (detect_build_cache_violation("npx vitest run", true, false) is .None)
+    assert (detect_build_cache_violation("git commit -m \"guard vitest related and npx vitest run\"", true, true) is .None)
+    assert (detect_build_cache_violation("rg \"vcvars64.bat\" src/", true, true) is .None)
+
+    // RED: cargo sabotage rules
+    let c1 = detect_build_cache_violation("vcvars64.bat && cargo check", true, false)
+    if c1 is .Some((code, _)) {
+        std.test.assert_eq("vcvars", code, "vcvars_cargo_poison")
+    } else {
+        std.test.fail_msg("expected vcvars_cargo_poison")
+    }
+    let c2 = detect_build_cache_violation("cargo test --target-dir scratch/target", true, false)
+    if c2 is .Some((code, _)) {
+        std.test.assert_eq("target dir", code, "cargo_target_dir_override")
+    } else {
+        std.test.fail_msg("expected cargo_target_dir_override")
+    }
+    let c3 = detect_build_cache_violation("cargo test --no-default-features --manifest-path src-tauri/Cargo.toml", false, false)
+    if c3 is .Some((code, _)) {
+        std.test.assert_eq("no default", code, "no_default_features_kite_code")
+    } else {
+        std.test.fail_msg("expected no_default_features_kite_code")
+    }
+    let c4 = detect_build_cache_violation("cargo test --manifest-path src-tauri/Cargo.toml --workspace", false, true)
+    if c4 is .Some((code, _)) {
+        std.test.assert_eq("workspace", code, "monolith_workspace_cargo_test")
+    } else {
+        std.test.fail_msg("expected monolith_workspace_cargo_test")
+    }
+    let c5 = detect_build_cache_violation("cargo test --manifest-path src-tauri/Cargo.toml", false, true)
+    if c5 is .Some((code, _)) {
+        std.test.assert_eq("unfiltered cargo", code, "monolith_unfiltered_cargo_test")
+    } else {
+        std.test.fail_msg("expected monolith_unfiltered_cargo_test")
+    }
+    assert (detect_build_cache_violation("cargo test --manifest-path src-tauri/Cargo.toml -p kite-ctx", true, true) is .None)
+}
+
+test "rewrite_hook_command_handles_allowlists_chains_and_unsafe_ops" {
+    match rewrite_hook_command("cargo test -p kite-ctx") {
+        .Some(r) => std.test.assert_eq("cargo test", r, "kite ctx exec -- cargo test -p kite-ctx")
+        .None => std.test.fail_msg("expected cargo test rewrite")
+    }
+    match rewrite_hook_command("git diff --stat") {
+        .Some(r) => std.test.assert_eq("git diff", r, "kite ctx exec -- git diff --stat")
+        .None => std.test.fail_msg("expected git diff rewrite")
+    }
+    // Disallowed git subcommand
+    assert (rewrite_hook_command("git commit -m \"hi\"") is .None)
+    // Already wrapped
+    assert (rewrite_hook_command("kite ctx exec -- cargo test") is .None)
+    assert (rewrite_hook_command("kite-ctx exec -- cargo test") is .None)
+    // Unsafe shell operators
+    assert (rewrite_hook_command("cargo test | head -n 20") is .None)
+    assert (rewrite_hook_command("cargo test || true") is .None)
+    assert (rewrite_hook_command("git status > out.txt") is .None)
+    // Safe compound chain + stderr merge
+    match rewrite_hook_command("echo start && cargo test -p kite-ctx 2>&1") {
+        .Some(r) => std.test.assert_eq("chain", r, "echo start && kite ctx exec -- cargo test -p kite-ctx")
+        .None => std.test.fail_msg("expected chain rewrite")
+    }
+    // gh / docker read-only vs streaming
+    assert (rewrite_hook_command("gh pr list") is .Some(_))
+    assert (rewrite_hook_command("gh api -X POST /repos/a/b") is .None)
+    assert (rewrite_hook_command("docker ps") is .Some(_))
+    assert (rewrite_hook_command("docker logs -f app") is .None)
+    assert (rewrite_hook_command("docker stats --no-stream") is .Some(_))
+    assert (rewrite_hook_command("docker stats") is .None)
+}
+
+test "evaluate_hook_input_multi_agent_protocols" {
+    provide { std.sys.SystemEnv } {
+    // Command override mode
+    match evaluate_hook_input(.Some(.OpenCode), "", .Some("cargo check")) {
+        .Some(out) => assert out.contains("kite ctx exec -- cargo check")
+        .None => std.test.fail_msg("expected override json")
+    }
+
+    // Claude PreToolUse rewrite
+    let claude_in = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"cargo test -p kite-ctx\"}}"
+    match evaluate_pre_tool_use_json(claude_in) {
+        .Some(out) => {
+            assert out.contains("hookSpecificOutput")
+            assert out.contains("kite ctx exec -- cargo test -p kite-ctx")
+        }
+        .None => std.test.fail_msg("expected claude rewrite")
+    }
+
+    // Gemini BeforeTool rewrite
+    let gem_in = "{\"hook_event_name\":\"BeforeTool\",\"tool_name\":\"run_shell_command\",\"tool_input\":{\"command\":\"git diff\"}}"
+    match evaluate_hook_input(.Some(.Gemini), gem_in, .None) {
+        .Some(out) => {
+            assert out.contains("decision")
+            assert out.contains("kite ctx exec -- git diff")
+        }
+        .None => std.test.fail_msg("expected gemini rewrite")
+    }
+
+    // Cursor preToolUse rewrite
+    let cur_in = "{\"hook_event_name\":\"preToolUse\",\"tool_name\":\"Shell\",\"tool_input\":{\"command\":\"pytest tests/\"}}"
+    match evaluate_hook_input(.Some(.Cursor), cur_in, .None) {
+        .Some(out) => {
+            assert out.contains("updated_input")
+            assert out.contains("kite ctx exec -- pytest tests/")
+        }
+        .None => std.test.fail_msg("expected cursor rewrite")
+    }
+
+    // Copilot camelCase rewrite
+    let cop_in = "{\"toolName\":\"bash\",\"toolArgs\":\"{\\\"command\\\":\\\"rg foo src\\\"}\"}"
+    match evaluate_hook_input(.None, cop_in, .None) {
+        .Some(out) => {
+            assert out.contains("modifiedArgs")
+            assert out.contains("kite ctx exec -- rg foo src")
+        }
+        .None => std.test.fail_msg("expected copilot rewrite")
+    }
+
+    // Antigravity: sandboxed run_command on Windows skips rewrite, bypass rewrites, fast git skips
+    let agy_sb = "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"cargo test\",\"BypassSandbox\":false}}}"
+    match evaluate_hook_input_with_platform(.Some(.Antigravity), agy_sb, .None, true) {
+        .Some(out) => {
+            assert out.contains("allow")
+            assert !out.contains("overwrite")
+        }
+        .None => std.test.fail_msg("expected agy sandbox allow")
+    }
+    let agy_bp = "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"cargo test\",\"BypassSandbox\":true}}}"
+    match evaluate_hook_input_with_platform(.Some(.Antigravity), agy_bp, .None, true) {
+        .Some(out) => assert out.contains("kite ctx exec -- cargo test")
+        .None => std.test.fail_msg("expected agy bypass rewrite")
+    }
+    let agy_deny = "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"npx vitest related src/a.ts\",\"BypassSandbox\":false}}}"
+    match evaluate_hook_input_with_platform(.Some(.Antigravity), agy_deny, .None, true) {
+        .Some(out) => assert out.contains("deny")
+        .None => std.test.fail_msg("expected agy deny even when sandboxed")
+    }
+    let agy_fast = "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\",\"BypassSandbox\":true}}}"
+    match evaluate_hook_input_with_platform(.Some(.Antigravity), agy_fast, .None, true) {
+        .Some(out) => assert !out.contains("overwrite")
+        .None => std.test.fail_msg("expected agy fast git passthrough")
+    }
+    }
+}
+
+test "standalone_binary_modes_renderers_and_hook_rewrite" {
+    provide { std.sys.SystemEnv } {
+    assert detect_binary_mode("kite") == .KiteSubcommand
+    assert detect_binary_mode("C:\\bin\\kite.exe") == .KiteSubcommand
+    assert detect_binary_mode("kite-ctx") == .StandaloneBinary
+    assert detect_binary_mode("/usr/local/bin/kite-ctx") == .StandaloneBinary
+    assert detect_binary_mode("C:\\tools\\kite-ctx.exe") == .StandaloneBinary
+
+    std.test.assert_eq("sub kite", format_ctx_sub_args("kite", "session-start"), "ctx session-start")
+    std.test.assert_eq("sub ctx", format_ctx_sub_args("kite-ctx", "session-start"), "session-start")
+
+    let argv_k = format_ctx_argv("kite", ["memory-mcp"])
+    std.test.assert_eq("argv k len", argv_k.len(), 2u64)
+    std.test.assert_eq("argv k 0", argv_k[0u64], "ctx")
+    let argv_s = format_ctx_argv("kite-ctx", ["memory-mcp"])
+    std.test.assert_eq("argv s len", argv_s.len(), 1u64)
+    std.test.assert_eq("argv s 0", argv_s[0u64], "memory-mcp")
+
+    match rewrite_hook_command_for_bin("cargo test -p kite-ctx", "kite") {
+        .Some(r) => std.test.assert_eq("rw kite", r, "kite ctx exec -- cargo test -p kite-ctx")
+        .None => std.test.fail_msg("expected kite rewrite")
+    }
+    match rewrite_hook_command_for_bin("cargo test -p kite-ctx", "kite-ctx") {
+        .Some(r) => std.test.assert_eq("rw ctx", r, "kite-ctx exec -- cargo test -p kite-ctx")
+        .None => std.test.fail_msg("expected standalone rewrite")
+    }
+    assert (rewrite_hook_command_for_bin("kite-ctx exec -- cargo test", "kite-ctx") is .None)
+
+    let claude_payload = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git diff --stat\"}}"
+    match evaluate_hook_input_for_bin(.Some(.Claude), claude_payload, .None, "kite-ctx") {
+        .Some(out) => {
+            assert out.contains("kite-ctx exec -- git diff --stat")
+            assert !out.contains("kite ctx exec")
+        }
+        .None => std.test.fail_msg("expected standalone eval")
+    }
+
+    let rule = render_standalone_ctx_rule("kite-ctx", false)
+    assert rule.contains("kite-ctx retrieve")
+    let cursor_rule = render_cursor_standalone_rule("kite-ctx", true)
+    assert cursor_rule.contains("alwaysApply: true")
+    assert cursor_rule.contains("ctx_batch_search")
+    let skill_md = render_standalone_skill_md("kite-ctx", false)
+    assert skill_md.contains("name: kite-ctx")
+    let oc_ts = render_opencode_standalone_plugin("kite-ctx")
+    assert oc_ts.contains("const KITE_CTX_BIN = \"kite-ctx\"")
+    assert oc_ts.contains("windowsHide: true")
+
+    let mcp_entry = build_ctx_mcp_json_entry("kite-ctx", "core").encode()
+    assert mcp_entry.contains("\"command\":\"kite-ctx\"")
+    assert mcp_entry.contains("\"mcp\"")
+    assert mcp_entry.contains("\"core\"")
+    }
+}
+
+test "host_delivery_matrix_and_export_and_apply_setup" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let td = std.r#test.TempDir.with_prefix("kite-hooks-test-")?
+    defer std.r#test.TempDir.close(move td)?
+    let home = td.join("home")?
+    let ws = td.join("ws")?
+    std.sys.Fs.make_dir_all(std.path.join(home, ".claude"))?
+    std.sys.Fs.make_dir_all(std.path.join(home, ".codex"))?
+    std.sys.Fs.make_dir_all(ws)?
+
+    // Optimal tier assignments
+    assert optimal_tier_for_host("claude") == .NativePlugin
+    assert optimal_tier_for_host("opencode") == .NativePlugin
+    assert optimal_tier_for_host("antigravity") == .NativePlugin
+    assert optimal_tier_for_host("codex") == .LifecycleHooks
+    assert optimal_tier_for_host("cursor") == .LifecycleHooks
+    assert optimal_tier_for_host("generic-mcp") == .CompactMcpFallback
+
+    // Delivery matrix
+    let matrix = build_host_delivery_matrix(home, "kite-ctx")
+    std.test.assert_eq("matrix len", matrix.len(), 9u64)
+    let found_claude = false
+    let found_codex = false
+    let found_generic = false
+    for p in matrix {
+        if p.host == "claude" {
+            assert p.installed
+            assert p.optimal_tier == .NativePlugin
+            assert p.estimated_turn0_tokens_optimal < p.estimated_turn0_tokens_with_core_mcp
+            found_claude = true
+        }
+        if p.host == "codex" {
+            assert p.installed
+            assert p.optimal_tier == .LifecycleHooks
+            found_codex = true
+        }
+        if p.host == "generic-mcp" {
+            assert p.optimal_tier == .CompactMcpFallback
+            found_generic = true
+        }
+    }
+    assert found_claude && found_codex && found_generic
+
+    // Export native plugins
+    let claude_out = td.join("claude-plugin")?
+    let claude_rep = try {
+        export_native_plugin("claude", claude_out, "kite-ctx", true, "core")?
+    } catch {
+        e => {
+            std.test.fail_msg("claude export failed")
+            PluginExportReport { host: "", output_dir: "", binary: "", includes_mcp: false, files: [] }
+        }
+    }
+    assert claude_rep.files.len() >= 5u64
+    let hooks_raw = std.sys.Fs.read_text(std.path.join(std.path.join(claude_out, "hooks"), "hooks.json"))?
+    assert hooks_raw.contains("kite-ctx hook-rewrite --agent claude")
+    assert !hooks_raw.contains("kite ctx ")
+
+    let oc_out = td.join("opencode-plugin")?
+    let _ = try { export_native_plugin("opencode", oc_out, "kite-ctx", false, "core")? } catch { _ => {
+        std.test.fail_msg("oc export failed")
+        PluginExportReport { host: "", output_dir: "", binary: "", includes_mcp: false, files: [] }
+    } }
+    let oc_ts = std.sys.Fs.read_text(std.path.join(std.path.join(oc_out, "plugins"), "kite-ctx.ts"))?
+    assert oc_ts.contains("windowsHide: true")
+
+    let agy_out = td.join("agy-plugin")?
+    let _ = try { export_native_plugin("antigravity", agy_out, "kite-ctx", true, "core")? } catch { _ => {
+        std.test.fail_msg("agy export failed")
+        PluginExportReport { host: "", output_dir: "", binary: "", includes_mcp: false, files: [] }
+    } }
+    assert (std.sys.Fs.exists(std.path.join(agy_out, "mcp_config.json"))?)
+
+    // apply_agent_setup (install + idempotent check)
+    let actions1 = try { apply_agent_setup(.Claude, home, ws, false)? } catch { _ => {
+        std.test.fail_msg("apply claude failed")
+        []
+    } }
+    assert actions1.len() == 2u64
+    std.test.assert_eq("claude hook installed", actions1[0u64].status, "installed")
+    std.test.assert_eq("claude skill installed", actions1[1u64].status, "installed")
+
+    let actions2 = try { apply_agent_setup(.Claude, home, ws, true)? } catch { _ => {
+        std.test.fail_msg("check claude failed")
+        []
+    } }
+    std.test.assert_eq("claude hook already", actions2[0u64].status, "already_installed")
+    std.test.assert_eq("claude skill already", actions2[1u64].status, "already_installed")
+
+    let home_dir = resolve_home_dir()
+    assert !home_dir.is_empty()
+    }
+}

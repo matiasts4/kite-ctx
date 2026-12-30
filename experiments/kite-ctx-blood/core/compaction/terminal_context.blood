@@ -1,0 +1,416 @@
+namespace kite_ctx.core.compaction
+
+/// Default inline byte budget for normalized terminal transcripts.
+pub const DEFAULT_TERMINAL_CONTEXT_MAX_BYTES: u64 = 6144u64
+
+/// Default head share when truncating terminal output (biased toward recent tail output).
+pub const DEFAULT_TERMINAL_HEAD_RATIO: f64 = 0.35
+
+/// Configuration for `normalize_terminal_context`.
+/// Mirrors Rust `kite_ctx::terminal_context::TerminalContextConfig`.
+@derive(Show, std.Json)
+pub struct TerminalContextConfig {
+    pub max_bytes: u64
+    pub head_ratio: f64
+    pub label: str
+}
+
+pub fn TerminalContextConfig.default() -> TerminalContextConfig {
+    TerminalContextConfig {
+        max_bytes: DEFAULT_TERMINAL_CONTEXT_MAX_BYTES
+        head_ratio: DEFAULT_TERMINAL_HEAD_RATIO
+        label: "terminal_context"
+    }
+}
+
+/// Normalized terminal transcript ready for inline chat context injection.
+/// Mirrors Rust `kite_ctx::terminal_context::TerminalContextResult`.
+@derive(Eq, Show, std.Json)
+pub struct TerminalContextResult {
+    pub text: str
+    pub raw_bytes: u64
+    pub normalized_bytes: u64
+    pub raw_tokens: u64
+    pub normalized_tokens: u64
+    pub truncated: bool
+    pub ccr_hash: Option<str> = .None
+    pub collapsed_lines: u64
+    pub summary: str
+}
+
+/// Strip ANSI CSI, OSC, DCS, ISO-2022 escape sequences, BEL characters, and
+/// `\r`-overwritten progress frames while preserving clean `\n` line endings.
+/// Mirrors Rust `kite_ctx::terminal_context::strip_terminal_escapes`.
+pub fn strip_terminal_escapes(raw: str) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    let stripped_buf = std.bytes.Bytes.with_capacity(raw.len())
+    let pending = ansi.Pending.None
+    ansi.strip_into(raw, mut pending, ansi.Strip.All, mut stripped_buf)
+    let stripped: str = try {
+        std.bytes.Bytes.into_str(move stripped_buf)?
+    } catch {
+        Malformed { .. } => raw.clone()
+    }
+
+    let out = std.bytes.Bytes.with_capacity(stripped.len())
+    let at: u64 = 0u64
+    let n = stripped.len()
+    let line_count: u64 = 0u64
+    while at <= n {
+        let start = at
+        let nl = std.bytes.find_byte(stripped, start, n, '\n')
+        let raw_line: view str = stripped[start..nl]
+        // Strip trailing CR from CRLF line endings
+        let line_end = raw_line.len()
+        if line_end > 0u64 && raw_line.byte(line_end - 1u64) == '\r' {
+            line_end -= 1u64
+        }
+        let line: view str = raw_line[0u64..line_end]
+
+        // Collapse carriage-return overwritten progress frames keeping the final segment
+        let seg_start: u64 = 0u64
+        let k: u64 = 0u64
+        while k < line.len() {
+            if line.byte(k) == '\r' {
+                seg_start = k + 1u64
+            }
+            k += 1u64
+        }
+        let final_seg: view str = line[seg_start..line.len()]
+
+        if line_count > 0u64 {
+            out.push_byte('\n')
+        }
+        let j: u64 = 0u64
+        while j < final_seg.len() {
+            let b = final_seg.byte(j)
+            if b != 7u8 {
+                out.push_byte(b)
+            }
+            j += 1u64
+        }
+        line_count += 1u64
+        if nl == n {
+            break
+        }
+        at = nl + 1u64
+    }
+
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        Malformed { .. } => stripped
+    }
+}
+
+priv fn is_braille_spinner_prefix(s: view str) -> Option<u64> {
+    if s.starts_with("⠋") || s.starts_with("⠙") || s.starts_with("⠹") || s.starts_with("⠸") || s.starts_with("⠼") || s.starts_with("⠴") || s.starts_with("⠦") || s.starts_with("⠧") || s.starts_with("⠇") || s.starts_with("⠏") {
+        Option.Some(3u64)
+    } else {
+        Option.None
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_progress_punct(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '[' || b == ']' || b == '=' || b == '-' || b == '>' || b == '#' || b == '.' || b == ':'
+}
+
+priv fn trim_start_bytes(s: view str) -> view str {
+    let i: u64 = 0u64
+    while i < s.len() && is_ascii_ws(s.byte(i)) {
+        i += 1u64
+    }
+    s[i..s.len()]
+}
+
+priv fn trim_end_bytes(s: view str) -> view str {
+    let end = s.len()
+    while end > 0u64 && is_ascii_ws(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    s[0u64..end]
+}
+
+/// Extract a canonical signature for transient spinner/progress lines so consecutive
+/// status updates collapse cleanly down to their final state.
+priv fn progress_signature(line: view str) -> Option<str> {
+    let trimmed: view str = line.trim_view()
+    if trimmed.is_empty() {
+        return .None
+    }
+
+    // Braille spinner prefix (e.g. "⠋ Installing packages...")
+    if is_braille_spinner_prefix(trimmed) is .Some(prefix_len) {
+        let rest: view str = trim_start_bytes(trimmed[prefix_len..trimmed.len()])
+        return .Some(rest.to_owned())
+    }
+
+    // ASCII spinner prefix (e.g. "| Building...", "/ Building...", "- Building...")
+    if trimmed.len() >= 2u64 {
+        let b0 = trimmed.byte(0u64)
+        let b1 = trimmed.byte(1u64)
+        if (b0 == '-' || b0 == '\\' || b0 == '|' || b0 == '/') && is_ascii_ws(b1) {
+            let rest: view str = trim_start_bytes(trimmed[1u64..trimmed.len()])
+            return .Some(rest.to_owned())
+        }
+    }
+
+    // Progress bar / percentage line (e.g. "Downloading crate 42%", "Build [=====>  ] 80%")
+    let pct_idx: u64 = trimmed.len()
+    let scan: u64 = trimmed.len()
+    while scan > 0u64 {
+        if trimmed.byte(scan - 1u64) == '%' {
+            pct_idx = scan - 1u64
+            break
+        }
+        scan -= 1u64
+    }
+    if pct_idx < trimmed.len() {
+        let digit_start = pct_idx
+        while digit_start > 0u64 {
+            let d = trimmed.byte(digit_start - 1u64)
+            if d >= '0' && d <= '9' {
+                digit_start -= 1u64
+            } else {
+                break
+            }
+        }
+        if digit_start < pct_idx {
+            let label_end = digit_start
+            while label_end > 0u64 && is_progress_punct(trimmed.byte(label_end - 1u64)) {
+                label_end -= 1u64
+            }
+            if label_end >= 3u64 {
+                let sig: view str = trim_end_bytes(trimmed[0u64..label_end])
+                return .Some(sig.to_owned())
+            }
+        }
+    }
+
+    .None
+}
+
+/// Collapse consecutive duplicate spinner/progress lines (retaining the final line of each run)
+/// and fold runs of more than one blank line down to a single blank line.
+/// Mirrors Rust `kite_ctx::terminal_context::collapse_progress_lines`.
+pub fn collapse_progress_lines(cleaned: str) -> (str, u64) {
+    if cleaned.is_empty() {
+        return ("", 0u64)
+    }
+    if cleaned == "\n" {
+        return ("\n", 0u64)
+    }
+    let had_trailing_nl = cleaned.ends_with("\n")
+    let lines = cleaned.split("\n")
+    let out: Vec<str> = []
+    let collapsed: u64 = 0u64
+    let prev_sig: Option<str> = .None
+    let blank_run: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: view str = lines[i]
+        // split("\n") appends a trailing empty element when cleaned ends with '\n'
+        if had_trailing_nl && i == lines.len() - 1u64 && line.is_empty() {
+            break
+        }
+        if line.trim_view().is_empty() {
+            prev_sig = .None
+            blank_run += 1u64
+            if blank_run == 1u64 {
+                out.push("")
+            } else {
+                collapsed += 1u64
+            }
+            i += 1u64
+            continue
+        }
+        blank_run = 0u64
+
+        let sig = progress_signature(line)
+        let matched_prev = false
+        if prev_sig is .Some(prev) {
+            if sig is .Some(curr) {
+                if std.text.eq_ignore_ascii_case(prev, curr) {
+                    matched_prev = true
+                }
+            }
+        }
+        if matched_prev && !out.is_empty() {
+            let last_idx = out.len() - 1u64
+            out[last_idx] = line.to_owned()
+            collapsed += 1u64
+            i += 1u64
+            continue
+        }
+
+        prev_sig = move sig
+        out.push(line.to_owned())
+        i += 1u64
+    }
+
+    let joined = std.text.join(out, "\n")
+    if had_trailing_nl && !joined.ends_with("\n") {
+        joined.push("\n")
+    }
+    (move joined, collapsed)
+}
+
+priv fn finish_terminal_result(
+    raw_bytes: u64,
+    raw_tokens: u64,
+    collapsed_text: str,
+    collapsed_lines: u64,
+    max_bytes: u64,
+    head_ratio: f64,
+    spilled_hash: Option<str>,
+    truncated: bool,
+) -> TerminalContextResult {
+    if !truncated {
+        let note = "terminal_context inline (${collapsed_text.len()}/${raw_bytes} raw bytes, ${collapsed_lines} spinner/blank lines collapsed)"
+        let normalized_bytes = collapsed_text.len()
+        let normalized_tokens = kite_ctx.core.estimate_tokens(collapsed_text)
+        return TerminalContextResult {
+            text: collapsed_text.clone()
+            raw_bytes: raw_bytes
+            normalized_bytes: normalized_bytes
+            raw_tokens: raw_tokens
+            normalized_tokens: normalized_tokens
+            truncated: false
+            ccr_hash: .None
+            collapsed_lines: collapsed_lines
+            summary: move note
+        }
+    }
+
+    let capped: str = if spilled_hash is .Some(hash) {
+        let marker = "<<ccr:${hash}>>"
+        truncate_utf8_head_tail(collapsed_text, max_bytes, head_ratio, .Some(marker))
+    } else {
+        truncate_utf8_head_tail(collapsed_text, max_bytes, head_ratio, .None)
+    }
+
+    let note: str = if spilled_hash is .Some(hash) {
+        "terminal_context capped at ${capped.len()}/${raw_bytes} bytes (spilled <<ccr:${hash}>>, ${collapsed_lines} lines collapsed)"
+    } else {
+        "terminal_context capped at ${capped.len()}/${raw_bytes} bytes (no CCR store, ${collapsed_lines} lines collapsed)"
+    }
+
+    let normalized_bytes = capped.len()
+    let normalized_tokens = kite_ctx.core.estimate_tokens(capped)
+    TerminalContextResult {
+        text: move capped
+        raw_bytes: raw_bytes
+        normalized_bytes: normalized_bytes
+        raw_tokens: raw_tokens
+        normalized_tokens: normalized_tokens
+        truncated: true
+        ccr_hash: spilled_hash.clone()
+        collapsed_lines: collapsed_lines
+        summary: move note
+    }
+}
+
+/// Normalize terminal output using `TerminalContextConfig`, capping inline text with
+/// head+tail preservation and spilling overflow using pure short-hash mode when requested.
+/// Mirrors Rust `kite_ctx::terminal_context::normalize_terminal_context`.
+pub fn normalize_terminal_context(
+    raw: str,
+    config: TerminalContextConfig,
+    spill_to_ccr: bool,
+) -> TerminalContextResult {
+    let max_bytes: u64 = if config.max_bytes < 128u64 { 128u64 } else { config.max_bytes }
+    let raw_bytes = raw.len()
+    let raw_tokens = kite_ctx.core.estimate_tokens(raw)
+
+    let stripped = strip_terminal_escapes(raw)
+    let (collapsed_text, collapsed_lines) = collapse_progress_lines(stripped)
+
+    if collapsed_text.len() <= max_bytes {
+        return finish_terminal_result(
+            raw_bytes,
+            raw_tokens,
+            collapsed_text,
+            collapsed_lines,
+            max_bytes,
+            config.head_ratio,
+            .None,
+            false,
+        )
+    }
+
+    let spilled_hash: Option<str> = if spill_to_ccr {
+        .Some(kite_ctx.core.short_hash(collapsed_text))
+    } else {
+        .None
+    }
+    finish_terminal_result(
+        raw_bytes,
+        raw_tokens,
+        collapsed_text,
+        collapsed_lines,
+        max_bytes,
+        config.head_ratio,
+        spilled_hash,
+        true,
+    )
+}
+
+/// Normalize terminal output using the injected `kite_ctx.core.CcrSink` service for overflow spills.
+pub fn normalize_terminal_context_with_sink(
+    raw: str,
+    config: TerminalContextConfig,
+) -> TerminalContextResult needs { kite_ctx.core.CcrSink } {
+    let max_bytes: u64 = if config.max_bytes < 128u64 { 128u64 } else { config.max_bytes }
+    let raw_bytes = raw.len()
+    let raw_tokens = kite_ctx.core.estimate_tokens(raw)
+
+    let stripped = strip_terminal_escapes(raw)
+    let (collapsed_text, collapsed_lines) = collapse_progress_lines(stripped)
+
+    if collapsed_text.len() <= max_bytes {
+        return finish_terminal_result(
+            raw_bytes,
+            raw_tokens,
+            collapsed_text,
+            collapsed_lines,
+            max_bytes,
+            config.head_ratio,
+            .None,
+            false,
+        )
+    }
+
+    let preview = truncate_utf8_head_tail(collapsed_text, max_bytes, config.head_ratio, .None)
+    let spilled_hash: Option<str> = try {
+        let h = kite_ctx.core.CcrSink.put(collapsed_text, preview, "terminal_context", config.label.clone())?
+        .Some(move h)
+    } catch {
+        _ => .None
+    }
+    finish_terminal_result(
+        raw_bytes,
+        raw_tokens,
+        collapsed_text,
+        collapsed_lines,
+        max_bytes,
+        config.head_ratio,
+        spilled_hash,
+        true,
+    )
+}
+
+/// Normalize terminal output using `TerminalContextConfig.default()`.
+/// Mirrors Rust `kite_ctx::terminal_context::normalize_terminal_context_default`.
+pub fn normalize_terminal_context_default(
+    raw: str,
+    spill_to_ccr: bool,
+) -> TerminalContextResult {
+    normalize_terminal_context(raw, TerminalContextConfig.default(), spill_to_ccr)
+}

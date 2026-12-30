@@ -1,0 +1,471 @@
+namespace kite_ctx.runtime.image_rescale
+
+pub const DEFAULT_IMAGE_MAX_DIM: u32 = 1280u32
+pub const RESCALE_TRIGGER_BYTES: u64 = 102400u64
+pub const KEEP_RATIO: f64 = 0.80
+pub const READ_ORIGINAL_IMAGE_TOOL: str = "read_original_image"
+
+const MAX_CACHE_ENTRIES: u64 = 512u64
+const MAX_CACHE_BYTES: u64 = 67108864u64
+const DEFAULT_CACHE_DIR: str = ".kite-ctx-image-rescale-cache"
+
+/// Decoded image dimensions.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ImageDims {
+    pub width: u32
+    pub height: u32
+}
+
+/// Result of deterministic egress image rescaling.
+@derive(Eq, Show, std.Json)
+pub struct RescaledImage {
+    pub base64: str
+    pub width: u32
+    pub height: u32
+    pub orig_width: u32
+    pub orig_height: u32
+    pub orig_bytes: u64
+    pub new_bytes: u64
+    pub mime: str
+    pub ccr_hash: Option<str> = .None
+    pub note: str
+    pub cache_hit: bool = false
+}
+
+/// Bounded in-memory LRU cache for deterministic rescaled images.
+pub struct RescaleCache {
+    order: Vec<str>
+    map: Map<str, (RescaledImage, u64)>
+    total_bytes: u64
+}
+
+pub fn RescaleCache.new() -> RescaleCache {
+    RescaleCache {
+        order: Vec.new<str>()
+        map: Map.new<str, (RescaledImage, u64)>()
+        total_bytes: 0u64
+    }
+}
+
+pub fn RescaleCache.len(c: RescaleCache) -> u64 {
+    c.map.len()
+}
+
+pub fn RescaleCache.total_bytes(c: RescaleCache) -> u64 {
+    c.total_bytes
+}
+
+pub fn RescaleCache.get(mut c: RescaleCache, key: str) -> Option<RescaledImage> {
+    let found = c.map.get_view_str(key)
+    let .Some(entry_view) = found else {
+        return .None
+    }
+    let result = entry_view.0.clone()
+    let i: u64 = 0u64
+    let new_order: Vec<str> = Vec.with_capacity<str>(c.order.len())
+    while i < c.order.len() {
+        if c.order[i] != key {
+            new_order.push(c.order[i].clone())
+        }
+        i += 1u64
+    }
+    new_order.push(key.clone())
+    c.order = move new_order
+    .Some(move result)
+}
+
+pub fn RescaleCache.insert(mut c: RescaleCache, move key: str, move value: RescaledImage) {
+    let weight = value.base64.len() + value.note.len() + 128u64
+    if weight > MAX_CACHE_BYTES {
+        return
+    }
+    if c.map.remove(key) is .Some(prev) {
+        if c.total_bytes >= prev.1 {
+            c.total_bytes -= prev.1
+        } else {
+            c.total_bytes = 0u64
+        }
+        let i: u64 = 0u64
+        let new_order: Vec<str> = Vec.with_capacity<str>(c.order.len())
+        while i < c.order.len() {
+            if c.order[i] != key {
+                new_order.push(c.order[i].clone())
+            }
+            i += 1u64
+        }
+        c.order = move new_order
+    }
+    c.order.push(key.clone())
+    c.total_bytes += weight
+    c.map.insert(move key, (move value, weight))
+
+    while c.map.len() > MAX_CACHE_ENTRIES || c.total_bytes > MAX_CACHE_BYTES {
+        if c.order.is_empty() {
+            break
+        }
+        let oldest = c.order[0u64].clone()
+        let j: u64 = 1u64
+        let trimmed: Vec<str> = Vec.with_capacity<str>(c.order.len())
+        while j < c.order.len() {
+            trimmed.push(c.order[j].clone())
+            j += 1u64
+        }
+        c.order = move trimmed
+        if c.map.remove(oldest) is .Some(evicted) {
+            if c.total_bytes >= evicted.1 {
+                c.total_bytes -= evicted.1
+            } else {
+                c.total_bytes = 0u64
+            }
+        }
+    }
+}
+
+pub fn RescaleCache.clear(mut c: RescaleCache) {
+    c.order.clear()
+    c.map = Map.new<str, (RescaledImage, u64)>()
+    c.total_bytes = 0u64
+}
+
+/// Clear the image rescale disk cache directory (primarily for isolated tests).
+pub fn clear_rescale_cache() needs { std.sys.Fs } {
+    clear_rescale_cache_at(DEFAULT_CACHE_DIR)
+}
+
+/// Clear a specific image rescale disk cache directory.
+pub fn clear_rescale_cache_at(cache_dir: str) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(cache_dir) catch {
+        std.sys.IoError => false
+    }
+    if exists {
+        let _ = std.sys.Fs.remove_tree(cache_dir) catch {
+            std.sys.IoError => ()
+        }
+    }
+}
+
+priv fn read_u16_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 8u32) | bytes[at + 1u64].to_u32()
+}
+
+priv fn read_u16_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1u64].to_u32() << 8u32)
+}
+
+priv fn read_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24u32)
+        | (bytes[at + 1u64].to_u32() << 16u32)
+        | (bytes[at + 2u64].to_u32() << 8u32)
+        | bytes[at + 3u64].to_u32()
+}
+
+priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_i32_le(bytes: [u8], at: u64) -> i32 {
+    read_u32_le(bytes, at).to_i32()
+}
+
+/// Strict header-only dimension parser matching Rust `image_rescale.rs`
+/// for minimal PNG, BMP, and JPEG headers.
+priv fn decode_header_dims_fallback(bytes: [u8]) -> Option<ImageDims> {
+    let n = bytes.len()
+
+    // PNG: 8-byte signature + IHDR chunk
+    if n >= 24u64
+        && bytes[0u64] == 137u8
+        && bytes[1u64] == 80u8
+        && bytes[2u64] == 78u8
+        && bytes[3u64] == 71u8
+        && bytes[4u64] == 13u8
+        && bytes[5u64] == 10u8
+        && bytes[6u64] == 26u8
+        && bytes[7u64] == 10u8
+        && bytes[12u64] == 73u8
+        && bytes[13u64] == 72u8
+        && bytes[14u64] == 68u8
+        && bytes[15u64] == 82u8
+    {
+        let width = read_u32_be(bytes, 16u64)
+        let height = read_u32_be(bytes, 20u64)
+        if width > 0u32 && height > 0u32 {
+            return .Some(ImageDims { width: width, height: height })
+        }
+        return .None
+    }
+
+    // BMP: "BM" + DIB header
+    if n >= 26u64 && bytes[0u64] == 66u8 && bytes[1u64] == 77u8 {
+        let dib_size = read_u32_le(bytes, 14u64)
+        if dib_size == 12u32 {
+            let width = read_u16_le(bytes, 18u64)
+            let height = read_u16_le(bytes, 20u64)
+            if width > 0u32 && height > 0u32 {
+                return .Some(ImageDims { width: width, height: height })
+            }
+        } else if dib_size >= 40u32 {
+            let width_i = read_i32_le(bytes, 18u64)
+            let height_i = read_i32_le(bytes, 22u64)
+            if width_i > 0i32 && height_i != 0i32 {
+                let height_abs = if height_i < 0i32 {
+                    (0i64 - height_i.to_i64()).to_u32()
+                } else {
+                    height_i.to_u32()
+                }
+                return .Some(ImageDims { width: width_i.to_u32(), height: height_abs })
+            }
+        }
+        return .None
+    }
+
+    // JPEG: SOI (0xFF 0xD8) + SOF0/SOF1/SOF2 (0xC0..=0xC2)
+    if n >= 4u64 && bytes[0u64] == 255u8 && bytes[1u64] == 216u8 {
+        let pos: u64 = 2u64
+        while pos < n {
+            while pos < n && bytes[pos] == 255u8 {
+                pos += 1u64
+            }
+            if pos >= n {
+                break
+            }
+            let marker = bytes[pos]
+            pos += 1u64
+
+            if marker == 217u8 || marker == 218u8 || marker == 0u8 {
+                break
+            }
+            if (marker >= 208u8 && marker <= 215u8) || marker == 1u8 {
+                continue
+            }
+            if pos + 2u64 > n {
+                break
+            }
+            let seg_len = read_u16_be(bytes, pos).to_u64()
+            if seg_len < 2u64 || pos + seg_len > n {
+                break
+            }
+            if marker >= 192u8 && marker <= 194u8 && seg_len >= 7u64 {
+                let height = read_u16_be(bytes, pos + 3u64)
+                let width = read_u16_be(bytes, pos + 5u64)
+                if width > 0u32 && height > 0u32 {
+                    return .Some(ImageDims { width: width, height: height })
+                }
+                return .None
+            }
+            pos += seg_len
+        }
+    }
+
+    .None
+}
+
+/// Parse image dimensions using Blood's first-party `image.probe`, with strict
+/// bounded PNG/BMP/JPEG header fallback for minimal synthetic headers.
+pub fn decode_image_dims(bytes: [u8]) -> Option<ImageDims> {
+    if image.probe(bytes, image.Caps.default()) is .Some(hdr) {
+        if hdr.w > 0u32 && hdr.h > 0u32 {
+            return .Some(ImageDims { width: hdr.w, height: hdr.h })
+        }
+    }
+    decode_header_dims_fallback(bytes)
+}
+
+/// Deterministic, counter-free annotation for a rescaled image.
+pub fn build_rescale_note(
+    width: u32,
+    height: u32,
+    new_bytes: u64,
+    orig_width: u32,
+    orig_height: u32,
+    orig_bytes: u64,
+    ccr_hash: Option<str>,
+) -> str {
+    match ccr_hash {
+        .Some(hash) => {
+            "[kite-ctx image rescaled: ${orig_width}x${orig_height} (${orig_bytes} B) -> ${width}x${height} (${new_bytes} B); original saved — call kite_ctx(action=\"${READ_ORIGINAL_IMAGE_TOOL}\", hash=\"${hash}\") to inspect full resolution]"
+        }
+        .None => {
+            "[kite-ctx image rescaled: ${orig_width}x${orig_height} (${orig_bytes} B) -> ${width}x${height} (${new_bytes} B)]"
+        }
+    }
+}
+
+priv fn normalize_mime(mime: str) -> str {
+    let idx = mime.find(";") catch { NotFound => mime.len() }
+    let base: view str = mime[0u64..idx]
+    std.text.ascii_lower_str(base.trim())
+}
+
+priv fn target_dims(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+    let max_wh = if w >= h { w } else { h }
+    if max_wh <= max_dim {
+        return (w, h)
+    }
+    if w >= h {
+        let th_u64 = (h.to_u64() * max_dim.to_u64()) / w.to_u64()
+        let th = if th_u64 < 1u64 { 1u32 } else { th_u64.to_u32() }
+        (max_dim, th)
+    } else {
+        let tw_u64 = (w.to_u64() * max_dim.to_u64()) / h.to_u64()
+        let tw = if tw_u64 < 1u64 { 1u32 } else { tw_u64.to_u32() }
+        (tw, max_dim)
+    }
+}
+
+priv fn decode_base64_str(s: str) -> Option<Vec<u8>> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    let out = std.enc.base64_decode_vec(b.view_of(), std.enc.Base64.Standard) catch {
+        std.Malformed => return .None
+    }
+    .Some(move out)
+}
+
+priv fn read_disk_cache(cache_dir: str, cache_key: str) -> Option<RescaledImage> needs { std.sys.Fs } {
+    let path = "${cache_dir}/${cache_key}.json"
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError => return .None
+        std.Malformed => return .None
+    }
+    let decoded = std.json.decode<RescaledImage>(raw) catch {
+        std.json.Bad => return .None
+    }
+    .Some(move decoded)
+}
+
+priv fn write_disk_cache(cache_dir: str, cache_key: str, item: RescaledImage) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.make_dir_all(cache_dir) catch {
+        std.sys.IoError => return
+    }
+    let encoded = std.json.encode(item)
+    let b = std.bytes.Bytes.with_capacity(encoded.len())
+    b.push_str(encoded)
+    let path = "${cache_dir}/${cache_key}.json"
+    let _ = std.sys.Fs.write_atomic(path, b.view_of()) catch {
+        std.sys.IoError => ()
+    }
+}
+
+/// Deterministically downscale oversized PNG/BMP images on egress, memoizing by
+/// `SHA-256(mime:max_dim:base64)` in `DEFAULT_CACHE_DIR`.
+///
+/// Enforces a structural loop guard: when `from_original_read_tool` is `true`,
+/// immediately returns `.None` so restored originals are never re-shrunk.
+pub fn rescale_image_deterministic(
+    mime: str,
+    base64_data: str,
+    max_dim: u32,
+    ccr_hash: Option<str>,
+    from_original_read_tool: bool,
+) -> Option<RescaledImage> needs { std.sys.Fs } {
+    rescale_image_deterministic_at(
+        mime,
+        base64_data,
+        max_dim,
+        ccr_hash,
+        from_original_read_tool,
+        DEFAULT_CACHE_DIR,
+    )
+}
+
+/// Same as `rescale_image_deterministic`, with an explicit disk cache directory.
+pub fn rescale_image_deterministic_at(
+    mime: str,
+    base64_data: str,
+    max_dim: u32,
+    ccr_hash: Option<str>,
+    from_original_read_tool: bool,
+    cache_dir: str,
+) -> Option<RescaledImage> needs { std.sys.Fs } {
+    if from_original_read_tool || max_dim == 0u32 {
+        return .None
+    }
+
+    let norm_mime = normalize_mime(mime)
+    if norm_mime != "image/png" && norm_mime != "image/bmp" {
+        return .None
+    }
+
+    let trimmed_b64 = base64_data.trim()
+    let .Some(raw_bytes) = decode_base64_str(trimmed_b64) else {
+        return .None
+    }
+    let orig_bytes = raw_bytes.len()
+    let .Some(dims) = decode_image_dims(raw_bytes.view_of()) else {
+        return .None
+    }
+
+    let max_wh = if dims.width >= dims.height { dims.width } else { dims.height }
+    if max_wh <= max_dim && orig_bytes <= RESCALE_TRIGGER_BYTES {
+        return .None
+    }
+
+    let cache_key = kite_ctx.core.sha256_hex("${norm_mime}:${max_dim}:${trimmed_b64}")
+    if read_disk_cache(cache_dir, cache_key) is .Some(cached) {
+        let hit = RescaledImage {
+            base64: cached.base64
+            width: cached.width
+            height: cached.height
+            orig_width: cached.orig_width
+            orig_height: cached.orig_height
+            orig_bytes: cached.orig_bytes
+            new_bytes: cached.new_bytes
+            mime: cached.mime
+            ccr_hash: cached.ccr_hash
+            note: cached.note
+            cache_hit: true
+        }
+        return .Some(move hit)
+    }
+
+    let caps = image.Caps.default()
+    let decoded = image.decode(raw_bytes.view_of(), caps) catch {
+        _ => return .None
+    }
+
+    let (tw, th) = target_dims(dims.width, dims.height, max_dim)
+    let resized = image.resize(decoded, tw, th) catch {
+        _ => return .None
+    }
+    let encoded_png = image.png_encode(resized) catch {
+        _ => return .None
+    }
+    let new_bytes = encoded_png.len()
+
+    let keep_limit = (orig_bytes.to_f64() * KEEP_RATIO).to_u64()
+    if new_bytes >= keep_limit {
+        return .None
+    }
+
+    let new_b64 = std.enc.base64_str(encoded_png.view_of(), std.enc.Base64.Standard)
+    let note = build_rescale_note(
+        tw,
+        th,
+        new_bytes,
+        dims.width,
+        dims.height,
+        orig_bytes,
+        ccr_hash.clone(),
+    )
+
+    let result = RescaledImage {
+        base64: move new_b64
+        width: tw
+        height: th
+        orig_width: dims.width
+        orig_height: dims.height
+        orig_bytes: orig_bytes
+        new_bytes: new_bytes
+        mime: "image/png"
+        ccr_hash: ccr_hash.clone()
+        note: move note
+        cache_hit: false
+    }
+
+    write_disk_cache(cache_dir, cache_key, result)
+    .Some(move result)
+}

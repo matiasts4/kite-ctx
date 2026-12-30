@@ -1,0 +1,263 @@
+namespace kite_ctx.protocol.trace
+
+// Comprehensive unit tests for kite_ctx.protocol.trace (pure transcript parsers).
+
+test "host and filter parsing and tool canonicalization" {
+    assert AgentHost.parse("Antigravity") == .Some(.Antigravity)
+    assert AgentHost.parse("agy") == .Some(.Antigravity)
+    assert AgentHost.parse("gemini") == .Some(.Antigravity)
+    assert AgentHost.parse("claude-code") == .Some(.Claude)
+    assert AgentHost.parse("codex") == .Some(.Codex)
+    assert AgentHost.parse("copilot-cli") == .Some(.Copilot)
+    assert AgentHost.parse("opencode") == .Some(.OpenCode)
+    assert AgentHost.parse("cursor") == .Some(.Cursor)
+    assert AgentHost.parse("grok") == .Some(.Grok)
+    assert AgentHost.parse("unknown") == .None
+
+    assert HostFilter.parse("all") == .Some(.All)
+    assert HostFilter.parse("*") == .Some(.All)
+    assert HostFilter.parse("claude") == .Some(.Single(.Claude))
+    assert HostFilter.parse("nope") == .None
+    assert HostFilter.All.matches(.Grok)
+    assert HostFilter.Single(.Claude).matches(.Claude)
+    assert !HostFilter.Single(.Claude).matches(.Codex)
+
+    assert canonicalize_tool_name("run_command") == .Shell
+    assert canonicalize_tool_name("PowerShell") == .Shell
+    assert canonicalize_tool_name("view_file") == .Read
+    assert canonicalize_tool_name("multi_replace_file_content") == .Edit
+    assert canonicalize_tool_name("MultiEdit") == .Edit
+    assert canonicalize_tool_name("write_to_file") == .Write
+    assert canonicalize_tool_name("grep_search") == .Grep
+    assert canonicalize_tool_name("find_by_name") == .Glob
+    assert canonicalize_tool_name("mcp__github__search_code") == .Mcp("github")
+    assert canonicalize_tool_name("mcp:kite:mem_search") == .Mcp("kite")
+    assert canonicalize_tool_name("custom_tool") == .Other("custom_tool")
+    assert canonicalize_tool_name("") == .Other("")
+}
+
+test "detect_host_from_path across all 7 hosts" {
+    assert detect_host_from_path("/home/u/.gemini/antigravity-cli/brain/s1/.system_generated/logs/transcript.jsonl") == .Some(.Antigravity)
+    assert detect_host_from_path("C:\\Users\\u\\.gemini\\antigravity\\brain\\s1\\.system_generated\\logs\\transcript_full.jsonl") == .Some(.Antigravity)
+    assert detect_host_from_path("/repo/.claude/projects/p/sess.jsonl") == .Some(.Claude)
+    assert detect_host_from_path("/home/u/.codex/sessions/2026/rollout-123.jsonl") == .Some(.Codex)
+    assert detect_host_from_path("/tmp/rollout-abc.jsonl") == .Some(.Codex)
+    assert detect_host_from_path("/home/u/.vscode/globalStorage/github.copilot-chat/transcripts/s.jsonl") == .Some(.Copilot)
+    assert detect_host_from_path("/home/u/.copilot/session-state/s.jsonl") == .Some(.Copilot)
+    assert detect_host_from_path("/home/u/.local/share/opencode/sessions/s.json") == .Some(.OpenCode)
+    assert detect_host_from_path("/home/u/.cursor/projects/p/s.jsonl") == .Some(.Cursor)
+    assert detect_host_from_path("/home/u/.grok/sessions/s.jsonl") == .Some(.Grok)
+    assert detect_host_from_path("/tmp/random.txt") == .None
+
+    assert is_vscode_copilot_chat_path("C:\\Users\\u\\AppData\\Roaming\\Code\\User\\globalStorage\\github.copilot-chat\\transcripts\\a.jsonl")
+    assert !is_vscode_copilot_chat_path("/home/u/.copilot/logs/a.jsonl")
+}
+
+test "shared text helpers: truncate_utf8, exit_code, apply_patch_paths" {
+    let t = truncate_utf8("hello world", 5u64)
+    std.test.assert_eq("truncate ascii", t, "hello...")
+    std.test.assert_eq("truncate noop", truncate_utf8("hi", 10u64), "hi")
+
+    assert extract_exit_code_from_text("Command exited with code 101") == .Some(101i64)
+    assert extract_exit_code_from_text("process exited with code 0") == .Some(0i64)
+    assert extract_exit_code_from_text("Exit code: -1") == .Some(-1i64)
+    assert extract_exit_code_from_text("all good here") == .None
+
+    let patch = "*** Begin Patch\n*** Update File: src/a.rs\n*** Add File: src/b.rs\n*** Delete File: src/c.rs\n*** Move to: src/d.rs\n"
+    let paths = extract_apply_patch_paths(patch)
+    std.test.assert_eq("patch paths len", paths.len(), 4u64)
+    std.test.assert_eq("patch path 0", paths[0], "src/a.rs")
+    std.test.assert_eq("patch path 3", paths[3], "src/d.rs")
+}
+
+test "antigravity incremental cursor handles partial lines and malformed jsonl" {
+    let chunk1 = "{\"type\":\"SYSTEM\",\"step_index\":0,\"content\":\"init\"}\n{\"type\":\"RUNNING\",\"step_index\":1}\n{malformed json line\n{\"type\":\"PLANNER_RESPONSE\",\"step_index\":2,\"tool_calls\":[{\"id\":\"c1\",\"name\":\"run_command\",\"args\":{\"CommandLine\":\"cargo test\",\"Cwd\":\"/repo\"}}]}\n{\"type\":\"MODEL\",\"step_index\":3,\"tool_call_id\":\"c1\",\"status\":\"ERROR\",\"content\":\"Command exited with code 101\"}\n{\"type\":\"PLANNER_RESPONSE\",\"step_index\":4,\"tool_calls\":[{\"id\":\"c2\",\"name\":\"read_file\",\"args\":{\"AbsolutePath\":\"/repo/src/lib.rs\"}}]}"
+
+    let delta1 = parse_antigravity_incremental_text(chunk1, 0u64, -1i64, false)
+    std.test.assert_eq("delta1 len", delta1.items.len(), 1u64)
+    assert delta1.items[0].canonical_kind == .Shell
+    assert delta1.items[0].command == .Some("cargo test")
+    assert delta1.items[0].exit_code == .Some(101i64)
+    assert delta1.items[0].is_error
+    std.test.assert_eq("delta1 last_step", delta1.last_step_index, 3i64)
+    assert delta1.next_offset < chunk1.len()
+
+    let full = "${chunk1}\n{\"type\":\"MODEL\",\"step_index\":5,\"tool_call_id\":\"c2\",\"status\":\"DONE\",\"content\":\"ok\"}\n{\"type\":\"FINISH\",\"step_index\":6}\n"
+    let delta2 = parse_antigravity_incremental_text(full, delta1.next_offset, delta1.last_step_index, true)
+    std.test.assert_eq("delta2 len", delta2.items.len(), 1u64)
+    assert delta2.items[0].canonical_kind == .Read
+    std.test.assert_eq("delta2 path len", delta2.items[0].file_paths.len(), 1u64)
+    std.test.assert_eq("delta2 path 0", delta2.items[0].file_paths[0], "/repo/src/lib.rs")
+    assert !delta2.items[0].is_error
+    std.test.assert_eq("delta2 last_step", delta2.last_step_index, 6i64)
+}
+
+test "antigravity full session parses usage, prompts, and path session id" {
+    let path = "/home/u/.gemini/antigravity-cli/brain/sess-42/.system_generated/logs/transcript.jsonl"
+    let content = "{\"type\":\"USER_INPUT\",\"cwd\":\"/workspace/kite\"}\n{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-hydrogen\",\"tool_calls\":[{\"name\":\"edit_file\",\"args\":{\"TargetFile\":\"src/main.rs\"}}],\"usage\":{\"input_tokens\":1200,\"cache_read_tokens\":800,\"output_tokens\":150}}\n{\"type\":\"GENERIC\",\"status\":\"INVALID\",\"content\":\"bad edit\"}\n"
+
+    let .Some(trace) = detect_host_and_parse(path, content) else {
+        std.test.fail_msg("expected detect_host_and_parse to return Some")
+        return
+    }
+    assert trace.host == .Antigravity
+    std.test.assert_eq("agy sid", trace.session_id, "sess-42")
+    std.test.assert_eq("agy prompts", trace.prompts, 1u64)
+    assert trace.model == .Some("gemini-4-hydrogen")
+    std.test.assert_eq("agy calls", trace.tool_calls.len(), 1u64)
+    assert trace.tool_calls[0].canonical_kind == .Edit
+    assert trace.tool_calls[0].is_error
+    assert trace.tool_catalog.contains("edit_file")
+    let .Some(usage) = trace.usage else {
+        std.test.fail_msg("expected usage")
+        return
+    }
+    std.test.assert_eq("agy input", usage.input_tokens, 1200u64)
+    std.test.assert_eq("agy cache_read", usage.cache_read_input_tokens, 800u64)
+    std.test.assert_eq("agy output", usage.output_tokens, 150u64)
+}
+
+test "claude pairs tool_use and splits 1h cache creation" {
+    let content = "{\"type\":\"system\",\"subtype\":\"init\",\"sessionId\":\"c-1\",\"cwd\":\"/repo\",\"tools\":[{\"name\":\"Bash\",\"description\":\"Run shell\"},\"Read\"]}\n{\"type\":\"user\",\"isMeta\":true,\"message\":{\"role\":\"user\",\"content\":\"meta prompt\"}}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Fix the tests\"}}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":500,\"cache_read_input_tokens\":4000,\"cache_creation_input_tokens\":1200,\"cache_creation\":{\"ephemeral_1h_input_tokens\":900},\"output_tokens\":200},\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo test\"}}]}}\n{\"type\":\"user\",\"toolUseResult\":{\"exitCode\":101},\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_1\",\"content\":[{\"type\":\"text\",\"text\":\"test failed\"}],\"is_error\":true}]}}\n"
+
+    let trace = parse_claude_session_text("fallback", content)
+    std.test.assert_eq("claude sid", trace.session_id, "c-1")
+    std.test.assert_eq("claude prompts", trace.prompts, 1u64)
+    assert trace.model == .Some("claude-sonnet-4")
+    assert trace.tool_catalog.contains("Bash")
+    assert trace.tool_catalog.contains("Read")
+    std.test.assert_eq("claude calls", trace.tool_calls.len(), 1u64)
+    assert trace.tool_calls[0].canonical_kind == .Shell
+    assert trace.tool_calls[0].exit_code == .Some(101i64)
+    assert trace.tool_calls[0].is_error
+    assert trace.tool_calls[0].output_text == .Some("test failed")
+    let .Some(u) = trace.usage else {
+        std.test.fail_msg("expected claude usage")
+        return
+    }
+    std.test.assert_eq("claude input", u.input_tokens, 500u64)
+    std.test.assert_eq("claude cache_read", u.cache_read_input_tokens, 4000u64)
+    std.test.assert_eq("claude cache_1h", u.cache_creation_1h_input_tokens, 900u64)
+    std.test.assert_eq("claude cache_5m", u.cache_creation_5m_input_tokens, 300u64)
+    std.test.assert_eq("claude output", u.output_tokens, 200u64)
+}
+
+test "codex parses rollout events, apply_patch, item.completed, and capabilities" {
+    let content = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"cx-9\",\"cwd\":\"/repo\",\"model\":\"o3\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":1000,\"cached_input_tokens\":400,\"output_tokens\":120}}}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"apply_patch\",\"arguments\":\"*** Update File: src/lib.rs\\n*** Add File: src/new.rs\"}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"Exit code: 0\"}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"spawn_agent\",\"arguments\":\"{}\"}}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"command\":\"npm test\",\"aggregated_output\":\"ok\",\"exit_code\":0,\"status\":\"completed\"}}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"file_change\",\"changes\":[{\"path\":\"src/x.rs\",\"kind\":\"add\"}],\"status\":\"completed\"}}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"mcp_tool_call\",\"server\":\"kite\",\"tool\":\"mem_search\",\"arguments\":{\"query\":\"x\"},\"result\":{\"hits\":1}}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"call_id\":\"c3\",\"name\":\"update_plan\",\"arguments\":\"{}\"}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"call_id\":\"c4\",\"name\":\"view_image\",\"arguments\":\"{}\"}}\n"
+
+    let trace = parse_codex_session_text("fb", content)
+    std.test.assert_eq("codex sid", trace.session_id, "cx-9")
+    assert trace.model == .Some("o3")
+    std.test.assert_eq("codex prompts", trace.prompts, 1u64)
+    std.test.assert_eq("codex calls", trace.tool_calls.len(), 7u64)
+    std.test.assert_eq("codex patch paths", trace.tool_calls[0].file_paths.len(), 2u64)
+    assert trace.tool_calls[0].exit_code == .Some(0i64)
+    assert trace.tool_calls[2].canonical_kind == .Shell
+    assert trace.tool_calls[3].canonical_kind == .Write
+    assert trace.tool_calls[4].canonical_kind == .Mcp("kite")
+    let caps = extract_codex_capability_usage(trace)
+    std.test.assert_eq("codex collab", caps.collaboration, 1u64)
+    std.test.assert_eq("codex goals", caps.goals, 1u64)
+    std.test.assert_eq("codex media", caps.image_media, 1u64)
+    let .Some(u) = trace.usage else {
+        std.test.fail_msg("expected codex usage")
+        return
+    }
+    std.test.assert_eq("codex input", u.input_tokens, 1000u64)
+    std.test.assert_eq("codex cached", u.cache_read_input_tokens, 400u64)
+    std.test.assert_eq("codex output", u.output_tokens, 120u64)
+}
+
+test "copilot parses events, usage, and resolves mcp servers" {
+    let servers: Vec<str> = ["github", "kite"]
+    assert mcp_server_of("mcp__github__search", servers) == .Some("github")
+    assert mcp_server_of("kite_read_slices", servers) == .Some("kite")
+    assert mcp_server_of("read_file", servers) == .None
+
+    let content = "{\"type\":\"session.start\",\"data\":{\"sessionId\":\"cp-1\",\"cwd\":\"/app\",\"model\":\"gpt-4.1\",\"mcpServers\":[{\"name\":\"github\",\"description\":\"GH tools\"}]}}\n{\"type\":\"user.message\",\"data\":{}}\n{\"type\":\"tool.execution_start\",\"data\":{\"toolCallId\":\"tc1\",\"toolName\":\"bash\",\"arguments\":{\"command\":\"git status\"}}}\n{\"type\":\"tool.execution_complete\",\"data\":{\"toolCallId\":\"tc1\",\"success\":false,\"exitCode\":2,\"result\":{\"content\":\"failed\"}}}\n{\"type\":\"assistant.usage\",\"data\":{\"inputTokens\":300,\"cacheReadTokens\":100,\"cacheWriteTokens\":50,\"outputTokens\":80}}\n"
+
+    let trace = parse_copilot_session_text("fb", content)
+    std.test.assert_eq("copilot sid", trace.session_id, "cp-1")
+    std.test.assert_eq("copilot prompts", trace.prompts, 1u64)
+    assert trace.tool_catalog.contains("github")
+    std.test.assert_eq("copilot calls", trace.tool_calls.len(), 1u64)
+    assert trace.tool_calls[0].is_error
+    assert trace.tool_calls[0].exit_code == .Some(2i64)
+    assert trace.tool_calls[0].output_text == .Some("failed")
+    let .Some(u) = trace.usage else {
+        std.test.fail_msg("expected copilot usage")
+        return
+    }
+    std.test.assert_eq("copilot input", u.input_tokens, 300u64)
+    std.test.assert_eq("copilot cache_read", u.cache_read_input_tokens, 100u64)
+    std.test.assert_eq("copilot cache_write", u.cache_creation_5m_input_tokens, 50u64)
+    std.test.assert_eq("copilot output", u.output_tokens, 80u64)
+}
+
+test "cursor parses hook events and role fallback" {
+    let content = "{\"hook_event_name\":\"sessionStart\",\"conversation_id\":\"cur-1\",\"workspace_roots\":[\"/ws\"],\"model\":\"composer-1\"}\n{\"hook_event_name\":\"beforeSubmitPrompt\"}\n{\"hook_event_name\":\"postToolUse\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"a.ts\"},\"tool_output\":\"done\"}\n{\"hook_event_name\":\"afterShellExecution\",\"command\":\"ls -la\",\"output\":\"Process exited with code 1\"}\n{\"role\":\"user\",\"content\":\"next\"}\n{\"role\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"read_file\",\"input\":{\"path\":\"b.ts\"}}]}}\n"
+
+    let trace = parse_cursor_session_text("fb", content)
+    std.test.assert_eq("cursor sid", trace.session_id, "cur-1")
+    assert trace.repo_root == .Some("/ws")
+    assert trace.model == .Some("composer-1")
+    std.test.assert_eq("cursor prompts", trace.prompts, 2u64)
+    std.test.assert_eq("cursor calls", trace.tool_calls.len(), 3u64)
+    assert trace.tool_calls[0].canonical_kind == .Edit
+    assert trace.tool_calls[1].canonical_kind == .Shell
+    assert trace.tool_calls[1].is_error
+    assert trace.tool_calls[1].exit_code == .Some(1i64)
+    assert trace.tool_calls[2].canonical_kind == .Read
+}
+
+test "grok parses session updates, byte array output, and usage json" {
+    let content = "{\"params\":{\"sessionId\":\"g-7\",\"cwd\":\"/proj\",\"_meta\":{\"promptIndex\":0},\"update\":{\"sessionUpdate\":\"user_message_chunk\"}}}\n{\"params\":{\"_meta\":{\"promptIndex\":0},\"update\":{\"sessionUpdate\":\"user_message_chunk\"}}}\n{\"params\":{\"update\":{\"sessionUpdate\":\"user_message_chunk\"}}}\n{\"params\":{\"update\":{\"sessionUpdate\":\"user_message_chunk\"}}}\n{\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"bash\",\"rawInput\":{\"command\":\"echo hi\"}}}}\n{\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t1\",\"status\":\"failed\",\"rawOutput\":{\"output\":[104,105],\"output_for_prompt\":\"exited with code 7\"}}}}\n"
+    let usage_json = "{\"inputTokens\":1000,\"cachedReadTokens\":700,\"outputTokens\":200,\"requests\":3,\"model\":\"grok-3\"}"
+
+    let trace = parse_grok_session_text_with_usage("fb", content, .Some(usage_json))
+    std.test.assert_eq("grok sid", trace.session_id, "g-7")
+    std.test.assert_eq("grok prompts", trace.prompts, 2u64)
+    assert trace.model == .Some("grok-3")
+    std.test.assert_eq("grok calls", trace.tool_calls.len(), 1u64)
+    assert trace.tool_calls[0].output_text == .Some("hi")
+    assert trace.tool_calls[0].exit_code == .Some(7i64)
+    assert trace.tool_calls[0].is_error
+    let .Some(u) = trace.usage else {
+        std.test.fail_msg("expected grok usage")
+        return
+    }
+    std.test.assert_eq("grok fresh_input", u.input_tokens, 300u64)
+    std.test.assert_eq("grok cache_read", u.cache_read_input_tokens, 700u64)
+    std.test.assert_eq("grok output", u.output_tokens, 200u64)
+    std.test.assert_eq("grok reqs", u.requests, 3u64)
+}
+
+test "opencode parses 2.x and 1.x formats and fails open on malformed json" {
+    let bad = parse_opencode_session_text("bad-id", "{not valid json")
+    std.test.assert_eq("bad sid", bad.session_id, "bad-id")
+    std.test.assert_eq("bad calls", bad.tool_calls.len(), 0u64)
+
+    let good = "{\"info\":{\"id\":\"oc-5\",\"directory\":\"/code\"},\"messages\":[{\"info\":{\"role\":\"user\"},\"parts\":[]},{\"info\":{\"role\":\"assistant\",\"modelID\":\"claude-opus\",\"tokens\":{\"input\":400,\"output\":90,\"cache\":{\"read\":1200,\"write\":100}}},\"parts\":[{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"input\":{\"command\":\"ls\"},\"status\":\"error\",\"error\":\"boom\",\"metadata\":{\"exit\":2}}},{\"type\":\"tool-invocation\",\"toolInvocation\":{\"toolName\":\"read_file\",\"args\":{\"path\":\"README.md\"},\"state\":\"result\",\"result\":\"hello\"}}]}]}"
+
+    let trace = parse_session_trace_text(.OpenCode, "fb", good)
+    std.test.assert_eq("oc sid", trace.session_id, "oc-5")
+    assert trace.repo_root == .Some("/code")
+    assert trace.model == .Some("claude-opus")
+    std.test.assert_eq("oc prompts", trace.prompts, 1u64)
+    std.test.assert_eq("oc calls", trace.tool_calls.len(), 2u64)
+    assert trace.tool_calls[0].canonical_kind == .Shell
+    assert trace.tool_calls[0].is_error
+    assert trace.tool_calls[0].exit_code == .Some(2i64)
+    assert trace.tool_calls[0].output_text == .Some("boom")
+    assert trace.tool_calls[1].canonical_kind == .Read
+    assert !trace.tool_calls[1].is_error
+    assert trace.tool_calls[1].output_text == .Some("hello")
+    let .Some(u) = trace.usage else {
+        std.test.fail_msg("expected oc usage")
+        return
+    }
+    std.test.assert_eq("oc input", u.input_tokens, 400u64)
+    std.test.assert_eq("oc output", u.output_tokens, 90u64)
+    std.test.assert_eq("oc cache_read", u.cache_read_input_tokens, 1200u64)
+    std.test.assert_eq("oc cache_write", u.cache_creation_5m_input_tokens, 100u64)
+}

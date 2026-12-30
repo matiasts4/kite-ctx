@@ -1,0 +1,631 @@
+namespace kite_ctx.core.cmd_filters_lang
+
+// JS / TS output filters (npm, pnpm, vitest, jest, tsc, eslint, prettier, playwright, vite)
+// for kite_ctx.core.cmd_filters_lang. 100% pure (caps: []). Uses `std.json` + helpers from git.blood.
+
+priv fn npx_value_flags() -> Vec<str> {
+    ["--prefix", "-p", "--package", "-c", "--call", "--userconfig", "--cache", "--node-options"]
+}
+
+priv fn pkg_value_flags() -> Vec<str> {
+    ["--prefix", "-C", "--dir", "--cwd", "--filter", "--workspace", "-w", "--userconfig", "--cache", "--loglevel"]
+}
+
+priv fn normalize_bin_lang(raw: str) -> str {
+    let t = raw.trim()
+    let norm = t.replace("\\", "/")
+    let base = match rfind_pos(norm, "/") {
+        .Some(cut) => {
+            let v: view str = norm[cut + 1u64..norm.len()]
+            v.to_owned()
+        }
+        .None => norm
+    }
+    let lower = ascii_lower_str(base)
+    if strip_sfx(lower, ".exe") is .Some(s) { return s }
+    if strip_sfx(lower, ".cmd") is .Some(s) { return s }
+    if strip_sfx(lower, ".bat") is .Some(s) { return s }
+    if strip_sfx(lower, ".ps1") is .Some(s) { return s }
+    lower
+}
+
+priv fn normalize_npx_tool_lang(raw: str) -> str {
+    let base = normalize_bin_lang(raw)
+    if !base.starts_with("@") {
+        if split_once_str(base, "@") is .Some((pkg, _)) {
+            return pkg
+        }
+    }
+    base
+}
+
+pub fn filter_npx(args: Vec<str>, output: str, exit_code: i32) -> Option<LangFilterHit> {
+    let clean = strip_ansi_str(output)
+    let .Some(idx) = resolve_subcommand_index_lang(args, npx_value_flags(), false) else {
+        return .None
+    }
+    let tool = normalize_npx_tool_lang(args[idx])
+    match tool {
+        "vitest" | "jest" => filter_js_test(clean, exit_code)
+        "playwright" => filter_playwright(clean, exit_code)
+        "tsc" => filter_tsc(clean)
+        "eslint" | "prettier" => filter_eslint_prettier(clean, exit_code)
+        "vite" => filter_vite(clean, exit_code)
+        _ => .None
+    }
+}
+
+pub fn filter_pkg_runner(args: Vec<str>, output: str, exit_code: i32) -> Option<LangFilterHit> {
+    let clean = strip_ansi_str(output)
+    let .Some(idx) = resolve_subcommand_index_lang(args, pkg_value_flags(), false) else {
+        return .None
+    }
+    let first = ascii_lower_str(args[idx])
+    if first == "run" {
+        let j = idx + 1u64
+        while j < args.len() {
+            let a = args[j]
+            if !a.starts_with("-") {
+                let script = ascii_lower_str(a)
+                if script.contains("playwright") {
+                    return filter_playwright(clean, exit_code)
+                }
+                if script.contains("test") || script == "vitest" || script == "jest" {
+                    return filter_js_test(clean, exit_code)
+                }
+                if script == "tsc" || script == "typecheck" {
+                    return filter_tsc(clean)
+                }
+                if script.contains("eslint") || script.contains("prettier") || script == "lint" {
+                    return filter_eslint_prettier(clean, exit_code)
+                }
+                if script.contains("vite") {
+                    return filter_vite(clean, exit_code)
+                }
+                if script.contains("build") || script.starts_with("verify") || script.contains("check") {
+                    return filter_build_or_verify(clean, exit_code)
+                }
+                break
+            }
+            j += 1u64
+        }
+    }
+    if first == "test" || first == "vitest" || first == "jest" {
+        return filter_js_test(clean, exit_code)
+    }
+    if first == "playwright" {
+        return filter_playwright(clean, exit_code)
+    }
+    if first == "tsc" || first == "typecheck" {
+        return filter_tsc(clean)
+    }
+    if first == "eslint" || first == "prettier" || first == "lint" {
+        return filter_eslint_prettier(clean, exit_code)
+    }
+    if first == "vite" {
+        return filter_vite(clean, exit_code)
+    }
+    if first == "build" || first.starts_with("verify") {
+        return filter_build_or_verify(clean, exit_code)
+    }
+
+    let kept: Vec<str> = []
+    let lines = split_lines_vec(clean)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1u64
+        let t = line.trim()
+        if !t.starts_with("npm notice")
+            && !t.starts_with("Progress:")
+            && !t.starts_with("Packages:")
+            && !t.contains("packages are looking for funding")
+        {
+            kept.push(line)
+        }
+    }
+    .Some(make_lang_hit(clean, std.text.join(kept, "\n"), "js_pkg"))
+}
+
+pub fn filter_js_test(output: str, exit_code: i32) -> Option<LangFilterHit> {
+    let clean = strip_ansi_str(output)
+    let trimmed = clean.trim()
+    if trimmed.starts_with("{") && trimmed.ends_with("}") {
+        if format_vitest_json(trimmed) is .Some(formatted) {
+            return .Some(make_lang_hit(clean, formatted, "vitest_json"))
+        }
+    }
+
+    let summaries: Vec<str> = []
+    let raw_failures: Vec<str> = []
+    let in_fail_block = false
+    let in_stderr_noise = false
+
+    let lines = split_lines_vec(clean)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1u64
+        let t = line.trim()
+        if t.starts_with("✓") || t.starts_with("√") || t.starts_with("PASS ") {
+            in_fail_block = false
+            in_stderr_noise = false
+            continue
+        }
+        if t.starts_with("Test Files")
+            || t.starts_with("Tests ")
+            || t.starts_with("Duration ")
+            || t.starts_with("Start at ")
+            || t.starts_with("Tests:")
+            || t.starts_with("Test Suites:")
+        {
+            in_fail_block = false
+            in_stderr_noise = false
+            summaries.push(t)
+            continue
+        }
+
+        if exit_code == 0 {
+            if t.starts_with("stderr |") || t.starts_with("stdout |") {
+                in_stderr_noise = true
+            }
+            if in_stderr_noise {
+                continue
+            }
+            if t.starts_with("FAIL ") || t.starts_with("AssertionError") {
+                in_fail_block = true
+                raw_failures.push(line)
+            }
+            continue
+        }
+
+        if t.starts_with("FAIL ")
+            || t.starts_with("×")
+            || t.starts_with("✗")
+            || t.starts_with("✕")
+            || t.starts_with("●")
+            || t.starts_with("AssertionError")
+            || t.starts_with("Error:")
+            || t.starts_with("TypeError:")
+            || t.starts_with("SyntaxError:")
+            || t.starts_with("ReferenceError:")
+            || t.starts_with("RangeError:")
+        {
+            in_fail_block = true
+            raw_failures.push(line)
+            continue
+        }
+        if in_fail_block && !t.is_empty() {
+            raw_failures.push(line)
+        }
+    }
+
+    if exit_code == 0 && !summaries.is_empty() {
+        return .Some(make_lang_hit(clean, std.text.join(summaries, "\n"), "vitest_text"))
+    }
+
+    if !raw_failures.is_empty() || !summaries.is_empty() {
+        let out = compact_js_failure_lines(raw_failures)
+        let s: u64 = 0u64
+        while s < summaries.len() {
+            out.push(summaries[s].clone())
+            s += 1u64
+        }
+        let joined = std.text.join(out, "\n")
+        if char_count(joined) > 6000u64 {
+            let spilled = spill_tail_preserving_lang(joined, 6000u64, "vitest")
+            return .Some(make_lang_hit(clean, spilled, "vitest_text"))
+        }
+        return .Some(make_lang_hit(clean, joined, "vitest_text"))
+    }
+    .None
+}
+
+priv fn compact_js_failure_lines(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let node_mod_run: u64 = 0u64
+    let dom_lines_seen: u64 = 0u64
+    let in_dom_dump = false
+    let dom_omitted: u64 = 0u64
+    let seen_headers = Set.new<str>()
+    let skip_dup_block = false
+
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1u64
+        let t = line.trim()
+
+        if t.starts_with("FAIL ")
+            || t.starts_with("× ")
+            || t.starts_with("✗ ")
+            || t.starts_with("✕ ")
+            || t.starts_with("● ")
+        {
+            node_mod_run = flush_node_mods(node_mod_run, mut out)
+            if dom_omitted > 0u64 {
+                let d_s = u64_to_str(dom_omitted)
+                out.push("    ... (${d_s} DOM lines omitted)")
+            }
+            dom_omitted = 0u64
+            in_dom_dump = false
+            dom_lines_seen = 0u64
+            if !seen_headers.insert(t.clone()) {
+                skip_dup_block = true
+                continue
+            }
+            skip_dup_block = false
+        }
+        if skip_dup_block {
+            continue
+        }
+
+        let is_nm = t.contains("node_modules") && (t.starts_with("at ") || t.contains("node_modules/") || t.contains("node_modules\\"))
+        if is_nm {
+            node_mod_run += 1u64
+            continue
+        }
+        node_mod_run = flush_node_mods(node_mod_run, mut out)
+
+        if t.starts_with("Ignored nodes:") || (t.starts_with("<body") && !in_dom_dump) {
+            in_dom_dump = true
+            dom_lines_seen = 0u64
+        }
+        if in_dom_dump {
+            if t.starts_with("at ") || t.starts_with("❯ ") || t.starts_with("Expected:") || t.starts_with("Received:") {
+                if dom_omitted > 0u64 {
+                    let d_s = u64_to_str(dom_omitted)
+                    out.push("    ... (${d_s} DOM lines omitted)")
+                }
+                dom_omitted = 0u64
+                in_dom_dump = false
+                dom_lines_seen = 0u64
+            } else {
+                dom_lines_seen += 1u64
+                if dom_lines_seen <= 12u64 {
+                    out.push(line)
+                } else {
+                    dom_omitted += 1u64
+                }
+                continue
+            }
+        }
+
+        out.push(line)
+    }
+
+    let _ = flush_node_mods(node_mod_run, mut out)
+    if dom_omitted > 0u64 {
+        let d_s = u64_to_str(dom_omitted)
+        out.push("    ... (${d_s} DOM lines omitted)")
+    }
+    out
+}
+
+priv fn flush_node_mods(run: u64, mut dst: Vec<str>) -> u64 {
+    if run > 0u64 {
+        let n_s = u64_to_str(run)
+        dst.push("    ... (${n_s} node_modules frames omitted)")
+    }
+    0u64
+}
+
+priv fn format_vitest_json(raw: str) -> Option<str> {
+    let val = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => { return .None }
+    }
+    let .Some(total_v) = val.get_view("numTotalTests") else {
+        return .None
+    }
+    let .Some(total) = total_v.as_u64() else {
+        return .None
+    }
+    let passed: u64 = match val.get_view("numPassedTests") {
+        .Some(v) => match v.as_u64() { .Some(n) => n, .None => 0u64 }
+        .None => 0u64
+    }
+    let failed: u64 = match val.get_view("numFailedTests") {
+        .Some(v) => match v.as_u64() { .Some(n) => n, .None => 0u64 }
+        .None => 0u64
+    }
+    let t_s = u64_to_str(total)
+    let p_s = u64_to_str(passed)
+    let f_s = u64_to_str(failed)
+    let out: Vec<str> = ["tests: ${t_s} total | ${p_s} passed | ${f_s} failed"]
+
+    if val.get_view("testResults") is .Some(files_v) {
+        if files_v.is_array() {
+            let fi: u64 = 0u64
+            let flen = files_v.len()
+            while fi < flen {
+                if files_v.at_view(fi) is .Some(file_v) {
+                    let path: str = match file_v.get_view("name") {
+                        .Some(nv) => match nv.as_str_view() { .Some(s) => s.to_owned(), .None => "unknown" }
+                        .None => "unknown"
+                    }
+                    if file_v.get_view("assertionResults") is .Some(arr_v) {
+                        if arr_v.is_array() {
+                            let ai: u64 = 0u64
+                            let alen = arr_v.len()
+                            while ai < alen {
+                                if arr_v.at_view(ai) is .Some(a_v) {
+                                    let is_failed = match a_v.get_view("status") {
+                                        .Some(sv) => match sv.as_str_view() { .Some(s) => s == "failed", .None => false }
+                                        .None => false
+                                    }
+                                    if is_failed {
+                                        let title: str = match a_v.get_view("fullName") {
+                                            .Some(tv) => match tv.as_str_view() { .Some(s) => s.to_owned(), .None => "test" }
+                                            .None => "test"
+                                        }
+                                        let msg: str = match a_v.get_view("failureMessages") {
+                                            .Some(mv) => {
+                                                if mv.is_array() && mv.len() > 0u64 {
+                                                    match mv.at_view(0u64) {
+                                                        .Some(m0) => match m0.as_str_view() { .Some(s) => s.to_owned(), .None => "" }
+                                                        .None => ""
+                                                    }
+                                                } else {
+                                                    ""
+                                                }
+                                            }
+                                            .None => ""
+                                        }
+                                        out.push("FAIL ${path} :: ${title}: ${msg}")
+                                    }
+                                }
+                                ai += 1u64
+                            }
+                        }
+                    }
+                }
+                fi += 1u64
+            }
+        }
+    }
+    .Some(std.text.join(out, "\n"))
+}
+
+priv fn is_playwright_summary_line(t: str) -> bool {
+    let w1 = first_word(t)
+    if w1.is_empty() || !is_all_ascii_digits(w1) {
+        return false
+    }
+    let after = trim_start_ascii(t[w1.len()..t.len()])
+    let w2 = first_word(after)
+    if w2.is_empty() {
+        return false
+    }
+    let kind = match strip_sfx(w2, ",") {
+        .Some(k) => k
+        .None => w2
+    }
+    match kind {
+        "passed" | "failed" | "skipped" | "flaky" | "interrupted" => true
+        _ => false
+    }
+}
+
+pub fn filter_playwright(output: str, exit_code: i32) -> Option<LangFilterHit> {
+    let clean = strip_ansi_str(output)
+    let kept: Vec<str> = []
+    let summaries: Vec<str> = []
+
+    let lines = split_lines_vec(clean)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1u64
+        let t = line.trim()
+        if t.is_empty() {
+            continue
+        }
+        if (t.starts_with("✓") || t.starts_with("ok ")) && exit_code == 0 {
+            continue
+        }
+        if t.starts_with("Running ") && (t.contains(" test using ") || t.contains(" tests using ")) {
+            continue
+        }
+        if is_playwright_summary_line(t) {
+            summaries.push(t)
+            continue
+        }
+        if exit_code != 0 {
+            kept.push(line)
+        }
+    }
+
+    if exit_code == 0 && !summaries.is_empty() {
+        return .Some(make_lang_hit(clean, std.text.join(summaries, "\n"), "playwright"))
+    }
+    if !kept.is_empty() || !summaries.is_empty() {
+        let s: u64 = 0u64
+        while s < summaries.len() {
+            kept.push(summaries[s].clone())
+            s += 1u64
+        }
+        let joined = std.text.join(kept, "\n")
+        if char_count(joined) > 6000u64 {
+            let spilled = spill_tail_preserving_lang(joined, 6000u64, "playwright")
+            return .Some(make_lang_hit(clean, spilled, "playwright"))
+        }
+        return .Some(make_lang_hit(clean, joined, "playwright"))
+    }
+    .None
+}
+
+pub fn filter_eslint_prettier(output: str, exit_code: i32) -> Option<LangFilterHit> {
+    let clean = strip_ansi_str(output)
+    let kept: Vec<str> = []
+    let warn_files: u64 = 0u64
+    let lines = split_lines_vec(clean)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1u64
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("Checking formatting") {
+            continue
+        }
+        if t.starts_with("[warn]") {
+            warn_files += 1u64
+            if warn_files <= 25u64 {
+                kept.push(line)
+            }
+            continue
+        }
+        kept.push(line)
+    }
+    if warn_files > 25u64 {
+        let extra = u64_to_str(warn_files - 25u64)
+        kept.push("... (+${extra} more formatting warnings)")
+    }
+    if kept.is_empty() && exit_code == 0 {
+        return .Some(make_lang_hit(clean, "clean", "js_lint"))
+    }
+    .Some(make_lang_hit(clean, std.text.join(kept, "\n"), "js_lint"))
+}
+
+pub fn filter_vite(output: str, exit_code: i32) -> Option<LangFilterHit> {
+    filter_build_or_verify(output, exit_code)
+}
+
+pub fn filter_build_or_verify(output: str, exit_code: i32) -> Option<LangFilterHit> {
+    let clean = strip_ansi_str(output)
+    let kept: Vec<str> = []
+    let lines = split_lines_vec(clean)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1u64
+        let t = line.trim()
+        if t.is_empty() {
+            continue
+        }
+        if t.starts_with("transforming")
+            || t.starts_with("rendering chunks")
+            || t.starts_with("computing gzip size")
+            || (t.starts_with("dist/") && t.contains("kB") && exit_code == 0)
+            || t.starts_with("Compiling ")
+            || t.starts_with("Checking ")
+            || t.starts_with("Fresh ")
+        {
+            continue
+        }
+        if exit_code == 0 && (t.starts_with("✓ ") || t.starts_with("√ ")) && t.contains(".test.") {
+            continue
+        }
+        kept.push(line)
+    }
+    if kept.is_empty() {
+        return .None
+    }
+    let joined = std.text.join(kept, "\n")
+    if char_count(joined) > 8000u64 {
+        let spilled = spill_tail_preserving_lang(joined, 8000u64, "vite/build")
+        return .Some(make_lang_hit(clean, spilled, "js_build"))
+    }
+    .Some(make_lang_hit(clean, joined, "js_build"))
+}
+
+pub fn filter_tsc(output: str) -> Option<LangFilterHit> {
+    let clean = strip_ansi_str(output)
+    let files: Vec<str> = []
+    let diags_by_file: Vec<Vec<str>> = []
+    let file_idx = Map.new<str, u64>()
+    let other: Vec<str> = []
+
+    let lines = split_lines_vec(clean)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1u64
+        let t = line.trim()
+        if t.is_empty() {
+            continue
+        }
+        // Shape: `src/foo.ts(12,5): error TS2322: ...`
+        let matched = false
+        if find_pos(t, "(") is .Some(paren_idx) {
+            let after_paren: view str = t[paren_idx..t.len()]
+            if find_pos(after_paren.to_owned(), "): error ") is .Some(close_rel) {
+                let file_v: view str = t[0u64..paren_idx]
+                let loc_v: view str = t[paren_idx + 1u64..paren_idx + close_rel]
+                let msg_v: view str = t[paren_idx + close_rel + 3u64..t.len()]
+                let file = file_v.to_owned()
+                let entry = "  ${loc_v} ${msg_v}"
+                push_tsc_diag(file, entry, mut files, mut diags_by_file, mut file_idx)
+                matched = true
+            }
+        }
+        if matched {
+            continue
+        }
+        // Shape (`tsc --pretty`): `src/foo.ts:12:5 - error TS2322: ...`
+        if find_pos(t, " - error ") is .Some(sep_idx) {
+            let loc_part_v: view str = t[0u64..sep_idx]
+            let msg_v: view str = t[sep_idx + 3u64..t.len()]
+            let loc_part = loc_part_v.to_owned()
+            if rsplit_once_str(loc_part, ":") is .Some((prefix, col)) {
+                if rsplit_once_str(prefix, ":") is .Some((file, line_no)) {
+                    if !file.is_empty() && is_all_ascii_digits(line_no) && is_all_ascii_digits(col) {
+                        let entry = "  ${line_no}:${col} ${msg_v}"
+                        push_tsc_diag(file, entry, mut files, mut diags_by_file, mut file_idx)
+                        continue
+                    }
+                }
+            }
+        }
+        other.push(line)
+    }
+
+    if files.is_empty() {
+        return .None
+    }
+
+    let out: Vec<str> = []
+    let f: u64 = 0u64
+    while f < files.len() {
+        let file = files[f]
+        let list = diags_by_file[f]
+        let c_s = u64_to_str(list.len())
+        out.push("${file} (${c_s}):")
+        let d: u64 = 0u64
+        while d < list.len() {
+            out.push(list[d].clone())
+            d += 1u64
+        }
+        f += 1u64
+    }
+    let o: u64 = 0u64
+    while o < other.len() {
+        out.push(other[o].clone())
+        o += 1u64
+    }
+    .Some(make_lang_hit(clean, std.text.join(out, "\n"), "tsc"))
+}
+
+priv fn push_tsc_diag(
+    file: str,
+    entry: str,
+    mut files: Vec<str>,
+    mut diags_by_file: Vec<Vec<str>>,
+    mut file_idx: Map<str, u64>
+) {
+    match file_idx.get_view_str(file) {
+        .Some(idx) => {
+            let list = diags_by_file[idx].clone()
+            list.push(entry.clone())
+            diags_by_file[idx] = move list
+        }
+        .None => {
+            let idx = files.len()
+            file_idx.insert(file.clone(), idx)
+            files.push(file.clone())
+            let fresh: Vec<str> = [entry.clone()]
+            diags_by_file.push(move fresh)
+        }
+    }
+}

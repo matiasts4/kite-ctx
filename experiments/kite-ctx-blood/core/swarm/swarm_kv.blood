@@ -1,0 +1,982 @@
+namespace kite_ctx.core.swarm
+
+pub const VOLATILE_PLACEHOLDER: str = "<volatile_relocated>"
+pub const AMBIENT_PEER_RADAR_HEADER: str = "## Active Peer Radar (KiteSpace Level 0)"
+priv const AMBIENT_PEER_RADAR_PREFIX: str = "## active peer radar"
+
+/// Provider serialization target for KV-cache breakpoint placement.
+/// Mirrors Rust `kite_ctx::swarm_kv::KvProvider`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum KvProvider {
+    Anthropic
+    OpenAi
+    Gemini
+}
+
+/// Parse a provider identifier string, defaulting to `.Anthropic`.
+pub fn KvProvider.parse(raw: str) -> KvProvider {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "openai" || lower == "codex" {
+        return .OpenAi
+    }
+    if lower == "gemini" || lower == "google" || lower == "antigravity" {
+        return .Gemini
+    }
+    .Anthropic
+}
+
+/// Return the canonical lowercase provider string identifier.
+pub fn KvProvider.as_str(p: KvProvider) -> str {
+    match p {
+        .Anthropic => "anthropic"
+        .OpenAi => "openai"
+        .Gemini => "gemini"
+    }
+}
+
+/// Shared swarm context placed before the provider KV-cache breakpoint.
+/// Mirrors Rust `kite_ctx::swarm_kv::SwarmPrefixSpec`.
+@derive(Eq, Show)
+pub struct SwarmPrefixSpec {
+    pub swarm_id: str
+    pub provider: KvProvider
+    pub base_instructions: str
+    pub repo_capsule: str
+    pub active_odd_excerpt: str
+    pub shared_tool_schemas: Vec<std.json.Value>
+}
+
+/// Per-worker suffix placed strictly after the provider KV-cache breakpoint.
+/// Mirrors Rust `kite_ctx::swarm_kv::WorkerTailSpec`.
+@derive(Eq, Show)
+pub struct WorkerTailSpec {
+    pub worker_id: str
+    pub role: str
+    pub assignment: str
+    pub extra_metadata: Map<str, str>
+    pub ambient_peer_radar: Option<str> = .None
+}
+
+/// Attach a KiteSpace Level 0 Ambient Peer Radar block to the post-breakpoint tail.
+pub fn WorkerTailSpec.with_ambient_peer_radar(move w: WorkerTailSpec, radar: str) -> WorkerTailSpec {
+    let trimmed: view str = radar.trim_view()
+    let opt: Option<str> = if trimmed.is_empty() {
+        Option.None
+    } else {
+        Option.Some(trimmed.to_owned())
+    }
+    WorkerTailSpec {
+        worker_id: move w.worker_id
+        role: move w.role
+        assignment: move w.assignment
+        extra_metadata: move w.extra_metadata
+        ambient_peer_radar: move opt
+    }
+}
+
+/// Compiled provider payload with deterministic pre-breakpoint prefix digest.
+/// Mirrors Rust `kite_ctx::swarm_kv::CompiledSwarmPrefix`.
+@derive(Eq, Show, std.Json)
+pub struct CompiledSwarmPrefix {
+    pub swarm_id: str
+    pub provider: KvProvider
+    pub prefix_blake3: str
+    pub prefix_sha256: str
+    pub prompt_cache_key: str
+    pub shared_prefix_text: str
+    pub shared_prefix_json: str
+    pub worker_tail_text: str
+    pub provider_payload_json: str
+    pub shared_prefix_tokens: u64
+    pub worker_tail_tokens: u64
+    pub relocated_volatiles: Vec<str>
+    pub estimated_turn1_hit_pct: f64
+}
+
+/// Aggregated Turn-1 KV-cache reuse telemetry for one swarm prefix cohort.
+/// Mirrors Rust `kite_ctx::swarm_kv::SwarmPrefixRecord`.
+@derive(Eq, Show, std.Json)
+pub struct SwarmPrefixRecord {
+    pub swarm_id: str
+    pub prefix_blake3: str
+    pub shared_prefix_tokens: u64
+    pub workers_registered: Vec<str>
+    pub turn1_hits: u64
+    pub turn1_misses: u64
+    pub avg_turn1_hit_pct: f64
+}
+
+/// Outcome returned when registering a compiled worker with `SwarmPrefixLedger`.
+/// Mirrors Rust `kite_ctx::swarm_kv::SwarmWorkerRegistration`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SwarmWorkerRegistration {
+    pub is_cache_warm: bool
+    pub prefix_matched: bool
+    pub estimated_cached_tokens: u64
+    pub estimated_fresh_tokens: u64
+}
+
+/// Pure in-memory ledger tracking swarm prefix warm-up and Turn-1 hit counts.
+/// Mirrors Rust `kite_ctx::swarm_kv::SwarmPrefixLedger`.
+pub struct SwarmPrefixLedger {
+    pub records: Map<str, SwarmPrefixRecord>
+}
+
+/// Create an empty `SwarmPrefixLedger`.
+pub fn SwarmPrefixLedger.new() -> SwarmPrefixLedger {
+    SwarmPrefixLedger {
+        records: Map.new<str, SwarmPrefixRecord>()
+    }
+}
+
+/// Record a worker launch for `compiled.swarm_id`.
+///
+/// The first worker warms the provider cache; workers `2..N` with an identical
+/// `prefix_blake3` are counted as Turn-1 KV cache hits.
+pub fn SwarmPrefixLedger.register_worker(mut ledger: SwarmPrefixLedger, compiled: CompiledSwarmPrefix, worker_id: str) -> SwarmWorkerRegistration {
+    let total_tokens = compiled.shared_prefix_tokens + compiled.worker_tail_tokens
+    if ledger.records.get_view_str(compiled.swarm_id) is .Some(existing) {
+        let record = existing.to_owned()
+        let prefix_matched = record.prefix_blake3 == compiled.prefix_blake3
+        if !contains_worker(record.workers_registered, worker_id) {
+            record.workers_registered.push(worker_id.clone())
+        }
+        let sample_hit_pct = if prefix_matched {
+            record.turn1_hits += 1u64
+            compiled.estimated_turn1_hit_pct
+        } else {
+            record.turn1_misses += 1u64
+            0.0
+        }
+        let eval_count = (record.turn1_hits + record.turn1_misses).to_f64()
+        record.avg_turn1_hit_pct = ((record.avg_turn1_hit_pct * (eval_count - 1.0)) + sample_hit_pct) / eval_count
+        ledger.records.insert(compiled.swarm_id.clone(), move record)
+        let cached = if prefix_matched { compiled.shared_prefix_tokens } else { 0u64 }
+        let fresh = if prefix_matched { compiled.worker_tail_tokens } else { total_tokens }
+        return SwarmWorkerRegistration {
+            is_cache_warm: true
+            prefix_matched: prefix_matched
+            estimated_cached_tokens: cached
+            estimated_fresh_tokens: fresh
+        }
+    }
+
+    let workers = Vec.new<str>()
+    workers.push(worker_id.clone())
+    let rec = SwarmPrefixRecord {
+        swarm_id: compiled.swarm_id.clone()
+        prefix_blake3: compiled.prefix_blake3.clone()
+        shared_prefix_tokens: compiled.shared_prefix_tokens
+        workers_registered: move workers
+        turn1_hits: 0u64
+        turn1_misses: 0u64
+        avg_turn1_hit_pct: 0.0
+    }
+    ledger.records.insert(compiled.swarm_id.clone(), move rec)
+    SwarmWorkerRegistration {
+        is_cache_warm: false
+        prefix_matched: false
+        estimated_cached_tokens: 0u64
+        estimated_fresh_tokens: total_tokens
+    }
+}
+
+/// Snapshot a single swarm's prefix reuse record.
+pub fn SwarmPrefixLedger.snapshot(ledger: SwarmPrefixLedger, swarm_id: str) -> Option<SwarmPrefixRecord> {
+    if ledger.records.get_view_str(swarm_id) is .Some(rec) {
+        return .Some(rec.to_owned())
+    }
+    .None
+}
+
+/// Encode a single swarm's prefix reuse record as JSON.
+pub fn SwarmPrefixLedger.snapshot_json(ledger: SwarmPrefixLedger, swarm_id: str) -> Option<str> {
+    if ledger.records.get_view_str(swarm_id) is .Some(rec) {
+        return .Some(std.json.encode(rec.to_owned()))
+    }
+    .None
+}
+
+/// Return all recorded swarm prefix entries.
+pub fn SwarmPrefixLedger.all_records(ledger: SwarmPrefixLedger) -> Vec<SwarmPrefixRecord> {
+    let out = Vec.new<SwarmPrefixRecord>()
+    let keys = ledger.records.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if ledger.records.get_view_str(keys[i]) is .Some(rec) {
+            out.push(rec.to_owned())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Remove all recorded swarm prefix entries.
+pub fn SwarmPrefixLedger.clear(mut ledger: SwarmPrefixLedger) {
+    ledger.records = Map.new<str, SwarmPrefixRecord>()
+}
+
+/// Compile a worker's provider-ready payload with a canonical, volatile-free shared prefix.
+/// Mirrors Rust `kite_ctx::swarm_kv::compile_swarm_worker_prefix`.
+pub fn compile_swarm_worker_prefix(spec: SwarmPrefixSpec, worker: WorkerTailSpec) -> CompiledSwarmPrefix {
+    let relocated_volatiles = Vec.new<str>()
+    let relocated_radar = Vec.new<str>()
+
+    let s1 = sanitize_shared_section(spec.base_instructions, mut relocated_volatiles, mut relocated_radar)
+    let s2 = sanitize_shared_section(spec.repo_capsule, mut relocated_volatiles, mut relocated_radar)
+    let s3 = sanitize_shared_section(spec.active_odd_excerpt, mut relocated_volatiles, mut relocated_radar)
+
+    let sections = Vec.new<str>()
+    if !s1.is_empty() {
+        sections.push(move s1)
+    }
+    if !s2.is_empty() {
+        sections.push(move s2)
+    }
+    if !s3.is_empty() {
+        sections.push(move s3)
+    }
+    let shared_prefix_text = std.text.join(sections, "\n\n")
+
+    let canonical_tools = canonicalize_tool_schemas(spec.shared_tool_schemas)
+    let pre_fragment = build_pre_breakpoint_fragment(spec.provider, shared_prefix_text, canonical_tools)
+    let shared_prefix_json = canonical_json_string(pre_fragment)
+    let prefix_blake3 = kite_ctx.core.blake3_hex(shared_prefix_json)
+    let prefix_sha256 = kite_ctx.core.sha256_hex(shared_prefix_json)
+    let key_suffix: view str = prefix_blake3[0u64..16u64]
+    let prompt_cache_key = "kite-swarm-${spec.swarm_id}-${key_suffix}"
+
+    let worker_tail_text = build_worker_tail_text(worker, relocated_volatiles, relocated_radar)
+    let provider_payload_json = build_provider_payload_json(
+        spec.provider,
+        shared_prefix_text,
+        canonical_tools,
+        worker_tail_text,
+        prompt_cache_key
+    )
+
+    let shared_tools_tokens: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < canonical_tools.len() {
+        shared_tools_tokens += kite_ctx.core.estimate_tokens(canonical_json_string(canonical_tools[ti]))
+        ti += 1u64
+    }
+    let shared_prefix_tokens = kite_ctx.core.estimate_tokens(shared_prefix_text) + shared_tools_tokens
+    let worker_tail_tokens = kite_ctx.core.estimate_tokens(worker_tail_text)
+    let total_tokens = shared_prefix_tokens + worker_tail_tokens
+    let estimated_turn1_hit_pct = if total_tokens == 0u64 {
+        0.0
+    } else {
+        (shared_prefix_tokens.to_f64() / total_tokens.to_f64()) * 100.0
+    }
+
+    CompiledSwarmPrefix {
+        swarm_id: spec.swarm_id.clone()
+        provider: spec.provider
+        prefix_blake3: move prefix_blake3
+        prefix_sha256: move prefix_sha256
+        prompt_cache_key: move prompt_cache_key
+        shared_prefix_text: move shared_prefix_text
+        shared_prefix_json: move shared_prefix_json
+        worker_tail_text: move worker_tail_text
+        provider_payload_json: move provider_payload_json
+        shared_prefix_tokens: shared_prefix_tokens
+        worker_tail_tokens: worker_tail_tokens
+        relocated_volatiles: move relocated_volatiles
+        estimated_turn1_hit_pct: estimated_turn1_hit_pct
+    }
+}
+
+/// Canonicalize tool ordering and inject provider cache breakpoints into a wire JSON body.
+///
+/// Returns `.Some((rewritten_json, prefix_blake3))` when `raw_json` parses as a JSON object,
+/// or `.None` otherwise. Mirrors Rust `kite_ctx::swarm_kv::apply_swarm_coalescing_to_wire_json`.
+pub fn apply_swarm_coalescing_to_wire_json(provider: KvProvider, raw_json: str, swarm_id: str) -> Option<(str, str)> {
+    let parsed: Option<std.json.Value> = try {
+        let v = std.json.Value.parse(raw_json)?
+        Option.Some(move v)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let .Some(root) = parsed else {
+        return .None
+    }
+    let .Object { keys, values } = root else {
+        return .None
+    }
+
+    let out_keys = keys.clone()
+    let out_values = values.clone()
+
+    let tools_idx = find_object_key(std.buf.view_of(out_keys), "tools")
+    let canonical_tools_val: std.json.Value = .List { items: std.buf.new<std.json.Value>() }
+    if tools_idx is .Some(ti) {
+        if out_values[ti] is .List { items } {
+            let sorted = canonicalize_tool_schemas(std.buf.view_of(items))
+            canonical_tools_val = vec_to_json_list(sorted)
+            std.buf.set(mut out_values, ti, canonical_tools_val.clone())
+        }
+    }
+
+    let digest_fragment: std.json.Value = .Null
+    match provider {
+        .Anthropic => {
+            let sys_idx = find_object_key(std.buf.view_of(out_keys), "system")
+            let sys_val: std.json.Value = .Null
+            if sys_idx is .Some(si) {
+                match out_values[si] {
+                    .Str { value } => {
+                        if !value.is_empty() {
+                            let norm = normalize_line_endings(value)
+                            let block = std.json.object()
+                            block.push("type", .Str { value: "text" })
+                            block.push("text", .Str { value: move norm })
+                            block.push("cache_control", ephemeral_cache_control())
+                            let list = std.buf.one(block.finish())
+                            std.buf.set(mut out_values, si, .List { items: move list })
+                        }
+                    }
+                    .List { items } => {
+                        if std.buf.len(items) > 0u64 && !has_cache_control_block(std.buf.view_of(items)) {
+                            let updated = items.clone()
+                            let last_i = std.buf.len(updated) - 1u64
+                            if updated[last_i] is .Object { keys: bkeys, values: bvals } {
+                                let nk = bkeys.clone()
+                                let nv = bvals.clone()
+                                std.buf.push(mut nk, "cache_control")
+                                std.buf.push(mut nv, ephemeral_cache_control())
+                                std.buf.set(mut updated, last_i, .Object { keys: move nk, values: move nv })
+                                std.buf.set(mut out_values, si, .List { items: move updated })
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                sys_val = out_values[si].clone()
+            }
+            let frag = std.json.object()
+            frag.push("system", sys_val)
+            frag.push("tools", canonical_tools_val.clone())
+            digest_fragment = frag.finish()
+        }
+        .OpenAi => {
+            let sys_msgs = extract_openai_system_messages(std.buf.view_of(out_keys), std.buf.view_of(out_values))
+            let frag = std.json.object()
+            frag.push("system_messages", vec_to_json_list(sys_msgs))
+            frag.push("tools", canonical_tools_val.clone())
+            digest_fragment = frag.finish()
+
+            let frag_digest = kite_ctx.core.blake3_hex(canonical_json_string(digest_fragment))
+            let needs_key = match find_object_key(std.buf.view_of(out_keys), "prompt_cache_key") {
+                .None => true
+                .Some(ki) => match out_values[ki] {
+                    .Str { value } => value.trim_view().is_empty()
+                    _ => true
+                }
+            }
+            if needs_key {
+                let suffix: view str = frag_digest[0u64..16u64]
+                let key_str = "kite-swarm-${swarm_id}-${suffix}"
+                set_buf_object_key(mut out_keys, mut out_values, "prompt_cache_key", .Str { value: move key_str })
+            }
+        }
+        .Gemini => {
+            let sys_val: std.json.Value = match find_object_key(std.buf.view_of(out_keys), "systemInstruction") {
+                .Some(si) => out_values[si].clone()
+                .None => .Null
+            }
+            let frag = std.json.object()
+            frag.push("systemInstruction", sys_val)
+            frag.push("tools", canonical_tools_val.clone())
+            digest_fragment = frag.finish()
+        }
+    }
+
+    let digest = kite_ctx.core.blake3_hex(canonical_json_string(digest_fragment))
+    let rebuilt: std.json.Value = .Object { keys: move out_keys, values: move out_values }
+    .Some((rebuilt.encode(), move digest))
+}
+
+/// Deterministic canonical JSON string with object keys sorted lexicographically.
+/// Mirrors Rust `kite_ctx::shared_ctx::canonical_json_string`.
+pub fn canonical_json_string(value: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    write_canonical_json(value, mut out)
+    bytes_to_str(move out)
+}
+
+/// Sort tool schemas deterministically by `(tool_name, canonical_json_string)`.
+pub fn canonicalize_tool_schemas(tools: [std.json.Value]) -> Vec<std.json.Value> {
+    let keyed = Vec.with_capacity<ToolSortEntry>(tools.len())
+    let i: u64 = 0u64
+    while i < tools.len() {
+        let name = extract_tool_name(tools[i]).to_owned()
+        let canon_str = canonical_json_string(tools[i])
+        let canon_val = try {
+            std.json.Value.parse(canon_str)?
+        } catch {
+            std.json.Bad { .. } => tools[i].clone()
+        }
+        keyed.push(ToolSortEntry {
+            name: move name
+            canonical: move canon_str
+            value: move canon_val
+        })
+        i += 1u64
+    }
+    keyed.sort_by { a, b =>
+        let c = cmp_str(a.name, b.name)
+        if c != .Equal {
+            c
+        } else {
+            cmp_str(a.canonical, b.canonical)
+        }
+    }
+    let out = Vec.with_capacity<std.json.Value>(keyed.len())
+    let j: u64 = 0u64
+    while j < keyed.len() {
+        out.push(keyed[j].value.clone())
+        j += 1u64
+    }
+    out
+}
+
+/// Normalize CRLF line endings to LF and strip trailing whitespace on each line.
+pub fn normalize_line_endings(input: str) -> str {
+    let lf = input.replace("\r\n", "\n")
+    let out_lines = Vec.new<str>()
+    let at: u64 = 0u64
+    let n = lf.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(lf, mut at)
+        let line: view str = lf[start..end]
+        out_lines.push(trim_end_view(line).to_owned())
+    }
+    let joined = std.text.join(out_lines, "\n")
+    trim_end_view(joined).to_owned()
+}
+
+priv struct ToolSortEntry {
+    name: str
+    canonical: str
+    value: std.json.Value
+}
+
+priv struct VolatileSpan {
+    start: u64
+    end: u64
+    matched: str
+}
+
+priv fn write_canonical_json(value: std.json.Value, mut out: std.bytes.Bytes) {
+    match value {
+        .Null => out.push_str("null")
+        .Bool { value: b } => {
+            if b {
+                out.push_str("true")
+            } else {
+                out.push_str("false")
+            }
+        }
+        .Number { value: num } => out.push_str(num.text)
+        .Str { value: s } => std.json.push_str(mut out, s)
+        .List { items } => {
+            out.push_byte('[')
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    out.push_byte(',')
+                }
+                write_canonical_json(items[i], mut out)
+                i += 1u64
+            }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            out.push_byte('{')
+            let indices = Vec.with_capacity<u64>(keys.len())
+            let i: u64 = 0u64
+            while i < keys.len() {
+                indices.push(i)
+                i += 1u64
+            }
+            indices.sort_by { a, b => cmp_str(keys[a], keys[b]) }
+            let j: u64 = 0u64
+            while j < indices.len() {
+                if j > 0u64 {
+                    out.push_byte(',')
+                }
+                let idx = indices[j]
+                std.json.push_str(mut out, keys[idx])
+                out.push_byte(':')
+                write_canonical_json(values[idx], mut out)
+                j += 1u64
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn sanitize_shared_section(raw: str, mut relocated: Vec<str>, mut relocated_radar: Vec<str>) -> str {
+    let normalized = normalize_line_endings(raw)
+    if normalized.is_empty() {
+        return ""
+    }
+    let stripped = strip_ambient_peer_radar_sections(normalized, mut relocated_radar)
+    if stripped.is_empty() {
+        return ""
+    }
+    let findings = scan_volatile_spans(stripped)
+    if findings.is_empty() {
+        return stripped
+    }
+    let out = std.bytes.Bytes.with_capacity(stripped.len())
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    while i < findings.len() {
+        let f = findings[i]
+        if f.start < cursor || f.end > stripped.len() {
+            i += 1u64
+            continue
+        }
+        let prefix: view str = stripped[cursor..f.start]
+        out.push_str(prefix)
+        out.push_str(VOLATILE_PLACEHOLDER)
+        relocated.push(f.matched.clone())
+        cursor = f.end
+        i += 1u64
+    }
+    let tail: view str = stripped[cursor..stripped.len()]
+    out.push_str(tail)
+    bytes_to_str(move out)
+}
+
+priv fn strip_ambient_peer_radar_sections(normalized: str, mut relocated_radar: Vec<str>) -> str {
+    let kept = Vec.new<str>()
+    let in_radar = false
+    let radar_lines = Vec.new<str>()
+    let at: u64 = 0u64
+    let n = normalized.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(normalized, mut at)
+        let line: view str = normalized[start..end]
+        let trimmed: view str = trim_start_view(line)
+        if in_radar {
+            if is_top_or_section_heading(trimmed) {
+                flush_radar_lines(radar_lines, mut relocated_radar)
+                radar_lines.clear()
+                in_radar = false
+                kept.push(line.to_owned())
+            } else {
+                radar_lines.push(line.to_owned())
+            }
+            continue
+        }
+        let lower = std.text.ascii_lower_str(trimmed.to_owned())
+        if lower.starts_with(AMBIENT_PEER_RADAR_PREFIX) {
+            in_radar = true
+            continue
+        }
+        kept.push(line.to_owned())
+    }
+    if in_radar {
+        flush_radar_lines(radar_lines, mut relocated_radar)
+    }
+    let joined = std.text.join(kept, "\n")
+    trim_end_view(joined).to_owned()
+}
+
+priv fn is_top_or_section_heading(trimmed: view str) -> bool {
+    trimmed.starts_with("# ") || trimmed.starts_with("## ")
+}
+
+priv fn flush_radar_lines(lines: Vec<str>, mut relocated_radar: Vec<str>) {
+    let body = std.text.join(lines, "\n")
+    let trimmed: view str = body.trim_view()
+    if !trimmed.is_empty() {
+        relocated_radar.push(trimmed.to_owned())
+    }
+}
+
+priv fn scan_volatile_spans(text: str) -> Vec<VolatileSpan> {
+    let spans = Vec.new<VolatileSpan>()
+    // 1. UUID
+    collect_pattern_spans(text, "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", mut spans)
+    // 2. ISO-8601 timestamp
+    collect_pattern_spans(text, "\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:?\\d{2})?", mut spans)
+    // 3. JWT token
+    collect_pattern_spans(text, "eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}", mut spans)
+    // 4. Long hex hashes (32, 40, 64)
+    collect_pattern_spans(text, "\\b(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{40}|[0-9a-fA-F]{32})\\b", mut spans)
+    // 5. Ephemeral DOM attributes (nonce/csrf/react-id/mui/vite cache-buster)
+    collect_pattern_spans(text, ":r[0-9a-zA-Z]{1,8}:|\\bmui-[0-9a-zA-Z_-]{3,}\\b|\\?t=\\d{10,16}\\b", mut spans)
+
+    spans.sort_by { a, b =>
+        if a.start < b.start {
+            .Less
+        } else if a.start > b.start {
+            .Greater
+        } else if a.end > b.end {
+            .Less
+        } else if a.end < b.end {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    spans
+}
+
+priv fn collect_pattern_spans(text: str, pattern: str, mut spans: Vec<VolatileSpan>) {
+    let compiled: Option<regex.Matcher> = try {
+        let m = regex.Matcher.compile(pattern, .{})?
+        Option.Some(move m)
+    } catch {
+        regex.Refused { .. } => Option.None
+    }
+    let .Some(matcher) = compiled else {
+        return
+    }
+    let found = regex.find_all(matcher, text)
+    let i: u64 = 0u64
+    while i < found.len() {
+        let sp = found[i]
+        let matched: view str = text[sp.lo..sp.hi]
+        spans.push(VolatileSpan {
+            start: sp.lo
+            end: sp.hi
+            matched: matched.to_owned()
+        })
+        i += 1u64
+    }
+}
+
+priv fn build_pre_breakpoint_fragment(provider: KvProvider, shared_prefix_text: str, canonical_tools: Vec<std.json.Value>) -> std.json.Value {
+    match provider {
+        .Anthropic => {
+            let sys_block = std.json.object()
+            sys_block.push("type", .Str { value: "text" })
+            sys_block.push("text", .Str { value: shared_prefix_text.clone() })
+            sys_block.push("cache_control", ephemeral_cache_control())
+            let sys_list = std.buf.one(sys_block.finish())
+
+            let o = std.json.object()
+            o.push("system", .List { items: move sys_list })
+            o.push("tools", vec_to_json_list(canonical_tools))
+            o.finish()
+        }
+        .OpenAi => {
+            let msg = std.json.object()
+            msg.push("role", .Str { value: "system" })
+            msg.push("content", .Str { value: shared_prefix_text.clone() })
+            let msg_list = std.buf.one(msg.finish())
+
+            let o = std.json.object()
+            o.push("messages", .List { items: move msg_list })
+            o.push("tools", vec_to_json_list(canonical_tools))
+            o.finish()
+        }
+        .Gemini => {
+            let part = std.json.object()
+            part.push("text", .Str { value: shared_prefix_text.clone() })
+            let parts = std.buf.one(part.finish())
+
+            let sys_inst = std.json.object()
+            sys_inst.push("parts", .List { items: move parts })
+
+            let o = std.json.object()
+            o.push("systemInstruction", sys_inst.finish())
+            o.finish()
+        }
+    }
+}
+
+priv fn build_provider_payload_json(
+    provider: KvProvider,
+    shared_prefix_text: str,
+    canonical_tools: Vec<std.json.Value>,
+    worker_tail_text: str,
+    prompt_cache_key: str
+) -> str {
+    let payload: std.json.Value = match provider {
+        .Anthropic => {
+            let sys_block = std.json.object()
+            sys_block.push("type", .Str { value: "text" })
+            sys_block.push("text", .Str { value: shared_prefix_text.clone() })
+            sys_block.push("cache_control", ephemeral_cache_control())
+            let sys_list = std.buf.one(sys_block.finish())
+
+            let user_msg = std.json.object()
+            user_msg.push("role", .Str { value: "user" })
+            user_msg.push("content", .Str { value: worker_tail_text.clone() })
+            let msgs = std.buf.one(user_msg.finish())
+
+            let o = std.json.object()
+            o.push("system", .List { items: move sys_list })
+            o.push("tools", vec_to_json_list(canonical_tools))
+            o.push("messages", .List { items: move msgs })
+            o.finish()
+        }
+        .OpenAi => {
+            let sys_msg = std.json.object()
+            sys_msg.push("role", .Str { value: "system" })
+            sys_msg.push("content", .Str { value: shared_prefix_text.clone() })
+
+            let user_msg = std.json.object()
+            user_msg.push("role", .Str { value: "user" })
+            user_msg.push("content", .Str { value: worker_tail_text.clone() })
+
+            let msgs = std.buf.new<std.json.Value>()
+            std.buf.push(mut msgs, sys_msg.finish())
+            std.buf.push(mut msgs, user_msg.finish())
+
+            let o = std.json.object()
+            o.push("prompt_cache_key", .Str { value: prompt_cache_key.clone() })
+            o.push("tools", vec_to_json_list(canonical_tools))
+            o.push("messages", .List { items: move msgs })
+            o.finish()
+        }
+        .Gemini => {
+            let sys_part = std.json.object()
+            sys_part.push("text", .Str { value: shared_prefix_text.clone() })
+            let sys_parts = std.buf.one(sys_part.finish())
+            let sys_inst = std.json.object()
+            sys_inst.push("parts", .List { items: move sys_parts })
+
+            let user_part = std.json.object()
+            user_part.push("text", .Str { value: worker_tail_text.clone() })
+            let user_parts = std.buf.one(user_part.finish())
+            let content = std.json.object()
+            content.push("role", .Str { value: "user" })
+            content.push("parts", .List { items: move user_parts })
+            let contents = std.buf.one(content.finish())
+
+            let o = std.json.object()
+            o.push("systemInstruction", sys_inst.finish())
+            if !canonical_tools.is_empty() {
+                o.push("tools", vec_to_json_list(canonical_tools))
+            }
+            o.push("contents", .List { items: move contents })
+            o.finish()
+        }
+    }
+    payload.encode()
+}
+
+priv fn vec_to_json_list(xs: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        std.buf.push(mut b, xs[i].clone())
+        i += 1u64
+    }
+    .List { items: move b }
+}
+
+priv fn build_worker_tail_text(worker: WorkerTailSpec, relocated_volatiles: Vec<str>, relocated_radar: Vec<str>) -> str {
+    let lines = Vec.new<str>()
+    lines.push("Worker: ${worker.worker_id} (${worker.role})")
+
+    if worker.extra_metadata.len() > 0u64 {
+        lines.push("Metadata:")
+        let keys = sorted_map_keys(worker.extra_metadata)
+        let i: u64 = 0u64
+        while i < keys.len() {
+            let k = keys[i]
+            if worker.extra_metadata.get_view_str(k) is .Some(v) {
+                lines.push("- ${k}: ${v}")
+            }
+            i += 1u64
+        }
+    }
+
+    lines.push("")
+    lines.push(worker.assignment.trim_view().to_owned())
+
+    let radar_blocks = Vec.new<str>()
+    if worker.ambient_peer_radar is .Some(radar) {
+        let rt: view str = radar.trim_view()
+        if !rt.is_empty() {
+            radar_blocks.push(rt.to_owned())
+        }
+    }
+    let ri: u64 = 0u64
+    while ri < relocated_radar.len() {
+        let rt: view str = relocated_radar[ri].trim_view()
+        if !rt.is_empty() {
+            radar_blocks.push(rt.to_owned())
+        }
+        ri += 1u64
+    }
+    if !radar_blocks.is_empty() {
+        lines.push("")
+        lines.push(AMBIENT_PEER_RADAR_HEADER.clone())
+        lines.push(std.text.join(radar_blocks, "\n\n"))
+    }
+
+    if !relocated_volatiles.is_empty() {
+        lines.push("")
+        lines.push("Relocated volatile context:")
+        let vi: u64 = 0u64
+        while vi < relocated_volatiles.len() {
+            let num = vi + 1u64
+            let v = relocated_volatiles[vi]
+            lines.push("- #${num}: ${v}")
+            vi += 1u64
+        }
+    }
+
+    std.text.join(lines, "\n")
+}
+
+priv fn extract_tool_name(tool: std.json.Value) -> view str {
+    if tool.get_view("name") is .Some(name_val) {
+        if name_val.as_str_view() is .Some(name_str) {
+            return name_str
+        }
+    }
+    if tool.get_view("function") is .Some(fn_val) {
+        if fn_val.get_view("name") is .Some(name_val) {
+            if name_val.as_str_view() is .Some(name_str) {
+                return name_str
+            }
+        }
+    }
+    ""
+}
+
+priv fn ephemeral_cache_control() -> std.json.Value {
+    let cc = std.json.object()
+    cc.push("type", .Str { value: "ephemeral" })
+    cc.finish()
+}
+
+priv fn has_cache_control_block(items: [std.json.Value]) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].get_view("cache_control") is .Some(_) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn extract_openai_system_messages(keys: [str], values: [std.json.Value]) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    let .Some(mi) = find_object_key(keys, "messages") else {
+        return out
+    }
+    let .List { items } = values[mi] else {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].get_view("role") is .Some(role_val) {
+            if role_val.as_str_view() is .Some(role) {
+                if role == "system" || role == "developer" {
+                    out.push(items[i].clone())
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn find_object_key(keys: [str], target: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == target {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn set_buf_object_key(mut keys: buf<str>, mut values: buf<std.json.Value>, key: str, move value: std.json.Value) {
+    if find_object_key(std.buf.view_of(keys), key) is .Some(idx) {
+        std.buf.set(mut values, idx, move value)
+    } else {
+        std.buf.push(mut keys, key.clone())
+        std.buf.push(mut values, move value)
+    }
+}
+
+priv fn sorted_map_keys(m: Map<str, str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let raw = m.keys_view()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push(raw[i].clone())
+        i += 1u64
+    }
+    out.sort_by { a, b => cmp_str(a, b) }
+    out
+}
+
+priv fn contains_worker(xs: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    let i: u64 = 0u64
+    while i < n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb {
+            return .Less
+        }
+        if ab > bb {
+            return .Greater
+        }
+        i += 1u64
+    }
+    if al < bl {
+        .Less
+    } else if al > bl {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn trim_start_view(s: view str) -> view str {
+    let start: u64 = 0u64
+    let n = s.len()
+    while start < n {
+        let b = s.byte(start)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    s[start..n]
+}
+
+priv fn trim_end_view(s: view str) -> view str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end]
+}

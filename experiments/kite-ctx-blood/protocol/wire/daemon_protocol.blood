@@ -1,0 +1,386 @@
+namespace kite_ctx.protocol.wire
+
+/// Current framed RPC protocol version.
+/// Mirrors Rust `kite_ctx::daemon::protocol::DAEMON_PROTOCOL_VERSION`.
+pub const DAEMON_PROTOCOL_VERSION: u32 = 1u32
+
+/// Engine version string embedded in daemon RPC responses.
+pub const DAEMON_ENGINE_VERSION: str = "0.1.0"
+
+/// Maximum allowed serialized frame payload size (16 MiB).
+/// Mirrors Rust `kite_ctx::daemon::protocol::MAX_FRAME_BYTES`.
+pub const MAX_FRAME_BYTES: u64 = 16777216u64
+
+/// Canonical RPC method names supported by the `kite-ctxd` daemon protocol.
+pub const METHOD_STATUS: str = "status"
+pub const METHOD_PING: str = "ping"
+pub const METHOD_SHUTDOWN: str = "shutdown"
+pub const METHOD_READ: str = "read"
+pub const METHOD_SEARCH: str = "search"
+pub const METHOD_EXEC: str = "exec"
+pub const METHOD_OUTLINE: str = "outline"
+pub const METHOD_SLICE: str = "slice"
+pub const METHOD_CHECK: str = "check"
+
+/// Protocol framing error returned by pure frame encode/decode operations.
+@derive(Eq, Show)
+pub enum FrameError {
+    EmptyFrame
+    OversizedFrame { len: u64, limit: u64 }
+    TruncatedHeader { got: u64 }
+    TruncatedPayload { expected: u64, got: u64 }
+    MalformedUtf8
+    InvalidJson { detail: str }
+}
+
+/// Framed client-to-daemon RPC request envelope.
+/// Mirrors Rust `kite_ctx::daemon::protocol::DaemonRequest`.
+@derive(Eq, Show)
+pub struct DaemonRequest {
+    pub id: u64
+    pub protocol_version: u32
+    pub method: str
+    pub params_json: str
+}
+
+pub fn DaemonRequest.new(id: u64, move method: str, move params_json: str) -> DaemonRequest {
+    DaemonRequest {
+        id: id
+        protocol_version: DAEMON_PROTOCOL_VERSION
+        method: move method
+        params_json: move params_json
+    }
+}
+
+/// Framed daemon-to-client RPC response envelope.
+/// Mirrors Rust `kite_ctx::daemon::protocol::DaemonResponse`.
+@derive(Eq, Show)
+pub struct DaemonResponse {
+    pub id: u64
+    pub ok: bool
+    pub engine_version: str
+    pub protocol_version: u32
+    pub elapsed_us: u64
+    pub result_json: Option<str> = .None
+    pub error: Option<str> = .None
+}
+
+pub fn DaemonResponse.ok(id: u64, elapsed_us: u64, move result_json: str) -> DaemonResponse {
+    DaemonResponse {
+        id: id
+        ok: true
+        engine_version: DAEMON_ENGINE_VERSION
+        protocol_version: DAEMON_PROTOCOL_VERSION
+        elapsed_us: elapsed_us
+        result_json: .Some(move result_json)
+        error: .None
+    }
+}
+
+pub fn DaemonResponse.err(id: u64, elapsed_us: u64, move error: str) -> DaemonResponse {
+    DaemonResponse {
+        id: id
+        ok: false
+        engine_version: DAEMON_ENGINE_VERSION
+        protocol_version: DAEMON_PROTOCOL_VERSION
+        elapsed_us: elapsed_us
+        result_json: .None
+        error: .Some(move error)
+    }
+}
+
+/// Live health and warm-cache snapshot returned by the `status` RPC method.
+/// Mirrors Rust `kite_ctx::daemon::protocol::DaemonStatusSnapshot`.
+@derive(Eq, Show, std.Json)
+pub struct DaemonStatusSnapshot {
+    pub pid: u32
+    pub engine_version: str
+    pub protocol_version: u32
+    pub uptime_secs: u64
+    pub requests_served: u64
+    pub watched_roots: u64
+    pub cached_files: u64
+    pub cached_trees: u64
+    pub content_bytes: u64
+    pub endpoint: str
+}
+
+/// Result of decoding one frame from an in-memory byte buffer.
+@derive(Eq, Show)
+pub struct DecodedFrame {
+    pub payload: Vec<u8>
+    pub next_offset: u64
+}
+
+/// Encode a `DaemonRequest` into a canonical JSON object string.
+pub fn encode_request_json(req: DaemonRequest) -> str {
+    let params = req.params_json.trim()
+    let params_out = if params.is_empty() { "null" } else { params }
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.key("id")
+    w.u64(req.id)
+    w.key("protocol_version")
+    w.u64(req.protocol_version.to_u64())
+    w.key("method")
+    w.str(req.method)
+    w.key("params")
+    w.raw(params_out) catch {
+        std.json.Bad => w.null()
+    }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// Decode a `DaemonRequest` from a JSON object string.
+pub fn decode_request_json(raw: str) -> DaemonRequest fails { FrameError } {
+    let val = std.json.Value.parse(raw) catch {
+        std.json.Bad => fail FrameError.InvalidJson { detail: "invalid JSON in daemon request" }
+    }
+    let .Some(id_v) = val.get_view("id") else {
+        fail FrameError.InvalidJson { detail: "missing id" }
+    }
+    let .Some(id) = id_v.as_u64() else {
+        fail FrameError.InvalidJson { detail: "invalid id" }
+    }
+    let .Some(ver_v) = val.get_view("protocol_version") else {
+        fail FrameError.InvalidJson { detail: "missing protocol_version" }
+    }
+    let .Some(ver) = ver_v.as_u64() else {
+        fail FrameError.InvalidJson { detail: "invalid protocol_version" }
+    }
+    let .Some(method_v) = val.get_view("method") else {
+        fail FrameError.InvalidJson { detail: "missing method" }
+    }
+    let .Some(method_s) = method_v.as_str_view() else {
+        fail FrameError.InvalidJson { detail: "invalid method" }
+    }
+    let params_json = match val.get_view("params") {
+        .Some(pv) => pv.encode()
+        .None => "null"
+    }
+    DaemonRequest {
+        id: id
+        protocol_version: ver.to_u32()
+        method: method_s.to_owned()
+        params_json: move params_json
+    }
+}
+
+/// Encode a `DaemonResponse` into a canonical JSON object string.
+pub fn encode_response_json(resp: DaemonResponse) -> str {
+    let w = std.json.Writer.with_capacity(128u64)
+    w.begin_object()
+    w.key("id")
+    w.u64(resp.id)
+    w.key("ok")
+    w.bool(resp.ok)
+    w.key("engine_version")
+    w.str(resp.engine_version)
+    w.key("protocol_version")
+    w.u64(resp.protocol_version.to_u64())
+    w.key("elapsed_us")
+    w.u64(resp.elapsed_us)
+    if resp.result_json is .Some(rj) {
+        w.key("result")
+        let trimmed = rj.trim()
+        let out_rj = if trimmed.is_empty() { "null" } else { trimmed }
+        w.raw(out_rj) catch {
+            std.json.Bad => w.null()
+        }
+    }
+    if resp.error is .Some(err_s) {
+        w.key("error")
+        w.str(err_s)
+    }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// Decode a `DaemonResponse` from a JSON object string.
+pub fn decode_response_json(raw: str) -> DaemonResponse fails { FrameError } {
+    let val = std.json.Value.parse(raw) catch {
+        std.json.Bad => fail FrameError.InvalidJson { detail: "invalid JSON in daemon response" }
+    }
+    let .Some(id_v) = val.get_view("id") else {
+        fail FrameError.InvalidJson { detail: "missing id" }
+    }
+    let .Some(id) = id_v.as_u64() else {
+        fail FrameError.InvalidJson { detail: "invalid id" }
+    }
+    let .Some(ok_v) = val.get_view("ok") else {
+        fail FrameError.InvalidJson { detail: "missing ok" }
+    }
+    let .Some(ok) = ok_v.as_bool() else {
+        fail FrameError.InvalidJson { detail: "invalid ok" }
+    }
+    let engine_version = match val.get_view("engine_version") {
+        .Some(ev) => match ev.as_str_view() {
+            .Some(s) => s.to_owned()
+            .None => ""
+        }
+        .None => ""
+    }
+    let protocol_version = match val.get_view("protocol_version") {
+        .Some(pv) => match pv.as_u64() {
+            .Some(n) => n.to_u32()
+            .None => DAEMON_PROTOCOL_VERSION
+        }
+        .None => DAEMON_PROTOCOL_VERSION
+    }
+    let elapsed_us = match val.get_view("elapsed_us") {
+        .Some(ev) => match ev.as_u64() {
+            .Some(n) => n
+            .None => 0u64
+        }
+        .None => 0u64
+    }
+    let result_json: Option<str> = match val.get_view("result") {
+        .Some(rv) => .Some(rv.encode())
+        .None => .None
+    }
+    let error: Option<str> = match val.get_view("error") {
+        .Some(ev) => match ev.as_str_view() {
+            .Some(s) => .Some(s.to_owned())
+            .None => .None
+        }
+        .None => .None
+    }
+    DaemonResponse {
+        id: id
+        ok: ok
+        engine_version: move engine_version
+        protocol_version: protocol_version
+        elapsed_us: elapsed_us
+        result_json: move result_json
+        error: move error
+    }
+}
+
+/// Write a single length-prefixed frame (`u32` little-endian header + payload) into `out`.
+/// Mirrors Rust `kite_ctx::daemon::protocol::write_frame`.
+pub fn write_frame(mut out: std.bytes.Bytes, payload: [u8]) fails { FrameError } {
+    let n = payload.len()
+    if n == 0u64 {
+        fail FrameError.EmptyFrame
+    }
+    if n > MAX_FRAME_BYTES {
+        fail FrameError.OversizedFrame { len: n, limit: MAX_FRAME_BYTES }
+    }
+    let b0 = (n & 255u64).to_u8()
+    let b1 = ((n >> 8u64) & 255u64).to_u8()
+    let b2 = ((n >> 16u64) & 255u64).to_u8()
+    let b3 = ((n >> 24u64) & 255u64).to_u8()
+    out.push_byte(b0)
+    out.push_byte(b1)
+    out.push_byte(b2)
+    out.push_byte(b3)
+    out.push_bytes(payload)
+}
+
+/// Read a single length-prefixed frame (`u32` little-endian header + payload) starting at `offset`.
+/// Returns `.None` on clean EOF at `offset`.
+/// Mirrors Rust `kite_ctx::daemon::protocol::read_frame`.
+pub fn read_frame(buf: [u8], offset: u64) -> Option<DecodedFrame> fails { FrameError } {
+    let total = buf.len()
+    if offset >= total {
+        return .None
+    }
+    let rem = total - offset
+    if rem < 4u64 {
+        fail FrameError.TruncatedHeader { got: rem }
+    }
+    let b0 = buf[offset].to_u64()
+    let b1 = buf[offset + 1u64].to_u64()
+    let b2 = buf[offset + 2u64].to_u64()
+    let b3 = buf[offset + 3u64].to_u64()
+    let frame_len = b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
+    if frame_len == 0u64 {
+        fail FrameError.EmptyFrame
+    }
+    if frame_len > MAX_FRAME_BYTES {
+        fail FrameError.OversizedFrame { len: frame_len, limit: MAX_FRAME_BYTES }
+    }
+    let payload_start = offset + 4u64
+    let avail = total - payload_start
+    if avail < frame_len {
+        fail FrameError.TruncatedPayload { expected: frame_len, got: avail }
+    }
+    let payload: Vec<u8> = Vec.with_capacity<u8>(frame_len)
+    let i: u64 = 0u64
+    while i < frame_len {
+        payload.push(buf[payload_start + i])
+        i += 1u64
+    }
+    .Some(DecodedFrame {
+        payload: move payload
+        next_offset: payload_start + frame_len
+    })
+}
+
+/// Serialize a JSON string payload as a length-prefixed frame.
+/// Mirrors Rust `kite_ctx::daemon::protocol::write_json_frame`.
+pub fn write_json_frame(mut out: std.bytes.Bytes, json_text: str) fails { FrameError } {
+    let b = std.bytes.Bytes.with_capacity(json_text.len())
+    b.push_str(json_text)
+    write_frame(mut out, b.view_of())?
+}
+
+/// Read a length-prefixed frame and decode its UTF-8 JSON text.
+/// Returns `.None` on clean EOF.
+/// Mirrors Rust `kite_ctx::daemon::protocol::read_json_frame`.
+pub fn read_json_frame(buf: [u8], offset: u64) -> Option<(str, u64)> fails { FrameError } {
+    let opt = read_frame(buf, offset)?
+    let .Some(decoded) = opt else {
+        return .None
+    }
+    let text = std.text.from_utf8_slice(decoded.payload.view_of()) catch {
+        Malformed => fail FrameError.MalformedUtf8
+    }
+    .Some((move text, decoded.next_offset))
+}
+
+/// Convenience helper: encode a `DaemonRequest` into a length-prefixed frame.
+pub fn write_request_frame(mut out: std.bytes.Bytes, req: DaemonRequest) fails { FrameError } {
+    let json = encode_request_json(req)
+    write_json_frame(mut out, json)?
+}
+
+/// Convenience helper: decode a `DaemonRequest` from a length-prefixed frame.
+pub fn read_request_frame(buf: [u8], offset: u64) -> Option<(DaemonRequest, u64)> fails { FrameError } {
+    let opt = read_json_frame(buf, offset)?
+    let .Some((text, next_offset)) = opt else {
+        return .None
+    }
+    let req = decode_request_json(text)?
+    .Some((move req, next_offset))
+}
+
+/// Convenience helper: encode a `DaemonResponse` into a length-prefixed frame.
+pub fn write_response_frame(mut out: std.bytes.Bytes, resp: DaemonResponse) fails { FrameError } {
+    let json = encode_response_json(resp)
+    write_json_frame(mut out, json)?
+}
+
+/// Convenience helper: decode a `DaemonResponse` from a length-prefixed frame.
+pub fn read_response_frame(buf: [u8], offset: u64) -> Option<(DaemonResponse, u64)> fails { FrameError } {
+    let opt = read_json_frame(buf, offset)?
+    let .Some((text, next_offset)) = opt else {
+        return .None
+    }
+    let resp = decode_response_json(text)?
+    .Some((move resp, next_offset))
+}
+
+/// Validate whether an RPC method name is part of the standard `kite-ctxd` surface.
+pub fn is_known_daemon_method(method: str) -> bool {
+    method == METHOD_STATUS
+        || method == METHOD_PING
+        || method == METHOD_SHUTDOWN
+        || method == METHOD_READ
+        || method == METHOD_SEARCH
+        || method == METHOD_EXEC
+        || method == METHOD_OUTLINE
+        || method == METHOD_SLICE
+        || method == METHOD_CHECK
+}

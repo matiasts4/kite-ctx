@@ -1,0 +1,387 @@
+namespace kite_ctx.store.fold
+
+priv fn text_msg(id: str, role: FoldRole, text: str) -> FoldMessage {
+    FoldMessage {
+        id: id.clone()
+        role: role
+        content_type: .Text
+        text: text.clone()
+        tool_name: .None
+        tool_call_id: .None
+    }
+}
+
+priv fn tool_call_msg(id: str, call_id: str, name: str, text: str) -> FoldMessage {
+    FoldMessage {
+        id: id.clone()
+        role: .Assistant
+        content_type: .ToolCall
+        text: text.clone()
+        tool_name: .Some(name.clone())
+        tool_call_id: .Some(call_id.clone())
+    }
+}
+
+priv fn tool_result_msg(id: str, call_id: str, name: str, text: str) -> FoldMessage {
+    FoldMessage {
+        id: id.clone()
+        role: .Tool
+        content_type: .ToolResult
+        text: text.clone()
+        tool_name: .Some(name.clone())
+        tool_call_id: .Some(call_id.clone())
+    }
+}
+
+test "format_ref pads five digits and expands at 100k" {
+    std.test.assert_eq("1", format_ref(1u64), "m00001")
+    std.test.assert_eq("42", format_ref(42u64), "m00042")
+    std.test.assert_eq("99999", format_ref(99_999u64), "m99999")
+    std.test.assert_eq("100000", format_ref(100_000u64), "m100000")
+    assert DOCTRINE_T1.contains("Doctrine T1")
+    assert DOCTRINE_T2.contains("Doctrine T2")
+    assert DOCTRINE_T3.contains("Doctrine T3")
+}
+
+test "fold fast path skips below threshold and preserves first user pin" {
+    let msgs: Vec<FoldMessage> = [
+        text_msg("u1", .User, "ROOT OBJECTIVE: keep me"),
+        text_msg("a1", .Assistant, "working on it"),
+    ]
+    let out = process_turn(msgs.view_of(), FoldState.default(), FoldConfig.default(), 10_000u64)
+    assert out.nudge.fast_path_skipped
+    assert !out.nudge.should_inject
+    assert !out.doctrine_active
+    assert out.state.ref_by_raw.get_view_str("u1") == .Some("m00001")
+    assert out.state.ref_by_raw.get_view_str("a1") == .Some("m00002")
+
+    let full_msgs: Vec<FoldMessage> = [text_msg("u1", .User, "ROOT OBJECTIVE: keep me")]
+    let i: u64 = 1u64
+    while i <= 10u64 {
+        let s = ""
+        std.text.push_u64(mut s, i)
+        let role = if i % 2u64 == 1u64 { FoldRole.Assistant } else { FoldRole.User }
+        full_msgs.push(text_msg("m${s}", role, "turn content ${s}"))
+        i += 1u64
+    }
+    let cfg = FoldConfig.default()
+    cfg.preserve_recent_messages = 2u64
+    let t1 = process_turn(full_msgs.view_of(), FoldState.default(), cfg, 100_000u64)
+    let spec: Vec<FoldRangeSpec> = [
+        FoldRangeSpec {
+            start_ref: "m00001"
+            end_ref: "m00006"
+            summary: "Early exploration completed."
+            topic: .Some("exploration")
+        }
+    ]
+    let applied = apply_fold(full_msgs.view_of(), t1.state, spec.view_of(), cfg, 1000i64)
+    assert applied.blocks_created == 1u64
+
+    let t2 = process_turn(full_msgs.view_of(), applied.state, cfg, 90_000u64)
+    assert t2.messages[0u64].id == "u1"
+    assert t2.messages[0u64].text == "ROOT OBJECTIVE: keep me"
+    let found_block = false
+    for m in t2.messages {
+        if m.text.contains("[Folded Context Block b1 | Tier 1") {
+            found_block = true
+        }
+    }
+    assert found_block
+}
+
+test "fold protects tool call/result pairs and supports T1->T2->T3 + SQLite roundtrip" {
+    provide { std.sys.Host } {
+        let pair_msgs: Vec<FoldMessage> = [
+            text_msg("u1", .User, "start"),
+            tool_call_msg("tc1", "call_1", "read_file", "reading a.rs"),
+            tool_result_msg("tr1", "call_1", "read_file", "contents of a.rs"),
+            text_msg("a2", .Assistant, "done"),
+            text_msg("u2", .User, "next"),
+        ]
+        let pcfg = FoldConfig.default()
+        pcfg.preserve_recent_messages = 3u64
+        let pt1 = process_turn(pair_msgs.view_of(), FoldState.default(), pcfg, 120_000u64)
+        let bad_spec: Vec<FoldRangeSpec> = [
+            FoldRangeSpec { start_ref: "m00002", end_ref: "m00002", summary: "Split", topic: .None }
+        ]
+        let p_res = apply_fold(pair_msgs.view_of(), pt1.state, bad_spec.view_of(), pcfg, 100i64)
+        assert p_res.blocks_created == 0u64
+        assert !p_res.errors.is_empty()
+
+        let msgs: Vec<FoldMessage> = [text_msg("u0", .User, "root task")]
+        let i: u64 = 1u64
+        while i <= 24u64 {
+            let s = ""
+            std.text.push_u64(mut s, i)
+            msgs.push(text_msg("msg_${s}", .Assistant, "src/lib.rs:${s} fixed issue ${s} because invariant"))
+            i += 1u64
+        }
+        let cfg = FoldConfig.default()
+        cfg.preserve_recent_messages = 2u64
+        cfg.promotion_threshold = 1u64
+        cfg.tier2_trigger_blocks = 2u64
+        cfg.tier3_trigger_blocks = 2u64
+
+        let turn = process_turn(msgs.view_of(), FoldState.default(), cfg, 120_000u64)
+        let r1_specs: Vec<FoldRangeSpec> = [
+            FoldRangeSpec { start_ref: "m00002", end_ref: "m00005", summary: "T1 A", topic: .Some("part_a") },
+            FoldRangeSpec { start_ref: "m00006", end_ref: "m00009", summary: "T1 B", topic: .Some("part_b") },
+            FoldRangeSpec { start_ref: "m00010", end_ref: "m00013", summary: "T1 C", topic: .Some("part_c") },
+            FoldRangeSpec { start_ref: "m00014", end_ref: "m00017", summary: "T1 D", topic: .Some("part_d") },
+        ]
+        let r1 = apply_fold(msgs.view_of(), turn.state, r1_specs.view_of(), cfg, 1000i64)
+        assert r1.blocks_created == 4u64
+
+        let r2_specs: Vec<FoldRangeSpec> = [
+            FoldRangeSpec { start_ref: "b1", end_ref: "b2", summary: "T2 M1", topic: .Some("m1") },
+            FoldRangeSpec { start_ref: "b3", end_ref: "b4", summary: "T2 M2", topic: .Some("m2") },
+        ]
+        let r2 = apply_fold(msgs.view_of(), r1.state, r2_specs.view_of(), cfg, 1001i64)
+        assert r2.blocks_created == 2u64
+
+        let r3_specs: Vec<FoldRangeSpec> = [
+            FoldRangeSpec { start_ref: "b5", end_ref: "b6", summary: "T3 session", topic: .Some("session") },
+        ]
+        let r3 = apply_fold(msgs.view_of(), r2.state, r3_specs.view_of(), cfg, 1002i64)
+        assert r3.blocks_created == 1u64
+
+        let found_b7 = false
+        for b in r3.state.blocks {
+            if b.block_id == "b7" {
+                found_b7 = true
+                assert b.tier == 3u8
+                assert b.active
+                assert b.effective_message_ids.len() == 16u64
+            }
+        }
+        assert found_b7
+
+        let hits = search_blocks(r3.state, "milestone")
+        assert hits.is_empty()
+        let hits2 = search_blocks(r3.state, "session")
+        assert hits2.len() == 1u64
+
+        let db = kite_ctx.store.open_memory_ctx_db()?
+        defer bsqlite.Database.close(move db)
+        save_fold_state(mut db, "sess-1", .None, r3.state)?
+        let loaded = load_fold_state(mut db, "sess-1")?
+        assert loaded is .Some(_)
+        if loaded is .Some(ls) {
+            assert ls.blocks.len() == r3.state.blocks.len()
+        }
+        let missing = load_fold_state(mut db, "missing")?
+        assert missing is .None
+
+        // Restore inline + fork adoption
+        let st_copy = r3.state.clone()
+        let restored = restore_block_inline(mut st_copy, "b7")?
+        assert restored.restored_inline
+        assert !restored.active
+
+        let fork_msgs: Vec<FoldMessage> = [
+            text_msg("u0", .User, "root"),
+            text_msg("a1", .Assistant, "step 1"),
+            text_msg("a2", .Assistant, "step 2"),
+            text_msg("a3", .Assistant, "step 3"),
+            text_msg("a4", .Assistant, "step 4"),
+            text_msg("u1", .User, "recent"),
+        ]
+        let fcfg = FoldConfig.default()
+        fcfg.preserve_recent_messages = 1u64
+        let ft1 = process_turn(fork_msgs.view_of(), FoldState.default(), fcfg, 100_000u64)
+        let fspecs: Vec<FoldRangeSpec> = [
+            FoldRangeSpec { start_ref: "m00002", end_ref: "m00003", summary: "early", topic: .None },
+            FoldRangeSpec { start_ref: "m00004", end_ref: "m00005", summary: "later", topic: .None },
+        ]
+        let fa = apply_fold(fork_msgs.view_of(), ft1.state, fspecs.view_of(), fcfg, 500i64)
+        let child_msgs: Vec<FoldMessage> = [
+            fork_msgs[0u64].clone(),
+            fork_msgs[1u64].clone(),
+            fork_msgs[2u64].clone(),
+            fork_msgs[5u64].clone(),
+        ]
+        let plan = plan_fork_adoption(fa.state, child_msgs.view_of())
+        assert plan.adopted_block_ids.len() == 1u64
+        assert plan.adopted_block_ids[0u64] == "b1"
+        assert plan.skipped_block_ids.len() == 1u64
+        assert plan.skipped_block_ids[0u64] == "b2"
+
+        let child_state = FoldState.default()
+        apply_fork_adoption(fa.state, mut child_state, plan)
+        assert child_state.blocks.len() == 1u64
+        assert child_state.blocks[0u64].block_id == "b1"
+    }
+}
+
+test "economy_config precedence, CRUD, validation, and repo_activity" {
+    provide { std.sys.Host } {
+        let db = kite_ctx.store.open_memory_ctx_db()?
+        defer bsqlite.Database.close(move db)
+
+        let defaults = config_resolve(mut db, .Some("repo-a"), .None)?
+        assert defaults.enabled
+        assert !defaults.shadow
+        assert defaults.loop_guard == .On
+        assert defaults.loop_guard_level == .Default
+        assert defaults.verbosity_level == 2u8
+        assert defaults.image_rescale_max_dim == 1280u32
+
+        let _ = config_set_key(mut db, .Global, "loop_guard_level", "conservative")?
+        let _ = config_set_key(mut db, .Global, "tool_prune", "propose")?
+        let _ = config_set_key(mut db, .Repo { key: "repo-a" }, "loop_guard_level", "aggressive")?
+        let _ = config_set_key(mut db, .Repo { key: "repo-a" }, "tool_prune_quiet_minutes", "15")?
+
+        let repo_a = config_resolve(mut db, .Some("repo-a"), .None)?
+        assert repo_a.loop_guard_level == .Aggressive
+        assert repo_a.tool_prune == .Propose
+        assert repo_a.tool_prune_quiet_minutes == 15u64
+
+        let repo_b = config_resolve(mut db, .Some("repo-b"), .None)?
+        assert repo_b.loop_guard_level == .Conservative
+        assert repo_b.tool_prune_quiet_minutes == 60u64
+
+        let env = Map.new<str, str>()
+        env.insert("KITE_CTX_ECONOMY_DISABLE", "1")
+        env.insert("KITE_CTX_SHADOW", "true")
+        env.insert("KITE_CTX_FOLD", "off")
+        env.insert("KITE_CTX_VERBOSITY", "3")
+        env.insert("KITE_CTX_IMAGE_MAX_DIM", "768")
+        let with_env = config_resolve(mut db, .Some("repo-a"), .Some(move env))?
+        assert !with_env.enabled
+        assert with_env.shadow
+        assert with_env.fold_mode == .Off
+        assert with_env.verbosity_level == 3u8
+        assert with_env.image_rescale_max_dim == 768u32
+
+        let listed = config_list_keys(mut db, .Repo { key: "repo-a" })?
+        assert listed.len() == 2u64
+        assert config_unset_key(mut db, .Repo { key: "repo-a" }, "tool_prune_quiet_minutes")?
+        assert !config_unset_key(mut db, .Repo { key: "repo-a" }, "tool_prune_quiet_minutes")?
+        assert config_get_raw(mut db, .Repo { key: "repo-a" }, "tool_prune_quiet_minutes")? is .None
+
+        // Monotonic repo_activity
+        assert last_repo_activity(mut db, "kite", "kite-dispatch")? is .None
+        record_repo_activity(mut db, "kite", "kite-dispatch", 1_000i64)?
+        record_repo_activity(mut db, "kite", "kite-dispatch", 900i64)?
+        assert last_repo_activity(mut db, "kite", "kite-dispatch")? == .Some(1_000i64)
+        record_repo_activity(mut db, "kite", "kite-dispatch", 1_500i64)?
+        assert last_repo_activity(mut db, "kite", "kite-dispatch")? == .Some(1_500i64)
+
+        // Git remote canonicalization
+        let c1 = canonicalize_git_remote("https://github.com/KiteOrg/KiteApp.git")
+        let c2 = canonicalize_git_remote("git@github.com:kiteorg/kiteapp")
+        assert c1 == c2
+    }
+}
+
+test "kv_aligner_store volatile scan, net cost, and batch window planners" {
+    provide { std.sys.Host } {
+        let prompt = "You are Kite. Session 550e8400-e29b-41d4-a716-446655440000 started at 2026-11-18T01:30:00Z."
+        let findings = scan_volatile_tokens(prompt)
+        assert findings.len() == 2u64
+        assert findings[0u64].category == .Uuid
+        assert findings[1u64].category == .IsoTimestamp
+
+        let warm = evaluate_net_cost("anthropic", 500u64, 20_000u64, 3u64, 10.0)
+        assert !warm.allow_mutation
+        let expired = evaluate_net_cost("anthropic", 500u64, 20_000u64, 3u64, 400.0)
+        assert expired.allow_mutation
+        assert expired.p_alive == 0.0
+
+        let db = kite_ctx.store.open_memory_ctx_db()?
+        defer bsqlite.Database.close(move db)
+
+        let turn1: Vec<str> = ["sys", "u1", "a1"]
+        let p1 = plan_live_zone(mut db, "s-1", "anthropic", turn1.view_of())?
+        assert p1.frozen_message_count == 0u64
+        assert !p1.prefix_hit
+
+        let turn2: Vec<str> = ["sys", "u1", "a1", "u2"]
+        let p2 = plan_live_zone(mut db, "s-1", "anthropic", turn2.view_of())?
+        assert p2.frozen_message_count == 3u64
+        assert p2.live_start_index == 3u64
+        assert p2.prefix_hit
+
+        let hashes: Vec<str> = []
+        let hi: u64 = 0u64
+        while hi < 22u64 {
+            let s = ""
+            std.text.push_u64(mut s, hi)
+            hashes.push(kite_ctx.core.sha256_hex("item-${s}"))
+            hi += 1u64
+        }
+        let h15 = hashes[0u64..15u64]
+        let t15 = plan_thread_window(mut db, "t-1", "anthropic", h15, 14u64, 6u64)?
+        assert t15.live_start_index == 0u64
+        assert !t15.prefix_hit
+
+        let h16 = hashes[0u64..16u64]
+        let t16 = plan_thread_window(mut db, "t-1", "anthropic", h16, 14u64, 6u64)?
+        assert t16.live_start_index == 0u64
+        assert t16.prefix_hit
+
+        let h20 = hashes[0u64..20u64]
+        let t20 = plan_thread_window(mut db, "t-1", "anthropic", h20, 14u64, 6u64)?
+        assert t20.live_start_index == 6u64
+        assert !t20.prefix_hit
+
+        let h21 = hashes[0u64..21u64]
+        let t21 = plan_thread_window(mut db, "t-1", "anthropic", h21, 14u64, 6u64)?
+        assert t21.live_start_index == 6u64
+        assert t21.prefix_hit
+
+        assert kv_prefix_hits(mut db, "thread:t-1")? == 2i64
+    }
+}
+
+priv fn seed_legacy_db(legacy: str, scratch: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ldb = kite_ctx.store.open_disk_ctx_db(legacy, scratch)?
+    defer bsqlite.Database.close(move ldb)
+    let _ = ldb.exec("INSERT INTO pm_observations (sync_id, project_key, obs_type, title, content, created_at, updated_at) VALUES ('obs1', 'kite', 'decision', 'Split', 'Testing store split', 100, 100)")?
+    let _ = ldb.exec("INSERT INTO ccr_entries (hash, original_text, compressed_preview, strategy, tool_name, original_tokens, compressed_tokens, created_at, last_accessed_at, expires_at) VALUES ('h1', 'raw', 'prev', 's', 't', 10, 5, 100, 100, 9999999999)")?
+}
+
+test "store_split table sets and atomic legacy split migration" {
+    provide { std.sys.Host } {
+        assert pm_tables().len() == 9u64
+        assert hot_tables().len() == 28u64
+        assert is_pm_table("pm_observations")
+        assert !is_pm_table("ccr_entries")
+        assert is_hot_table("fold_sessions")
+        assert is_hot_table("ctx_economy_config")
+        assert !is_hot_table("pm_sessions")
+
+        let td = std.r#test.TempDir.with_prefix("kite-split-")?
+        defer std.r#test.TempDir.close(move td)?
+        let legacy = td.join("store.db")?
+        let ctx_p = td.join("ctx.db")?
+        let mem_p = td.join("memory.db")?
+        let scratch = td.join("scratch")?
+        std.sys.Fs.make_dir_all(scratch)?
+
+        seed_legacy_db(legacy, scratch)?
+
+        let dry = split_legacy_store(legacy, ctx_p, mem_p, scratch, SplitOptions { dry_run: true, read_records_retention_days: 7u64, tool_cache_retention_days: 14u64 })?
+        assert dry.dry_run
+        assert !dry.performed
+        assert dry.pm_table_counts.get_view_str("pm_observations") == .Some(1u64)
+        assert dry.hot_table_counts.get_view_str("ccr_entries") == .Some(1u64)
+
+        let rep = split_legacy_store(legacy, ctx_p, mem_p, scratch, SplitOptions.default())?
+        assert rep.performed
+        assert !rep.dry_run
+        assert rep.quick_check_ctx == "ok"
+        assert rep.quick_check_memory == "ok"
+        assert rep.pm_table_counts.get_view_str("pm_observations") == .Some(1u64)
+        assert rep.hot_table_counts.get_view_str("ccr_entries") == .Some(1u64)
+
+        let mdb = bsqlite.Database.open_rw(mem_p)?
+        defer bsqlite.Database.close(move mdb)
+        assert count_rows(mut mdb, "pm_observations")? == 1u64
+
+        let cdb = bsqlite.Database.open_rw(ctx_p)?
+        defer bsqlite.Database.close(move cdb)
+        assert count_rows(mut cdb, "ccr_entries")? == 1u64
+    }
+}

@@ -1,0 +1,351 @@
+namespace kite_ctx.protocol.trace
+
+// Grok CLI JSON-RPC `session/update` JSONL and optional `usage.json` trace reader (pure).
+
+/// Parse a Grok `.jsonl` session log text into a SessionTrace.
+pub fn parse_grok_session_text(session_id: str, text: str) -> SessionTrace {
+    parse_grok_session_text_with_usage(session_id, text, .None)
+}
+
+/// Parse a Grok `.jsonl` session log text with an optional sibling `usage.json` string.
+pub fn parse_grok_session_text_with_usage(
+    session_id: str,
+    text: str,
+    usage_json: Option<str>,
+) -> SessionTrace {
+    let trace = SessionTrace.empty(.Grok, session_id)
+    let pending_by_call_id: Map<str, u64> = Map.new()
+    let seen_prompt_indices: Set<u64> = Set.new()
+    let in_unindexed_prompt = false
+    let current_cwd: Option<str> = .None
+
+    let at: u64 = 0u64
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line: view str = text[start..end]
+        let .Some(val) = parse_json_object_line(line) else {
+            continue
+        }
+
+        let params = get_value_or(val, "params", val)
+        let sid: Option<str> = match get_non_empty_str(params, "sessionId") {
+            .Some(s) => .Some(s)
+            .None => match get_non_empty_str(val, "sessionId") {
+                .Some(s) => .Some(s)
+                .None => get_non_empty_str(val, "session_id")
+            }
+        }
+        if sid is .Some(s) {
+            trace.session_id = s
+        }
+
+        let cwd_opt: Option<str> = match get_str_view(params, "cwd") {
+            .Some(c) => .Some(c.to_owned())
+            .None => match get_str_view(val, "cwd") {
+                .Some(c) => .Some(c.to_owned())
+                .None => .None
+            }
+        }
+        if cwd_opt is .Some(c) {
+            record_cwd(mut trace, mut current_cwd, c)
+        }
+
+        let update = if params.get_view("update") is .Some(u) {
+            u.to_owned()
+        } else {
+            get_value_or(val, "update", params)
+        }
+        let update_kind = match get_str_view(update, "sessionUpdate") {
+            .Some(s) => std.text.ascii_lower_str(s.to_owned())
+            .None => match get_str_view(update, "type") {
+                .Some(s) => std.text.ascii_lower_str(s.to_owned())
+                .None => ""
+            }
+        }
+
+        if update_kind == "user_message_chunk" {
+            let prompt_idx: Option<u64> = if val.get_view("_meta") is .Some(m) {
+                match m.get_view("promptIndex") {
+                    .Some(v) => v.as_u64()
+                    .None => .None
+                }
+            } else if params.get_view("_meta") is .Some(m) {
+                match m.get_view("promptIndex") {
+                    .Some(v) => v.as_u64()
+                    .None => .None
+                }
+            } else if update.get_view("_meta") is .Some(m) {
+                match m.get_view("promptIndex") {
+                    .Some(v) => v.as_u64()
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            if prompt_idx is .Some(idx) {
+                if seen_prompt_indices.insert(idx) {
+                    trace.prompts = sat_add_u64(trace.prompts, 1u64)
+                }
+                in_unindexed_prompt = false
+            } else if !in_unindexed_prompt {
+                trace.prompts = sat_add_u64(trace.prompts, 1u64)
+                in_unindexed_prompt = true
+            }
+            continue
+        }
+
+        if update_kind == "tool_call" {
+            in_unindexed_prompt = false
+            let name = match get_non_empty_str(update, "title") {
+                .Some(s) => s
+                .None => match get_non_empty_str(update, "name") {
+                    .Some(s) => s
+                    .None => get_non_empty_str(update, "kind") ?? ""
+                }
+            }
+            if name.is_empty() {
+                continue
+            }
+            let input = if update.get_view("rawInput") is .Some(a) {
+                a.to_owned()
+            } else if update.get_view("input") is .Some(a) {
+                a.to_owned()
+            } else {
+                get_value_or_null(update, "arguments")
+            }
+            let call = NormalizedToolCall {
+                name: name.clone()
+                canonical_kind: canonicalize_tool_name(name)
+                args_summary: summarize_args(input, 240u64)
+                command: extract_command_from_args(input)
+                file_paths: extract_file_paths_from_args(input)
+                output_text: .None
+                exit_code: .None
+                is_error: false
+                cwd: current_cwd.clone()
+            }
+            let idx = trace.tool_calls.len()
+            trace.tool_calls.push(move call)
+            if get_str_view(update, "toolCallId") is .Some(cid) {
+                pending_by_call_id.insert(cid.to_owned(), idx)
+            }
+            continue
+        }
+
+        if update_kind == "tool_call_update" {
+            in_unindexed_prompt = false
+            let .Some(cid) = get_str_view(update, "toolCallId") else {
+                continue
+            }
+            let .Some(idx_view) = pending_by_call_id.get_view_str(cid) else {
+                continue
+            }
+            let idx = idx_view
+            if idx >= trace.tool_calls.len() {
+                continue
+            }
+
+            let raw_out = if update.get_view("rawOutput") is .Some(o) {
+                o.to_owned()
+            } else {
+                get_value_or_null(update, "output")
+            }
+            let decoded_output: Option<str> = match decode_grok_output(raw_out) {
+                .Some(s) => .Some(s)
+                .None => match update.get_view("content") {
+                    .Some(c) => decode_grok_content(c)
+                    .None => .None
+                }
+            }
+            let output_for_prompt_text: Option<str> = match get_str_view(raw_out, "output_for_prompt") {
+                .Some(s) => .Some(s.to_owned())
+                .None => .None
+            }
+
+            let explicit_exit: Option<i64> = match raw_out.get_view("exitCode") {
+                .Some(v) => v.as_i64()
+                .None => match raw_out.get_view("exit_code") {
+                    .Some(v) => v.as_i64()
+                    .None => .None
+                }
+            }
+            let exit_code: Option<i64> = match explicit_exit {
+                .Some(c) => .Some(c)
+                .None => match output_for_prompt_text {
+                    .Some(t) => match extract_exit_code_from_text(t) {
+                        .Some(c) => .Some(c)
+                        .None => match decoded_output {
+                            .Some(dt) => extract_exit_code_from_text(dt)
+                            .None => .None
+                        }
+                    }
+                    .None => match decoded_output {
+                        .Some(dt) => extract_exit_code_from_text(dt)
+                        .None => .None
+                    }
+                }
+            }
+
+            let status_err = match get_str_view(update, "status") {
+                .Some(s) => {
+                    let sl = std.text.ascii_lower_str(s.to_owned())
+                    sl == "failed" || sl == "error"
+                }
+                .None => false
+            }
+            let nonzero = match exit_code {
+                .Some(c) => c != 0i64
+                .None => false
+            }
+
+            trace.tool_calls[idx].output_text = match decoded_output {
+                .Some(s) => .Some(s)
+                .None => output_for_prompt_text
+            }
+            trace.tool_calls[idx].exit_code = exit_code
+            trace.tool_calls[idx].is_error = status_err || nonzero
+            continue
+        }
+
+        in_unindexed_prompt = false
+    }
+
+    if usage_json is .Some(raw) {
+        if parse_grok_usage_json(raw) is .Some(usage) {
+            if trace.model is .None {
+                trace.model = usage.model.clone()
+            }
+            trace.usage = .Some(move usage)
+        }
+    }
+
+    trace
+}
+
+/// Parse a Grok sibling `usage.json` document into a TokenUsageBreakdown.
+pub fn parse_grok_usage_json(raw: str) -> Option<TokenUsageBreakdown> {
+    let val = std.json.Value.parse(raw) catch {
+        std.json.Bad => return .None
+    }
+    if !val.is_object() {
+        return .None
+    }
+
+    let total_input = match val.get_view("inputTokens") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => match val.get_view("input_tokens") {
+            .Some(v) => v.as_u64() ?? 0u64
+            .None => 0u64
+        }
+    }
+    let cached_read = match val.get_view("cachedReadTokens") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => match val.get_view("cache_read_input_tokens") {
+            .Some(v) => v.as_u64() ?? 0u64
+            .None => match val.get_view("cache_read_tokens") {
+                .Some(v) => v.as_u64() ?? 0u64
+                .None => 0u64
+            }
+        }
+    }
+    let output_tokens = match val.get_view("outputTokens") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => match val.get_view("output_tokens") {
+            .Some(v) => v.as_u64() ?? 0u64
+            .None => 0u64
+        }
+    }
+    let requests = match val.get_view("requests") {
+        .Some(v) => v.as_u64() ?? 1u64
+        .None => 1u64
+    }
+    let model = get_non_empty_str(val, "model")
+    let fresh_input = sat_sub_u64(total_input, cached_read)
+
+    .Some(TokenUsageBreakdown {
+        input_tokens: fresh_input
+        cache_read_input_tokens: cached_read
+        cache_creation_5m_input_tokens: 0u64
+        cache_creation_1h_input_tokens: 0u64
+        output_tokens
+        requests
+        model
+    })
+}
+
+fn decode_grok_output(raw_out: std.json.Value) -> Option<str> {
+    if raw_out.as_str_view() is .Some(s) {
+        return .Some(s.to_owned())
+    }
+    if raw_out.is_array() {
+        return decode_byte_array(raw_out)
+    }
+    if raw_out.is_object() {
+        let keys: Vec<str> = ["output", "stdout", "stderr", "text"]
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            if raw_out.get_view(keys[ki]) is .Some(v) {
+                if v.as_str_view() is .Some(s) {
+                    return .Some(s.to_owned())
+                }
+                if v.is_array() {
+                    if decode_byte_array(v) is .Some(decoded) {
+                        return .Some(decoded)
+                    }
+                }
+            }
+            ki += 1u64
+        }
+    }
+    .None
+}
+
+fn decode_grok_content(val: std.json.Value) -> Option<str> {
+    if val.as_str_view() is .Some(s) {
+        return .Some(s.to_owned())
+    }
+    if val.is_array() {
+        let parts: Vec<str> = Vec.new()
+        let i: u64 = 0u64
+        while i < val.len() {
+            if val.at_view(i) is .Some(item) {
+                let text_opt = match item.get_view("content") {
+                    .Some(c) => get_str_view(c, "text")
+                    .None => get_str_view(item, "text")
+                }
+                if text_opt is .Some(t) {
+                    parts.push(t.to_owned())
+                }
+            }
+            i += 1u64
+        }
+        if !parts.is_empty() {
+            return .Some(std.text.join(parts, "\n"))
+        }
+    }
+    .None
+}
+
+fn decode_byte_array(arr: std.json.Value) -> Option<str> {
+    let n = arr.len()
+    if n == 0u64 {
+        return .Some("")
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(item) = arr.at_view(i) else {
+            return .None
+        }
+        let .Some(b) = item.as_u64() else {
+            return .None
+        }
+        if b > 255u64 {
+            return .None
+        }
+        out.push_byte(b.to_u8())
+        i += 1u64
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}

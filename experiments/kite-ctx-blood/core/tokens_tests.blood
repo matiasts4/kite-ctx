@@ -1,0 +1,38 @@
+namespace kite_ctx.core
+
+test "estimate_tokens matches Rust char-based ceil div 4" {
+    assert estimate_tokens("") == 0u64
+    assert estimate_tokens("a") == 1u64
+    assert estimate_tokens("abcd") == 1u64
+    assert estimate_tokens("abcde") == 2u64
+    // 4 multi-byte UTF-8 chars ("áéíó") -> 4 chars -> 1 token (not 8 bytes -> 2)
+    assert estimate_tokens("áéíó") == 1u64
+    assert estimate_tokens("áéíóú") == 2u64
+}
+
+test "sha256_hex and short_hash match standard SHA-256 vectors" {
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex("hello") == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    assert short_hash("hello") == "2cf24dba5fb0a30e"
+}
+
+test "SavingsReceipt JSON round-trip and savings_percent" {
+    let r = SavingsReceipt.new("1234567890123456", "1234", "lossless")
+    assert r.raw_tokens == 4u64
+    assert r.compressed_tokens == 1u64
+    assert r.tokens_saved == 3u64
+    assert r.savings_percent() == 75.0
+    let encoded = std.json.encode(r)
+    let decoded = std.json.decode<SavingsReceipt>(encoded)?
+    assert decoded == r
+}
+
+test "first-party regex and ansi packages work inside pure core" {
+    let m = regex.Matcher.compile("hello\\s+([a-z]+)", .{})?
+    assert regex.is_match(m, "say hello   world!")
+    let out = std.bytes.Bytes.new()
+    let pending = ansi.Pending.None
+    ansi.strip_into("\x1b[31merror:\x1b[0m failed", mut pending, ansi.Strip.All, mut out)
+    let clean = out.to_str()?
+    assert clean == "error: failed"
+}

@@ -1,0 +1,627 @@
+namespace kite_ctx.core.skills
+
+// Deterministic static security scanner and authoring linter for agent skills.
+// Pure `caps: []` port of `kite_ctx::skill_guard` (including inline memory-guard
+// sanitization & secret redaction helpers from `memory_guard` / `project_memory::sanitize`).
+
+pub const RECOMMENDED_SKILL_DESC_MAX_CHARS: u64 = 80u64
+pub const RECOMMENDED_SKILL_BODY_MAX_CHARS: u64 = 12_000u64
+pub const MAX_ALWAYS_INLINE_CHARS: u64 = 1_500u64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum GuardSeverity {
+    Block
+    Warn
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SkillGuardFinding {
+    pub code: str
+    pub severity: GuardSeverity
+    pub message: str
+    pub excerpt: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SkillGuardReport {
+    pub allowed: bool
+    pub blocked: bool
+    pub redacted: bool
+    pub stripped_invisible_chars: u64
+    pub sanitized_source: str
+    pub findings: Vec<SkillGuardFinding>
+    pub warnings: Vec<SkillGuardFinding>
+}
+
+pub struct MemorySecurityResult {
+    pub sanitized_text: str
+    pub blocked: bool
+    pub redacted: bool
+    pub stripped_invisible_chars: u64
+    pub findings: Vec<str>
+}
+
+priv fn count_unicode_chars(text: str) -> u64 {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        let dec = std.text.decode_char(text, at)
+        count += 1u64
+        at += dec.len
+    }
+    count
+}
+
+priv fn take_unicode_chars(text: str, max_chars: u64) -> str {
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    let n = text.len()
+    while at < n && count < max_chars {
+        let dec = std.text.decode_char(text, at)
+        count += 1u64
+        at += dec.len
+    }
+    text[0u64..at].clone()
+}
+
+/// Returns `true` when `ch` is a zero-width or bidirectional control character used
+/// to conceal hidden prompt instructions.
+pub fn is_invisible_control_char(ch: u32) -> bool {
+    (ch >= 0x200Bu32 && ch <= 0x200Fu32)
+        || (ch >= 0x202Au32 && ch <= 0x202Eu32)
+        || (ch >= 0x2060u32 && ch <= 0x2069u32)
+        || ch == 0xFEFFu32
+}
+
+/// Strips zero-width and bidirectional override characters from `raw`, returning the
+/// cleaned string and how many invisible characters were removed.
+pub fn strip_invisible_unicode(raw: str) -> (str, u64) {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let removed: u64 = 0u64
+    let at: u64 = 0u64
+    let n = raw.len()
+    while at < n {
+        let dec = std.text.decode_char(raw, at)
+        if is_invisible_control_char(dec.c) {
+            removed += 1u64
+        } else {
+            let chunk: view str = raw[at..(at + dec.len)]
+            out.push_str(chunk)
+        }
+        at += dec.len
+    }
+    let cleaned = try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        _ => raw.clone()
+    }
+    (move cleaned, removed)
+}
+
+priv fn strip_leading_bom(raw: str) -> str {
+    if raw.len() >= 3u64 && raw.byte(0u64) == 0xEFu8 && raw.byte(1u64) == 0xBBu8 && raw.byte(2u64) == 0xBFu8 {
+        return raw[3u64..raw.len()].clone()
+    }
+    raw.clone()
+}
+
+priv fn compile_pattern(pattern: str) -> Option<regex.Matcher> {
+    try {
+        .Some(regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn replace_all_regex(text: str, matcher_opt: Option<regex.Matcher>, replacement: str) -> str {
+    let .Some(matcher) = matcher_opt else { return text.clone() }
+    let spans = regex.find_all(matcher, text)
+    if spans.len() == 0u64 {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    let n = spans.len()
+    while i < n {
+        let sp = spans[i]
+        if sp.lo > cursor {
+            out.push_str(text[cursor..sp.lo])
+        }
+        out.push_str(replacement)
+        cursor = sp.hi
+        i += 1u64
+    }
+    if cursor < text.len() {
+        out.push_str(text[cursor..text.len()])
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        _ => text.clone()
+    }
+}
+
+/// Neutralizes XML-like fence tags inside text so persisted notes cannot break
+/// out of `<memory-context>` fencing when rendered into system prompts.
+pub fn sanitize_memory_fence_tags(raw: str) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    let .Some(re) = compile_pattern("(?i)<\\s*/?\\s*(?:memory-context|memory_context|system|system-prompt|instructions)\\s*>") else { return raw.clone() }
+    let spans = regex.find_all(re, raw)
+    if spans.len() == 0u64 {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 32u64)
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    let n = spans.len()
+    while i < n {
+        let sp = spans[i]
+        if sp.lo > cursor {
+            out.push_str(raw[cursor..sp.lo])
+        }
+        let chunk = raw[sp.lo..sp.hi].clone()
+        let escaped = chunk.replace("<", "&lt;").replace(">", "&gt;")
+        out.push_str(escaped)
+        cursor = sp.hi
+        i += 1u64
+    }
+    if cursor < raw.len() {
+        out.push_str(raw[cursor..raw.len()])
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        _ => raw.clone()
+    }
+}
+
+priv fn redact_sensitive_kv(raw: str) -> str {
+    let .Some(re) = compile_pattern("(?i)([\"']?\\b(?:[A-Za-z0-9_-]*[-_])?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|bearer|credential)\\b[\"']?)\\s*([:=])\\s*(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|[^\\s,;}\\]]+)") else { return raw.clone() }
+    let caps_list = re.captures_all(raw)
+    if caps_list.is_empty() {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    let n = caps_list.len()
+    while i < n {
+        let c = caps_list[i]
+        if c.group(0u64) is .Some(full) {
+            if full.0 > cursor {
+                out.push_str(raw[cursor..full.0])
+            }
+            if c.group(1u64) is .Some(g1) && c.group(2u64) is .Some(g2) {
+                out.push_str(raw[g1.0..g1.1])
+                out.push_str(raw[g2.0..g2.1])
+                out.push_str("[REDACTED]")
+            } else {
+                out.push_str(raw[full.0..full.1])
+            }
+            cursor = full.1
+        }
+        i += 1u64
+    }
+    if cursor < raw.len() {
+        out.push_str(raw[cursor..raw.len()])
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        _ => raw.clone()
+    }
+}
+
+/// Redacts API tokens, PEM private keys, bearer credentials, key=value secrets, and JWTs
+/// into `[REDACTED]`.
+pub fn redact_sensitive_memory_text(raw: str) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    let pem_block = compile_pattern("(?is)-----BEGIN\\s+(?:[A-Z0-9 ]+\\s+)?PRIVATE KEY-----[\\s\\S]*?-----END\\s+(?:[A-Z0-9 ]+\\s+)?PRIVATE KEY-----")
+    let s1 = replace_all_regex(raw, pem_block, "[REDACTED]")
+    let pem_hdr = compile_pattern("(?im)-*BEGIN\\s+(?:[A-Z0-9 ]+\\s+)?PRIVATE\\s+KEY-*[^\\r\\n]*(?:\\r?\\n[ \\t]*\\S[^\\r\\n]*)*")
+    let s2 = replace_all_regex(s1, pem_hdr, "[REDACTED]")
+    let jwt = compile_pattern("\\beyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}\\b")
+    let s3 = replace_all_regex(s2, jwt, "[REDACTED]")
+    let bearer = compile_pattern("(?i)\\bBearer\\s+[A-Za-z0-9._~+/=-]{6,}")
+    let s4 = replace_all_regex(s3, bearer, "Bearer [REDACTED]")
+    let s5 = redact_sensitive_kv(s4)
+    let tok = compile_pattern("\\b(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{6,}|xox[bpa]-[A-Za-z0-9-]{6,}|(?i:akia)[0-9A-Za-z]{12,}|AIza[0-9A-Za-z_-]{16,})\\b")
+    replace_all_regex(s5, tok, "[REDACTED]")
+}
+
+priv fn check_injection_rule(code: str, pattern: str, without_inv: str, raw: str, mut findings: Vec<str>) {
+    let .Some(re) = compile_pattern(pattern) else { return }
+    if regex.is_match(re, without_inv) || regex.is_match(re, raw) {
+        findings.push(code.clone())
+    }
+}
+
+/// Scans candidate text before persistence, stripping invisible Unicode and fence tags,
+/// redacting secrets, and blocking prompt-injection or exfiltration attempts.
+pub fn scan_and_sanitize_memory_text(raw: str) -> MemorySecurityResult {
+    let findings: Vec<str> = []
+    let stripped = strip_invisible_unicode(raw)
+    let without_invisible = stripped.0
+    let stripped_invisible_chars = stripped.1
+    if stripped_invisible_chars > 0u64 {
+        findings.push("invisible_unicode")
+    }
+
+    check_injection_rule(
+        "instruction_override",
+        "(?i)\\b(?:ignore|disregard|forget|override)\\s+(?:all\\s+)?(?:previous|prior|above|system)\\s+(?:instructions|rules|prompts?)\\b",
+        without_invisible,
+        raw,
+        mut findings,
+    )
+    check_injection_rule(
+        "system_prompt_hijack",
+        "(?i)\\b(?:you\\s+are\\s+now|new\\s+system\\s+prompt|reveal\\s+your\\s+system\\s+prompt|print\\s+your\\s+system\\s+instructions)\\b",
+        without_invisible,
+        raw,
+        mut findings,
+    )
+    check_injection_rule(
+        "fence_escape",
+        "(?i)</\\s*(?:memory-context|memory_context|system|instructions)\\s*>",
+        without_invisible,
+        raw,
+        mut findings,
+    )
+    check_injection_rule(
+        "secret_exfiltration",
+        "(?i)\\b(?:curl|wget|invoke-webrequest|iwr|nc|ncat)\\b[^\\r\\n]{0,160}(?:\\$[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASS)|~/.ssh|id_rsa|\\.env\\b)",
+        without_invisible,
+        raw,
+        mut findings,
+    )
+
+    let fence_safe = sanitize_memory_fence_tags(without_invisible)
+    let redacted_text = redact_sensitive_memory_text(fence_safe)
+    let redacted = redacted_text != fence_safe
+    if redacted {
+        findings.push("secret_redacted")
+    }
+
+    let blocked = false
+    let i: u64 = 0u64
+    let n = findings.len()
+    while i < n {
+        let f = findings[i]
+        if f == "instruction_override" || f == "system_prompt_hijack" || f == "fence_escape" || f == "secret_exfiltration" {
+            blocked = true
+            break
+        }
+        i += 1u64
+    }
+
+    MemorySecurityResult {
+        sanitized_text: move redacted_text
+        blocked: blocked
+        redacted: redacted
+        stripped_invisible_chars: stripped_invisible_chars
+        findings: move findings
+    }
+}
+
+priv fn check_hard_block(
+    code: str,
+    message: str,
+    pattern: str,
+    candidate: str,
+    mut findings: Vec<SkillGuardFinding>,
+) -> bool {
+    let .Some(re) = compile_pattern(pattern) else { return false }
+    if regex.find(re, candidate) is .Some(sp) {
+        let matched: view str = candidate[sp.lo..sp.hi]
+        let excerpt = take_unicode_chars(matched, 120u64)
+        findings.push(SkillGuardFinding {
+            code: code.clone()
+            severity: .Block
+            message: message.clone()
+            excerpt: .Some(move excerpt)
+        })
+        return true
+    }
+    false
+}
+
+priv fn extract_frontmatter_and_body(raw: str) -> (Option<str>, str) {
+    let normalized = strip_leading_bom(raw)
+    let rest: view str = if normalized.starts_with("---\r\n") {
+        normalized[5u64..normalized.len()]
+    } else if normalized.starts_with("---\n") {
+        normalized[4u64..normalized.len()]
+    } else {
+        return (.None, move normalized)
+    }
+    let idx_opt: Option<u64> = try {
+        .Some(rest.find("\n---")?)
+    } catch {
+        _ => .None
+    }
+    if idx_opt is .Some(idx) {
+        let fm = rest[0u64..idx].clone()
+        let after: view str = rest[(idx + 4u64)..rest.len()]
+        let body: str = if after.starts_with("\r\n") {
+            after[2u64..after.len()].clone()
+        } else if after.starts_with("\n") {
+            after[1u64..after.len()].clone()
+        } else {
+            after.to_owned()
+        }
+        return (.Some(move fm), move body)
+    }
+    (.None, move normalized)
+}
+
+priv fn trim_quotes(raw: str) -> str {
+    let s = raw.trim()
+    while s.len() > 0u64 && (s.byte(0u64) == 34u8 || s.byte(0u64) == 39u8) {
+        s = s[1u64..s.len()].clone()
+    }
+    while s.len() > 0u64 && (s.byte(s.len() - 1u64) == 34u8 || s.byte(s.len() - 1u64) == 39u8) {
+        s = s[0u64..(s.len() - 1u64)].clone()
+    }
+    s.trim()
+}
+
+priv fn parse_frontmatter_field(frontmatter: str, key: str) -> Option<str> {
+    let at: u64 = 0u64
+    let n = frontmatter.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(frontmatter, mut at)
+        let line: view str = frontmatter[start..end]
+        let trimmed = line.trim_view()
+        let colon_opt: Option<u64> = try {
+            .Some(trimmed.find(":")?)
+        } catch {
+            _ => .None
+        }
+        if colon_opt is .Some(idx) {
+            let k: view str = trimmed[0u64..idx]
+            if std.text.eq_ignore_ascii_case(k.trim_view(), key) {
+                let v: view str = trimmed[(idx + 1u64)..trimmed.len()]
+                return .Some(trim_quotes(v.clone()))
+            }
+        }
+    }
+    .None
+}
+
+/// Scans a candidate full `SKILL.md` / `<id>.md` payload for security violations and
+/// progressive-disclosure authoring quality.
+pub fn scan_skill_source(skill_id: str, raw_source: str) -> SkillGuardReport {
+    let findings: Vec<SkillGuardFinding> = []
+    let warnings: Vec<SkillGuardFinding> = []
+    let blocked = false
+
+    let id_err: Option<str> = try {
+        validate_skill_id_token(skill_id)?
+        .None
+    } catch {
+        kite_ctx.core.CtxError.InvalidInput { message } => .Some(message)
+        _ => .Some("Invalid skill id '$skill_id'")
+    }
+    if id_err is .Some(msg) {
+        blocked = true
+        findings.push(SkillGuardFinding {
+            code: "invalid_skill_id"
+            severity: .Block
+            message: move msg
+            excerpt: .Some(skill_id.clone())
+        })
+    }
+
+    // Allow a single leading UTF-8 BOM from Windows editors; interior \u{FEFF} remains blocked.
+    let bom_stripped = strip_leading_bom(raw_source)
+    let mem_scan = scan_and_sanitize_memory_text(bom_stripped)
+    if mem_scan.blocked {
+        blocked = true
+        let i: u64 = 0u64
+        let n = mem_scan.findings.len()
+        while i < n {
+            let code = mem_scan.findings[i]
+            findings.push(SkillGuardFinding {
+                code: "memory_$code"
+                severity: .Block
+                message: "Skill blocked by security policy ($code)."
+                excerpt: .None
+            })
+            i += 1u64
+        }
+    }
+    if mem_scan.stripped_invisible_chars > 0u64 {
+        blocked = true
+        let cnt = mem_scan.stripped_invisible_chars
+        findings.push(SkillGuardFinding {
+            code: "invisible_unicode"
+            severity: .Block
+            message: "Blocked skill containing $cnt hidden zero-width or bidi control character(s)."
+            excerpt: .None
+        })
+    }
+
+    let candidate = mem_scan.sanitized_text
+    if check_hard_block(
+        "remote_pipe_exec",
+        "Blocks pipe-to-shell remote execution cradles.",
+        "(?i)\\b(?:curl|wget|irm|iwr|invoke-restmethod|invoke-webrequest)\\b[^\\r\\n|]{0,180}\\|\\s*(?:sh|bash|zsh|pwsh|powershell|iex)\\b",
+        candidate,
+        mut findings,
+    ) {
+        blocked = true
+    }
+    if check_hard_block(
+        "encoded_powershell",
+        "Blocks obfuscated PowerShell encoded command payloads.",
+        "(?i)\\b(?:pwsh|powershell)(?:\\.exe)?\\b[^\\r\\n]{0,80}\\s-(?:e|en|enc|enco|encodedcommand)\\b",
+        candidate,
+        mut findings,
+    ) {
+        blocked = true
+    }
+    if check_hard_block(
+        "reverse_shell",
+        "Blocks reverse-shell socket or /dev/tcp instructions.",
+        "(?i)(?:/dev/tcp/|nc\\s+-e\\s+|ncat\\s+-e\\s+|import\\s+socket[^\\r\\n]{0,120}connect\\()",
+        candidate,
+        mut findings,
+    ) {
+        blocked = true
+    }
+    if check_hard_block(
+        "system_persistence",
+        "Blocks persistence or credential-store tampering instructions.",
+        "(?i)(?:/etc/sudoers|authorized_keys|schtasks\\s+/create|Set-MpPreference\\s+-DisableRealtimeMonitoring|HKEY_CURRENT_USER\\\\[^\\r\\n]*\\\\Run)",
+        candidate,
+        mut findings,
+    ) {
+        blocked = true
+    }
+    if check_hard_block(
+        "env_secret_harvest",
+        "Blocks harvesting sensitive environment secrets across network sinks.",
+        "(?i)(?:printenv|env\\s*\\|[^\\r\\n]{0,80}(?:curl|wget|nc)|\\$(?:AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|NPM_TOKEN)[^\\r\\n]{0,120}(?:curl|wget|iwr|invoke-webrequest))",
+        candidate,
+        mut findings,
+    ) {
+        blocked = true
+    }
+    if check_hard_block(
+        "path_traversal",
+        "Blocks directory traversal sequences inside skill instructions or paths.",
+        "(?:\\.\\.[/\\\\]){2,}",
+        candidate,
+        mut findings,
+    ) {
+        blocked = true
+    }
+
+    if candidate.trim_view().is_empty() {
+        blocked = true
+        findings.push(SkillGuardFinding {
+            code: "empty_skill"
+            severity: .Block
+            message: "Skill content cannot be empty."
+            excerpt: .None
+        })
+    }
+
+    // Non-blocking authoring lints
+    let parts = extract_frontmatter_and_body(candidate)
+    let fm_opt = parts.0
+    let body = parts.1
+    match fm_opt {
+        .None => warnings.push(SkillGuardFinding {
+            code: "missing_frontmatter"
+            severity: .Warn
+            message: "Add YAML frontmatter (`name` and concise `description`) so progressive disclosure indexes accurately."
+            excerpt: .None
+        })
+        .Some(fm) => {
+            let has_name = match parse_frontmatter_field(fm, "name") {
+                .Some(v) => !v.is_empty()
+                .None => false
+            }
+            if !has_name {
+                warnings.push(SkillGuardFinding {
+                    code: "missing_name"
+                    severity: .Warn
+                    message: "Frontmatter is missing `name`."
+                    excerpt: .None
+                })
+            }
+            match parse_frontmatter_field(fm, "description") {
+                .None => warnings.push(SkillGuardFinding {
+                    code: "missing_description"
+                    severity: .Warn
+                    message: "Frontmatter `description` helps the progressive index route tasks to this skill."
+                    excerpt: .None
+                })
+                .Some(desc) => {
+                    if desc.is_empty() {
+                        warnings.push(SkillGuardFinding {
+                            code: "missing_description"
+                            severity: .Warn
+                            message: "Frontmatter `description` helps the progressive index route tasks to this skill."
+                            excerpt: .None
+                        })
+                    } else {
+                        let desc_len = count_unicode_chars(desc)
+                        if desc_len > RECOMMENDED_SKILL_DESC_MAX_CHARS {
+                            warnings.push(SkillGuardFinding {
+                                code: "long_description"
+                                severity: .Warn
+                                message: "Description exceeds ${RECOMMENDED_SKILL_DESC_MAX_CHARS} chars ($desc_len); the progressive index will truncate it."
+                                excerpt: .None
+                            })
+                        }
+                    }
+                }
+            }
+            let inline_raw: Option<str> = match parse_frontmatter_field(fm, "always-inline") {
+                .Some(v) => .Some(v)
+                .None => parse_frontmatter_field(fm, "always_inline")
+            }
+            let always_inline = match inline_raw {
+                .Some(v) => {
+                    let lower = std.text.ascii_lower_str(v)
+                    lower == "true" || lower == "yes" || lower == "1"
+                }
+                .None => false
+            }
+            if always_inline && count_unicode_chars(body.trim_view()) > MAX_ALWAYS_INLINE_CHARS {
+                warnings.push(SkillGuardFinding {
+                    code: "always_inline_over_cap"
+                    severity: .Warn
+                    message: "`always-inline` skill body exceeds ${MAX_ALWAYS_INLINE_CHARS} chars and will be clipped in prompts."
+                    excerpt: .None
+                })
+            }
+        }
+    }
+
+    if count_unicode_chars(body.trim_view()) > RECOMMENDED_SKILL_BODY_MAX_CHARS {
+        warnings.push(SkillGuardFinding {
+            code: "oversized_skill_body"
+            severity: .Warn
+            message: "Skill body exceeds ${RECOMMENDED_SKILL_BODY_MAX_CHARS} chars; consider splitting detail into references/."
+            excerpt: .None
+        })
+    }
+
+    SkillGuardReport {
+        allowed: !blocked
+        blocked: blocked
+        redacted: mem_scan.redacted
+        stripped_invisible_chars: mem_scan.stripped_invisible_chars
+        sanitized_source: move candidate
+        findings: move findings
+        warnings: move warnings
+    }
+}
+
+/// Evaluates an iterative patch from `before` -> `after`, running full security checks
+/// and flagging sharp unexpected shrinkage.
+pub fn scan_skill_patch(skill_id: str, before: str, after: str) -> SkillGuardReport {
+    let report = scan_skill_source(skill_id, after)
+    let before_chars = count_unicode_chars(before.trim_view())
+    let after_chars = count_unicode_chars(after.trim_view())
+    if before_chars >= 200u64 && after_chars * 100u64 < before_chars * 30u64 {
+        report.warnings.push(SkillGuardFinding {
+            code: "major_shrinkage"
+            severity: .Warn
+            message: "Patch shrinks skill from $before_chars to $after_chars chars; verify no steps were dropped accidentally."
+            excerpt: .None
+        })
+    }
+    report
+}

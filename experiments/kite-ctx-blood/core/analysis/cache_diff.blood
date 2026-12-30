@@ -1,0 +1,464 @@
+namespace kite_ctx.core.analysis
+
+// Pure cache prefix diff & mid-stream rewrite attribution.
+// Directory scanning (`analyze_cache_diff_dir`) lives in Wave 3 runtime;
+// this module provides all pure classification, divergence, and attribution logic.
+
+/// High-level classification of an adjacent request pair.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PairCategory {
+    PureAppend
+    MidStreamRewrite
+    PrefixStableMiss
+}
+
+/// Sub-classification when a request pair preserves its message prefix.
+@derive(Copy, Eq, Show, std.Json)
+pub enum AppendKind {
+    Strict
+    JsonTail
+    TailFields
+}
+
+/// Attribution of a mid-stream rewrite between incoming host payload and runtime transforms.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DiffAttribution {
+    Runtime
+    Host
+    Both
+    Unknown
+}
+
+/// First byte-level and message-level divergence location between two request bodies.
+@derive(Eq, Show, std.Json)
+pub struct DivergenceDetail {
+    pub offset: u64
+    pub message_index: Option<u64>
+    pub before_snippet: str
+    pub after_snippet: str
+}
+
+/// Diff result for one adjacent request pair `(i, i + 1)`.
+@derive(Eq, Show, std.Json)
+pub struct RequestPairDiff {
+    pub index: u64
+    pub category: PairCategory
+    pub append_kind: Option<AppendKind>
+    pub attribution: DiffAttribution
+    pub divergence: Option<DivergenceDetail>
+    pub extra_bytes: i64
+}
+
+/// Summary report produced by `analyze_request_pairs`.
+@derive(Eq, Show, std.Json)
+pub struct CacheDiffReport {
+    pub dir: str
+    pub total_pairs: u64
+    pub pure_append: u64
+    pub mid_stream_rewrite: u64
+    pub prefix_stable_miss: u64
+    pub pairs: Vec<RequestPairDiff>
+}
+
+enum StructuralCheck {
+    PrefixIntact { kind: AppendKind }
+    MidStreamRewrite { message_index: Option<u64> }
+}
+
+/// Compares two adjacent serialized request bodies (`prev_json` -> `next_json`) and
+/// optional paired incoming bodies (`prev_in_json` -> `next_in_json`) to classify
+/// append stability vs mid-stream prefix rewrites.
+pub fn diff_request_pair(
+    prev_json: str,
+    next_json: str,
+    prev_in_json: Option<str>,
+    next_in_json: Option<str>,
+    index: u64,
+    low_cache_hit: bool,
+) -> RequestPairDiff {
+    let extra_bytes: i64 = next_json.len().to_i64() - prev_json.len().to_i64()
+
+    if next_json.len() >= prev_json.len() && next_json.starts_with(prev_json) {
+        let cat = if low_cache_hit {
+            PairCategory.PrefixStableMiss
+        } else {
+            PairCategory.PureAppend
+        }
+        return RequestPairDiff {
+            index: index
+            category: cat
+            append_kind: .Some(AppendKind.Strict)
+            attribution: DiffAttribution.Unknown
+            divergence: .None
+            extra_bytes: extra_bytes
+        }
+    }
+
+    let structural = inspect_json_pair(prev_json, next_json)
+    match structural {
+        StructuralCheck.PrefixIntact { kind } => {
+            let cat = if low_cache_hit {
+                PairCategory.PrefixStableMiss
+            } else {
+                PairCategory.PureAppend
+            }
+            RequestPairDiff {
+                index: index
+                category: cat
+                append_kind: .Some(kind)
+                attribution: DiffAttribution.Unknown
+                divergence: .None
+                extra_bytes: extra_bytes
+            }
+        }
+        StructuralCheck.MidStreamRewrite { message_index } => {
+            let offset = first_diverging_byte(prev_json, next_json)
+            let divergence = DivergenceDetail {
+                offset: offset
+                message_index: message_index
+                before_snippet: extract_snippet(prev_json, offset)
+                after_snippet: extract_snippet(next_json, offset)
+            }
+            let attribution = compute_attribution(prev_json, next_json, prev_in_json, next_in_json)
+            RequestPairDiff {
+                index: index
+                category: PairCategory.MidStreamRewrite
+                append_kind: .None
+                attribution: attribution
+                divergence: .Some(move divergence)
+                extra_bytes: extra_bytes
+            }
+        }
+    }
+}
+
+/// Analyze a sequence of adjacent `(prev_json, next_json)` request body pairs.
+pub fn analyze_request_pairs(pairs: Vec<(str, str)>) -> CacheDiffReport {
+    let empty_in: Vec<Option<(str, str)>> = []
+    analyze_request_pairs_with_incoming("", pairs, empty_in)
+}
+
+/// Analyze adjacent `(prev_json, next_json)` pairs with optional paired incoming snapshots.
+pub fn analyze_request_pairs_with_incoming(
+    dir: str,
+    req_pairs: Vec<(str, str)>,
+    in_pairs: Vec<Option<(str, str)>>,
+) -> CacheDiffReport {
+    let results: Vec<RequestPairDiff> = []
+    let pure_append: u64 = 0u64
+    let mid_stream_rewrite: u64 = 0u64
+    let prefix_stable_miss: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < req_pairs.len() {
+        let pair = req_pairs.get_view(idx)
+        let .Some(p) = pair else { break }
+        let prev_in: Option<str> = .None
+        let next_in: Option<str> = .None
+        if idx < in_pairs.len() {
+            if in_pairs.get_view(idx) is .Some(opt_pair) {
+                if opt_pair is .Some(ip) {
+                    prev_in = .Some(ip.0.clone())
+                    next_in = .Some(ip.1.clone())
+                }
+            }
+        }
+        let diff = diff_request_pair(p.0, p.1, prev_in, next_in, idx, false)
+        match diff.category {
+            PairCategory.PureAppend => { pure_append += 1u64 }
+            PairCategory.MidStreamRewrite => { mid_stream_rewrite += 1u64 }
+            PairCategory.PrefixStableMiss => { prefix_stable_miss += 1u64 }
+        }
+        results.push(move diff)
+        idx += 1u64
+    }
+
+    CacheDiffReport {
+        dir: dir.clone()
+        total_pairs: results.len()
+        pure_append: pure_append
+        mid_stream_rewrite: mid_stream_rewrite
+        prefix_stable_miss: prefix_stable_miss
+        pairs: move results
+    }
+}
+
+/// Return the byte offset of the first differing byte between `a` and `b`,
+/// or `min(a.len(), b.len())` when one is a prefix of the other.
+pub fn first_diverging_byte(a: str, b: str) -> u64 {
+    let common = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < common {
+        if a.byte(i) != b.byte(i) {
+            return i
+        }
+        i += 1u64
+    }
+    common
+}
+
+/// Extract a UTF-8 safe window around `offset` (`offset - 24` .. `offset + 56`).
+pub fn extract_snippet(text: str, offset: u64) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let n = text.len()
+    let raw_start = if offset > 24u64 { offset - 24u64 } else { 0u64 }
+    let start = if raw_start < n { raw_start } else { n }
+    while start < n && !text.is_char_boundary(start) {
+        start += 1u64
+    }
+    let raw_end = offset + 56u64
+    let end = if raw_end < n { raw_end } else { n }
+    end = text.floor_char_boundary(end)
+    if start >= end {
+        return ""
+    }
+    let s: view str = text[start..end]
+    s.clone()
+}
+
+fn compute_attribution(
+    prev_out: str,
+    next_out: str,
+    prev_in_opt: Option<str>,
+    next_in_opt: Option<str>,
+) -> DiffAttribution {
+    let .Some(pi) = prev_in_opt else { return DiffAttribution.Unknown }
+    let .Some(ni) = next_in_opt else { return DiffAttribution.Unknown }
+
+    let in_strict = ni.len() >= pi.len() && ni.starts_with(pi)
+    let in_rewrote = if in_strict {
+        false
+    } else {
+        match inspect_json_pair(pi, ni) {
+            StructuralCheck.MidStreamRewrite { message_index: _ } => true
+            StructuralCheck.PrefixIntact { kind: _ } => false
+        }
+    }
+
+    if !in_rewrote {
+        return DiffAttribution.Runtime
+    }
+    if incoming_matches_outgoing_divergence(pi, ni, prev_out, next_out) {
+        return DiffAttribution.Host
+    }
+    DiffAttribution.Both
+}
+
+fn try_parse_json(s: str) -> Option<std.json.Value> {
+    try {
+        Option.Some(std.json.Value.parse(s)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+}
+
+fn json_eq_view(a: view std.json.Value, b: view std.json.Value) -> bool {
+    match a {
+        std.json.Value.Null => {
+            match b {
+                std.json.Value.Null => true
+                _ => false
+            }
+        }
+        std.json.Value.Bool { value: av } => {
+            match b {
+                std.json.Value.Bool { value: bv } => av == bv
+                _ => false
+            }
+        }
+        std.json.Value.Number { value: av } => {
+            match b {
+                std.json.Value.Number { value: bv } => av == bv
+                _ => false
+            }
+        }
+        std.json.Value.Str { value: av } => {
+            match b {
+                std.json.Value.Str { value: bv } => av == bv
+                _ => false
+            }
+        }
+        std.json.Value.List { items: ai } => {
+            match b {
+                std.json.Value.List { items: bi } => {
+                    if ai.len() != bi.len() {
+                        return false
+                    }
+                    let i: u64 = 0u64
+                    while i < ai.len() {
+                        if !json_eq_view(ai[i], bi[i]) {
+                            return false
+                        }
+                        i += 1u64
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+        std.json.Value.Object { keys: ak, values: av } => {
+            match b {
+                std.json.Value.Object { keys: bk, values: bv } => {
+                    if ak.len() != bk.len() {
+                        return false
+                    }
+                    let i: u64 = 0u64
+                    while i < ak.len() {
+                        let k = ak[i]
+                        let .Some(vb) = b.get_view(k) else { return false }
+                        if !json_eq_view(av[i], vb) {
+                            return false
+                        }
+                        i += 1u64
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+    }
+}
+
+fn opt_json_eq(a: Option<view std.json.Value>, b: Option<view std.json.Value>) -> bool {
+    match a {
+        .None => {
+            match b {
+                .None => true
+                .Some(_) => false
+            }
+        }
+        .Some(av) => {
+            match b {
+                .None => false
+                .Some(bv) => json_eq_view(av, bv)
+            }
+        }
+    }
+}
+
+fn inspect_json_pair(prev_json: str, next_json: str) -> StructuralCheck {
+    let .Some(prev_val) = try_parse_json(prev_json) else {
+        return StructuralCheck.MidStreamRewrite { message_index: .None }
+    }
+    let .Some(next_val) = try_parse_json(next_json) else {
+        return StructuralCheck.MidStreamRewrite { message_index: .None }
+    }
+
+    if !prev_val.is_object() || !next_val.is_object() {
+        return StructuralCheck.MidStreamRewrite { message_index: .None }
+    }
+
+    // Prefix-critical fields (`system`, `tools`) must remain identical.
+    if !opt_json_eq(prev_val.get_view("system"), next_val.get_view("system")) {
+        return StructuralCheck.MidStreamRewrite { message_index: .None }
+    }
+    if !opt_json_eq(prev_val.get_view("tools"), next_val.get_view("tools")) {
+        return StructuralCheck.MidStreamRewrite { message_index: .None }
+    }
+
+    let .Some(prev_msgs_v) = prev_val.get_view("messages") else {
+        return StructuralCheck.MidStreamRewrite { message_index: .None }
+    }
+    let .Some(next_msgs_v) = next_val.get_view("messages") else {
+        return StructuralCheck.MidStreamRewrite { message_index: .None }
+    }
+    if !prev_msgs_v.is_array() || !next_msgs_v.is_array() {
+        return StructuralCheck.MidStreamRewrite { message_index: .None }
+    }
+
+    let prev_len = prev_msgs_v.len()
+    let next_len = next_msgs_v.len()
+    let common = if prev_len < next_len { prev_len } else { next_len }
+    let i: u64 = 0u64
+    while i < common {
+        let .Some(pm) = prev_msgs_v.at_view(i) else {
+            return StructuralCheck.MidStreamRewrite { message_index: .Some(i) }
+        }
+        let .Some(nm) = next_msgs_v.at_view(i) else {
+            return StructuralCheck.MidStreamRewrite { message_index: .Some(i) }
+        }
+        if !json_eq_view(pm, nm) {
+            return StructuralCheck.MidStreamRewrite { message_index: .Some(i) }
+        }
+        i += 1u64
+    }
+
+    if next_len < prev_len {
+        return StructuralCheck.MidStreamRewrite { message_index: .Some(next_len) }
+    }
+
+    // Messages prefix is intact; check whether only `messages` grew or tail fields changed.
+    let non_msg_equal = objects_equal_except_messages(prev_val, next_val)
+    if non_msg_equal {
+        return StructuralCheck.PrefixIntact { kind: AppendKind.JsonTail }
+    }
+    StructuralCheck.PrefixIntact { kind: AppendKind.TailFields }
+}
+
+fn objects_equal_except_messages(prev_val: view std.json.Value, next_val: view std.json.Value) -> bool {
+    match prev_val {
+        std.json.Value.Object { keys: pk, values: pv } => {
+            match next_val {
+                std.json.Value.Object { keys: nk, values: nv } => {
+                    if pk.len() != nk.len() {
+                        return false
+                    }
+                    let i: u64 = 0u64
+                    while i < pk.len() {
+                        let k = pk[i]
+                        if k != "messages" {
+                            let .Some(vb) = next_val.get_view(k) else { return false }
+                            if !json_eq_view(pv[i], vb) {
+                                return false
+                            }
+                        }
+                        i += 1u64
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+fn incoming_matches_outgoing_divergence(
+    prev_in: str,
+    next_in: str,
+    prev_out: str,
+    next_out: str,
+) -> bool {
+    let in_idx: Option<u64> = match inspect_json_pair(prev_in, next_in) {
+        StructuralCheck.MidStreamRewrite { message_index } => message_index
+        StructuralCheck.PrefixIntact { kind: _ } => { return false }
+    }
+    let out_idx: Option<u64> = match inspect_json_pair(prev_out, next_out) {
+        StructuralCheck.MidStreamRewrite { message_index } => message_index
+        StructuralCheck.PrefixIntact { kind: _ } => { return false }
+    }
+    if in_idx != out_idx {
+        return false
+    }
+
+    // Verify whether outgoing introduced additional `system` mutations outside incoming rewrite.
+    if try_parse_json(prev_in) is .Some(pi) {
+        if try_parse_json(next_in) is .Some(ni) {
+            if try_parse_json(prev_out) is .Some(po) {
+                if try_parse_json(next_out) is .Some(no) {
+                    if pi.is_object() && ni.is_object() && po.is_object() && no.is_object() {
+                        let in_sys_changed = !opt_json_eq(pi.get_view("system"), ni.get_view("system"))
+                        let out_sys_changed = !opt_json_eq(po.get_view("system"), no.get_view("system"))
+                        if out_sys_changed && !in_sys_changed {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    true
+}

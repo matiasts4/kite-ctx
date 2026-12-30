@@ -1,0 +1,383 @@
+namespace kite_ctx.runtime.fs
+
+// Atomic file writes with Windows transient lock retry and path fence helpers.
+// Mirrors Rust `kite_ctx::atomic_fs`.
+
+priv const MAX_WIN32_CLEAN_LEN: u64 = 240u64
+priv const RENAME_MAX_RETRIES: u64 = 5u64
+
+priv fn rename_backoff_ms(attempt: u64) -> i64 {
+    if attempt == 0u64 { return 5i64 }
+    if attempt == 1u64 { return 10i64 }
+    if attempt == 2u64 { return 20i64 }
+    if attempt == 3u64 { return 40i64 }
+    80i64
+}
+
+priv fn is_transient_lock_error(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .Denied => true
+        .NotPermitted => true
+        .Other { code } => code == 5i32 || code == 32i32 || code == 33i32
+        _ => false
+    }
+}
+
+priv fn io_err(prefix: str, e: std.sys.IoError) -> kite_ctx.core.CtxError {
+    kite_ctx.core.CtxError.Io { message: "$prefix (${e.path}): ${e.kind}" }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_sep(b: u8) -> bool {
+    b == 47u8 || b == 92u8
+}
+
+/// Detect Win32 path-aliasing segments ending in `.` or `' '` (ignoring `"."` and `".."`).
+pub fn raw_win32_trailing_dot_or_space_segment(raw: str) -> Option<str> {
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_sep(raw.byte(i)) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && !is_sep(raw.byte(i)) {
+            i += 1u64
+        }
+        if i > start {
+            let seg: view str = raw[start..i]
+            if seg != "." && seg != ".." {
+                let last = raw.byte(i - 1u64)
+                if last == 46u8 || last == 32u8 {
+                    return .Some(seg.to_owned())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Strip Windows verbatim prefixes (`\\?\` and `\\?\UNC\`) when safe.
+pub fn strip_verbatim_prefix(path: str, enforce_len_limit: bool) -> str {
+    if path.starts_with("\\\\?\\UNC\\") {
+        let rest: view str = path[8u64..path.len()]
+        let out = "\\\\$rest"
+        if !enforce_len_limit || out.len() <= MAX_WIN32_CLEAN_LEN {
+            return out
+        }
+        return path.clone()
+    }
+    if path.starts_with("\\\\?\\") {
+        let out: view str = path[4u64..path.len()]
+        if !enforce_len_limit || out.len() <= MAX_WIN32_CLEAN_LEN {
+            return out.to_owned()
+        }
+        return path.clone()
+    }
+    path.clone()
+}
+
+/// Canonicalize `path` and safely strip Windows `\\?\` / `\\?\UNC\` verbatim prefixes
+/// when the resulting path fits within 240 chars.
+pub fn canonicalize_clean(path: str) -> str needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let canon = std.sys.Fs.resolve(path) catch {
+        e => fail kite_ctx.core.CtxError.Io { message: "cannot resolve $path: ${e.kind}" }
+    }
+    strip_verbatim_prefix(canon, true)
+}
+
+/// Atomically write raw bytes to `path` via a unique sibling temp file + sync + rename,
+/// retrying transient Windows sharing/access errors with exponential backoff (5..80ms).
+pub fn atomic_write_bytes(path: str, content: [u8]) needs { std.sys.Fs, std.sys.Clock } fails { kite_ctx.core.CtxError } {
+    let flavor = std.path.host_flavor()
+    let base_name = std.path.file_name_in(flavor, path) catch {
+        NotFound => fail kite_ctx.core.CtxError.InvalidInput { message: "target path must include a file name: $path" }
+    }
+    if base_name.is_empty() {
+        fail kite_ctx.core.CtxError.InvalidInput { message: "target path must include a file name: $path" }
+    }
+
+    if raw_win32_trailing_dot_or_space_segment(path) is .Some(bad) {
+        fail kite_ctx.core.CtxError.InvalidInput {
+            message: "invalid Windows path segment with trailing dot or space: '$bad'"
+        }
+    }
+
+    let parent = match std.path.parent_view_in(flavor, path) {
+        .Some(p) => {
+            if p.is_empty() { "." } else { p.to_owned() }
+        }
+        .None => "."
+    }
+    std.sys.Fs.make_dir_all(parent) catch {
+        e => fail io_err("cannot create parent dir", e)
+    }
+
+    let (pid, seed) = std.sys.Fs.temp_seed(base_name)
+    let tmp_path = ""
+    let opened = false
+    let attempt_tmp: u64 = 0u64
+
+    while attempt_tmp < 8u64 && !opened {
+        let now_ns = std.sys.Clock.wall().ns
+        let seq = seed + attempt_tmp + (now_ns & 0xFFFFi64).to_u64()
+        let candidate = std.path.join_in(flavor, parent, ".$base_name.$pid.$seq.tmp")
+        let exists = std.sys.Fs.exists(candidate) catch { _ => false }
+        if exists {
+            attempt_tmp += 1u64
+            continue
+        }
+        let fd = std.sys.Fs.open(candidate, std.sys.OpenHow.ReadWriteCreateNew) catch {
+            e => {
+                if e.kind is .Exists {
+                    attempt_tmp += 1u64
+                    continue
+                }
+                fail io_err("cannot create temp file", e)
+            }
+        }
+        let write_failed: Option<kite_ctx.core.CtxError> = .None
+        let write_ok = true
+        std.sys.Fs.write_all(fd, content) catch {
+            e => {
+                write_failed = .Some(io_err("cannot write temp file", e))
+                write_ok = false
+            }
+        }
+        if write_ok {
+            std.sys.Fs.sync(fd, .Ordered) catch { _ => () }
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if write_failed is .Some(err) {
+            std.sys.Fs.remove(candidate) catch { _ => () }
+            fail err
+        }
+        tmp_path = candidate
+        opened = true
+    }
+
+    if !opened {
+        fail kite_ctx.core.CtxError.Io { message: "failed to allocate unique temporary file for $path" }
+    }
+
+    let r_attempt: u64 = 0u64
+    while r_attempt < RENAME_MAX_RETRIES {
+        let done = false
+        let fatal: Option<kite_ctx.core.CtxError> = .None
+        std.sys.Fs.rename(tmp_path, path) catch {
+            e => {
+                if is_transient_lock_error(e) {
+                    std.sys.Clock.sleep(std.time.millis(rename_backoff_ms(r_attempt)))
+                } else {
+                    fatal = .Some(io_err("cannot rename temp file", e))
+                }
+            }
+        }
+        if fatal is .Some(err) {
+            std.sys.Fs.remove(tmp_path) catch { _ => () }
+            fail err
+        }
+        let still_there = std.sys.Fs.exists(tmp_path) catch { _ => false }
+        if !still_there {
+            done = true
+        }
+        if done {
+            return
+        }
+        r_attempt += 1u64
+    }
+
+    // Final attempt
+    std.sys.Fs.rename(tmp_path, path) catch {
+        e => {
+            std.sys.Fs.remove(tmp_path) catch { _ => () }
+            fail io_err("cannot rename temp file", e)
+        }
+    }
+}
+
+/// Atomically write UTF-8 text to `path`.
+pub fn atomic_write_text(path: str, text: str) needs { std.sys.Fs, std.sys.Clock } fails { kite_ctx.core.CtxError } {
+    atomic_write_bytes(path, std.bytes.of_str(text).view_of())?
+}
+
+/// Alias matching Rust `kite_ctx::atomic_fs::write_atomic_safe`.
+pub fn write_atomic_safe(path: str, content: [u8]) needs { std.sys.Fs, std.sys.Clock } fails { kite_ctx.core.CtxError } {
+    atomic_write_bytes(path, content)?
+}
+
+priv fn is_drive_relative(raw: str) -> bool {
+    if raw.len() < 2u64 {
+        return false
+    }
+    if !is_ascii_alpha(raw.byte(0u64)) || raw.byte(1u64) != 58u8 {
+        return false
+    }
+    if raw.len() == 2u64 {
+        return true
+    }
+    !is_sep(raw.byte(2u64))
+}
+
+priv fn split_segments(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_sep(raw.byte(i)) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && !is_sep(raw.byte(i)) {
+            i += 1u64
+        }
+        if i > start {
+            out.push(raw[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn pop_path_parent(flavor: std.path.PathFlavor, cur: str) -> Option<str> {
+    match std.path.parent_view_in(flavor, cur) {
+        .Some(p) => {
+            if p.len() == cur.len() {
+                .None
+            } else if p.is_empty() {
+                .None
+            } else {
+                .Some(p.to_owned())
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn norm_for_root_cmp(flavor: std.path.PathFlavor, p: str) -> str {
+    let s = strip_verbatim_prefix(p, false)
+    let n = std.path.normalize_in(flavor, s)
+    if flavor is .Windows {
+        let slashed = n.replace("\\", "/")
+        std.text.ascii_lower_str(slashed)
+    } else {
+        n
+    }
+}
+
+/// Verify that `candidate` stays confined inside `root` by resolving existing segments
+/// eagerly step-by-step, rejecting `..` escapes, drive-relative paths, and Win32
+/// trailing-dot/space aliasing segments.
+pub fn check_path_within_root(
+    root: str,
+    candidate: str,
+    allow_missing_leaf: bool
+) -> str needs { std.sys.Fs } fails { kite_ctx.core.CtxError } {
+    let flavor = std.path.host_flavor()
+    if allow_missing_leaf || flavor is .Windows {
+        if raw_win32_trailing_dot_or_space_segment(candidate) is .Some(bad) {
+            fail kite_ctx.core.CtxError.InvalidInput {
+                message: "path segment '$bad' ends with a trailing dot or space"
+            }
+        }
+    }
+
+    let canon_root = canonicalize_clean(root)?
+    let cmp_root = norm_for_root_cmp(flavor, canon_root)
+
+    let cur = ""
+    let rest_raw = ""
+    if std.path.is_abs_in(flavor, candidate) {
+        let wp = std.path.parse_win_prefix(std.bytes.of_str(candidate).view_of())
+        if flavor is .Windows && wp.root_end > 0u64 {
+            cur = candidate[0u64..wp.root_end].clone()
+            rest_raw = candidate[wp.root_end..candidate.len()].clone()
+        } else if candidate.starts_with("/") {
+            cur = "/"
+            rest_raw = candidate[1u64..candidate.len()].clone()
+        } else {
+            rest_raw = candidate.clone()
+        }
+    } else {
+        if is_drive_relative(candidate) {
+            fail kite_ctx.core.CtxError.InvalidInput {
+                message: "drive-relative paths are not permitted: $candidate"
+            }
+        }
+        cur = canon_root.clone()
+        rest_raw = candidate.clone()
+    }
+
+    let segs = split_segments(rest_raw)
+    for seg in segs {
+        if seg == "." {
+            continue
+        }
+        if seg == ".." {
+            let exists = std.sys.Fs.exists(cur) catch { _ => false }
+            if exists {
+                cur = canonicalize_clean(cur)?
+            }
+            match pop_path_parent(flavor, cur) {
+                .Some(parent) => { cur = parent }
+                .None => {
+                    fail kite_ctx.core.CtxError.InvalidInput {
+                        message: "path escapes root $canon_root via '..'"
+                    }
+                }
+            }
+            continue
+        }
+
+        cur = std.path.join_in(flavor, cur, seg)
+        let stat_ok = true
+        let is_not_found = false
+        let _ = std.sys.Fs.lstat(cur) catch {
+            e => {
+                stat_ok = false
+                if e.kind is .NotFound {
+                    is_not_found = true
+                } else {
+                    fail io_err("cannot inspect path", e)
+                }
+                std.sys.Stat {
+                    kind: .Other
+                    len: 0u64
+                    modified: std.time.Timestamp { ns: 0i64 }
+                    inode: 0u64
+                }
+            }
+        }
+        if stat_ok {
+            cur = canonicalize_clean(cur)?
+        } else if is_not_found && !allow_missing_leaf {
+            fail kite_ctx.core.CtxError.NotFound {
+                message: "path does not exist: $cur"
+            }
+        }
+    }
+
+    if !allow_missing_leaf {
+        cur = canonicalize_clean(cur)?
+    }
+
+    let cmp_cur = norm_for_root_cmp(flavor, cur)
+    let root_trim = if cmp_root.ends_with("/") && cmp_root.len() > 1u64 {
+        cmp_root[0u64..cmp_root.len() - 1u64].clone()
+    } else {
+        cmp_root.clone()
+    }
+    let within = cmp_cur == root_trim || (
+        cmp_cur.starts_with(root_trim) && (
+            root_trim == "/" || (cmp_cur.len() > root_trim.len() && cmp_cur.byte(root_trim.len()) == 47u8)
+        )
+    )
+    if !within {
+        fail kite_ctx.core.CtxError.InvalidInput {
+            message: "path '$cur' escapes workspace root '$canon_root'"
+        }
+    }
+    cur
+}

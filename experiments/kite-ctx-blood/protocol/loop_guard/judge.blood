@@ -1,0 +1,204 @@
+namespace kite_ctx.protocol.loop_guard
+
+/// Stale timeout in seconds before an unanswered pending judge call is cleared.
+pub const JUDGE_STALE_TIMEOUT_SECS: i64 = 300i64
+
+/// Initial backoff gap (in tool-call turns) after a `productive` judge verdict.
+pub const JUDGE_BACKOFF_INITIAL: u64 = 5u64
+
+/// Linear backoff step size (5 -> 10 -> 15 -> 20).
+pub const JUDGE_BACKOFF_STEP: u64 = 5u64
+
+/// Maximum backoff gap (in tool-call turns) between judge evaluations.
+pub const JUDGE_BACKOFF_MAX: u64 = 20u64
+
+/// System prompt for the Tier-1 stuck-loop classifier.
+pub const STUCK_JUDGE_SYSTEM: str = "You are a concise runtime loop classifier for a coding agent.\nGiven ONLY a leakage-safe digest of recent tool calls, error-signature hashes, and repository envelope, decide whether the agent is stuck in a unproductive failure spiral or making genuine progress.\nRespond with strict JSON ONLY:\n{\"stuck\": true|false|null, \"confidence\": 0.0..1.0, \"reason\": \"short_snake_case\", \"nudge_override\": null|\"optional 1-2 sentence redirect\"}\nNever instruct the agent to stop, finish, or give up; if stuck, suggest a concrete alternative hypothesis."
+
+/// System prompt for an optional redirect-nudge writer.
+pub const NUDGE_WRITER_SYSTEM: str = "Write a 1-2 sentence redirect note for a coding agent that is repeating the same failing edit/test cycle.\nMirror the agent's own recent files and failure pattern from the digest without leaking any code or secrets, and ask for a materially different hypothesis. Never tell the agent to stop or abort."
+
+/// Structured verdict returned by a loop judge evaluation.
+@derive(Show, std.Json)
+pub struct JudgeVerdict {
+    pub stuck: Option<bool>
+    pub confidence: f64
+    pub reason: str
+    pub nudge_override: Option<str>
+    pub effective_tokens: f64
+}
+
+/// Create a default inconclusive `JudgeVerdict`.
+pub fn JudgeVerdict.default() -> JudgeVerdict {
+    JudgeVerdict {
+        stuck: .None
+        confidence: 0.0
+        reason: ""
+        nudge_override: .None
+        effective_tokens: 0.0
+    }
+}
+
+/// Prompt payload passed to a Tier-1 judge backend.
+@derive(Eq, Show, std.Json)
+pub struct JudgePrompt {
+    pub system: str
+    pub user: str
+}
+
+/// Build a stuck-classifier prompt from a leakage-safe `SpiralState` digest.
+pub fn JudgePrompt.for_stuck_judge(state: SpiralState, envelope: Option<f64>, recent_n: u64) -> JudgePrompt {
+    let digest = state.recent_digest(recent_n, envelope)
+    JudgePrompt {
+        system: STUCK_JUDGE_SYSTEM
+        user: "Recent turn digest:\n$digest"
+    }
+}
+
+/// Build a nudge-writer prompt from a leakage-safe `SpiralState` digest.
+pub fn JudgePrompt.for_nudge_writer(state: SpiralState, envelope: Option<f64>, recent_n: u64) -> JudgePrompt {
+    let digest = state.recent_digest(recent_n, envelope)
+    JudgePrompt {
+        system: NUDGE_WRITER_SYSTEM
+        user: "Recent turn digest:\n$digest"
+    }
+}
+
+/// Offline no-op judge evaluation that always returns an inconclusive verdict (`stuck: None`).
+pub fn noop_judge_evaluate(_prompt: JudgePrompt) -> JudgeVerdict {
+    JudgeVerdict.default()
+}
+
+/// Advance linear backoff (`5 -> 10 -> 15 -> 20`, capped at `20`).
+pub fn next_judge_gap(current_gap: u64) -> u64 {
+    if current_gap < JUDGE_BACKOFF_INITIAL {
+        JUDGE_BACKOFF_INITIAL
+    } else {
+        let next = current_gap + JUDGE_BACKOFF_STEP
+        if next > JUDGE_BACKOFF_MAX { JUDGE_BACKOFF_MAX } else { next }
+    }
+}
+
+/// Return `true` if a pending judge request started at `started_at` has exceeded `JUDGE_STALE_TIMEOUT_SECS`.
+pub fn is_judge_stale(started_at: i64, now_secs: i64) -> bool {
+    let elapsed = if started_at > 0i64 && now_secs < std.i64.MIN + started_at {
+        std.i64.MIN
+    } else if started_at < 0i64 && now_secs > std.i64.MAX + started_at {
+        std.i64.MAX
+    } else {
+        now_secs - started_at
+    }
+    elapsed >= JUDGE_STALE_TIMEOUT_SECS
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn extract_json_object(input: str) -> Option<str> {
+    let start = try {
+        input.find("{")?
+    } catch {
+        NotFound => {
+            return .None
+        }
+    }
+    let end: u64 = input.len()
+    let i = input.len()
+    let found_end = false
+    while i > start {
+        if input.byte(i - 1u64) == '}' {
+            end = i - 1u64
+            found_end = true
+            break
+        }
+        i -= 1u64
+    }
+    if found_end && end >= start {
+        .Some(input[start..(end + 1u64)].clone())
+    } else {
+        .None
+    }
+}
+
+/// Parse a raw JSON (or fenced markdown JSON) judge response into `JudgeVerdict`.
+/// Fails open (`stuck: None`) on malformed output so judge parse errors never crash or block a turn.
+pub fn parse_judge_verdict(raw: str) -> JudgeVerdict {
+    let trimmed = raw.trim()
+    let json_slice = match extract_json_object(trimmed) {
+        .Some(s) => s
+        .None => trimmed
+    }
+
+    let val = try {
+        std.json.Value.parse(json_slice)?
+    } catch {
+        std.json.Bad { .. } => {
+            return JudgeVerdict {
+                stuck: .None
+                confidence: 0.0
+                reason: "malformed_judge_output"
+                nudge_override: .None
+                effective_tokens: 0.0
+            }
+        }
+    }
+
+    if !val.is_object() {
+        return JudgeVerdict {
+            stuck: .None
+            confidence: 0.0
+            reason: "malformed_judge_output"
+            nudge_override: .None
+            effective_tokens: 0.0
+        }
+    }
+
+    let stuck: Option<bool> = match val.get_view("stuck") {
+        .Some(v) => v.as_bool()
+        .None => .None
+    }
+    let confidence: f64 = match val.get_view("confidence") {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => clamp_f64(f, 0.0, 1.0)
+            .None => 0.0
+        }
+        .None => 0.0
+    }
+    let reason: str = match val.get_view("reason") {
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => s.to_owned().trim()
+            .None => ""
+        }
+        .None => ""
+    }
+    let nudge_override: Option<str> = match val.get_view("nudge_override") {
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => {
+                let t = s.to_owned().trim()
+                if t.is_empty() { .None } else { .Some(move t) }
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+    let effective_tokens: f64 = match val.get_view("effective_tokens") {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => max_f64(f, 0.0)
+            .None => 0.0
+        }
+        .None => 0.0
+    }
+
+    JudgeVerdict {
+        stuck: stuck
+        confidence: confidence
+        reason: reason
+        nudge_override: nudge_override
+        effective_tokens: effective_tokens
+    }
+}

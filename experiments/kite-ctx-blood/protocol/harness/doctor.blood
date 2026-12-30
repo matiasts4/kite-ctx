@@ -1,0 +1,341 @@
+namespace kite_ctx.protocol.harness
+
+// Read-only diagnostic health checks for the Kite Multi-Host Harness Manager (`kite harness doctor`).
+
+/// Run 100% read-only diagnostic checks across installed hosts, rule token budgets,
+/// legacy external memory split-brain status, lifecycle hooks, memory DB health snapshot,
+/// and transactional backup store health.
+pub fn run_harness_doctor(
+    home: str,
+    memory_health: HarnessMemoryHealth,
+) -> HarnessDoctorReport needs { HarnessFs } {
+    let detected_hosts = detect_installed_hosts(home)
+    let empty_overrides: Map<str, Option<str>> = Map.new<str, Option<str>>()
+    let rule_budgets: Vec<HostRuleBudget> = Vec.new<HostRuleBudget>()
+    for host in detected_hosts {
+        rule_budgets.push(compute_host_rule_budget(host, home, empty_overrides))
+    }
+
+    let kite_home = fs_join(home, ".kite")
+    let checks: Vec<HarnessDoctorCheck> = [
+        check_kite_memory_mcp_wired(detected_hosts, home),
+        check_split_brain_external_memory(detected_hosts, home),
+        check_always_on_rule_budget(rule_budgets),
+        check_hooks_installed(detected_hosts, home),
+        check_memory_db_health(memory_health),
+        check_backup_store_health(kite_home),
+    ]
+
+    let ok = true
+    for c in checks {
+        if c.status == "fail" {
+            ok = false
+            break
+        }
+    }
+
+    HarnessDoctorReport {
+        ok: ok
+        detected_hosts: detected_hosts
+        rule_budgets: move rule_budgets
+        checks: move checks
+    }
+}
+
+/// Format a human-readable diagnostic summary for `kite harness doctor`.
+pub fn format_harness_doctor_text(report: HarnessDoctorReport) -> str {
+    let overall = if report.ok { "OK" } else { "FAILED" }
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("kite harness doctor [$overall] (${report.detected_hosts.len()} host(s) detected)")
+    for check in report.checks {
+        let status_up = std.text.ascii_upper_str(check.status)
+        lines.push("[$status_up] ${check.name} (${check.latency_ms} ms): ${check.detail}")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn check_kite_memory_mcp_wired(
+    hosts: Vec<HarnessHost>,
+    home: str,
+) -> HarnessDoctorCheck needs { HarnessFs } {
+    if hosts.is_empty() {
+        return HarnessDoctorCheck {
+            name: "kite_memory_mcp_wired"
+            status: "warn"
+            latency_ms: 0u64
+            detail: "no coding-agent host directories detected under home"
+        }
+    }
+
+    let wired: Vec<str> = Vec.new<str>()
+    let missing: Vec<str> = Vec.new<str>()
+    for host in hosts {
+        if host_has_kite_memory_mcp(host, home) {
+            wired.push(harness_host_display_name(host))
+        } else {
+            missing.push(harness_host_display_name(host))
+        }
+    }
+
+    if missing.is_empty() {
+        let joined = std.text.join(wired, ", ")
+        HarnessDoctorCheck {
+            name: "kite_memory_mcp_wired"
+            status: "ok"
+            latency_ms: 0u64
+            detail: "kite-memory MCP wired on all ${wired.len()} detected host(s) ($joined)"
+        }
+    } else {
+        let joined = std.text.join(missing, ", ")
+        HarnessDoctorCheck {
+            name: "kite_memory_mcp_wired"
+            status: "warn"
+            latency_ms: 0u64
+            detail: "wired on ${wired.len()}/${hosts.len()} host(s); missing kite-memory MCP on: $joined"
+        }
+    }
+}
+
+priv fn check_split_brain_external_memory(
+    hosts: Vec<HarnessHost>,
+    home: str,
+) -> HarnessDoctorCheck needs { HarnessFs } {
+    let duplicates: Vec<str> = Vec.new<str>()
+    for host in hosts {
+        let entries = find_legacy_external_memory_entries(host, home)
+        let hstr = harness_host_as_str(host)
+        for pair in entries {
+            let key = pair.1
+            duplicates.push("$hstr:$key")
+        }
+    }
+
+    if duplicates.is_empty() {
+        HarnessDoctorCheck {
+            name: "split_brain_external_memory"
+            status: "ok"
+            latency_ms: 0u64
+            detail: "no duplicate legacy external memory MCP entries detected"
+        }
+    } else {
+        let joined = std.text.join(duplicates, ", ")
+        HarnessDoctorCheck {
+            name: "split_brain_external_memory"
+            status: "warn"
+            latency_ms: 0u64
+            detail: "${duplicates.len()} legacy external memory MCP entry(ies) active ($joined) — run `kite harness migrate-memory` for reversible cutover"
+        }
+    }
+}
+
+priv fn check_always_on_rule_budget(budgets: Vec<HostRuleBudget>) -> HarnessDoctorCheck {
+    let over: Vec<str> = Vec.new<str>()
+    let warned: Vec<str> = Vec.new<str>()
+    let max_bytes: u64 = 0u64
+
+    for b in budgets {
+        if b.total_bytes > max_bytes {
+            max_bytes = b.total_bytes
+        }
+        let dname = harness_host_display_name(b.host)
+        if b.over_budget {
+            over.push("$dname (${b.total_bytes} B)")
+        } else if b.warning {
+            warned.push("$dname (${b.total_bytes} B)")
+        }
+    }
+
+    if !over.is_empty() {
+        let joined = std.text.join(over, ", ")
+        HarnessDoctorCheck {
+            name: "always_on_rule_budget"
+            status: "fail"
+            latency_ms: 0u64
+            detail: "over 40 KiB truncation budget: $joined"
+        }
+    } else if !warned.is_empty() {
+        let joined = std.text.join(warned, ", ")
+        HarnessDoctorCheck {
+            name: "always_on_rule_budget"
+            status: "warn"
+            latency_ms: 0u64
+            detail: "above 24 KiB warning cap: $joined"
+        }
+    } else {
+        HarnessDoctorCheck {
+            name: "always_on_rule_budget"
+            status: "ok"
+            latency_ms: 0u64
+            detail: "${budgets.len()} host(s) within budget (peak $max_bytes B <= $HOST_RULE_WARNING_BYTES B)"
+        }
+    }
+}
+
+priv fn check_hooks_installed(
+    hosts: Vec<HarnessHost>,
+    home: str,
+) -> HarnessDoctorCheck needs { HarnessFs } {
+    if hosts.is_empty() {
+        return HarnessDoctorCheck {
+            name: "hooks_installed"
+            status: "warn"
+            latency_ms: 0u64
+            detail: "no coding-agent host directories detected under home"
+        }
+    }
+
+    let installed: u64 = 0u64
+    let missing: Vec<str> = Vec.new<str>()
+    for host in hosts {
+        if host_has_kite_hooks(host, home) {
+            installed += 1u64
+        } else {
+            missing.push(harness_host_display_name(host))
+        }
+    }
+
+    if missing.is_empty() {
+        HarnessDoctorCheck {
+            name: "hooks_installed"
+            status: "ok"
+            latency_ms: 0u64
+            detail: "fail-open lifecycle hooks installed on all $installed detected host(s)"
+        }
+    } else {
+        let joined = std.text.join(missing, ", ")
+        HarnessDoctorCheck {
+            name: "hooks_installed"
+            status: "warn"
+            latency_ms: 0u64
+            detail: "hooks installed on $installed/${hosts.len()} host(s); missing on: $joined"
+        }
+    }
+}
+
+priv fn check_memory_db_health(mh: HarnessMemoryHealth) -> HarnessDoctorCheck {
+    if !mh.ok {
+        let msg = match mh.error {
+            .Some(e) => e
+            .None => "unknown error"
+        }
+        return HarnessDoctorCheck {
+            name: "memory_db_health"
+            status: "fail"
+            latency_ms: 0u64
+            detail: "memory DB inspection failed: $msg"
+        }
+    }
+    if !mh.missing_tables.is_empty() {
+        let joined = std.text.join(mh.missing_tables, ", ")
+        return HarnessDoctorCheck {
+            name: "memory_db_health"
+            status: "fail"
+            latency_ms: 0u64
+            detail: "missing core memory table(s): $joined"
+        }
+    }
+    if mh.schema_version < mh.required_schema_version
+        || mh.review_due > 0
+        || mh.pending_judgments > 0
+    {
+        HarnessDoctorCheck {
+            name: "memory_db_health"
+            status: "warn"
+            latency_ms: 0u64
+            detail: "schema v${mh.schema_version}, ${mh.active_observations} active observation(s), ${mh.review_due} due for review, ${mh.pending_judgments} pending judgment(s)"
+        }
+    } else {
+        HarnessDoctorCheck {
+            name: "memory_db_health"
+            status: "ok"
+            latency_ms: 0u64
+            detail: "schema v${mh.schema_version} healthy (${mh.active_observations} active observation(s), 0 pending judgments, 0 review due)"
+        }
+    }
+}
+
+priv fn check_backup_store_health(kite_home: str) -> HarnessDoctorCheck needs { HarnessFs } {
+    let root = fs_backups_root_dir(kite_home)
+    if !HarnessFs.exists(root) {
+        return HarnessDoctorCheck {
+            name: "backup_store_health"
+            status: "ok"
+            latency_ms: 0u64
+            detail: "backup store ready (0 backups created yet)"
+        }
+    }
+
+    let valid_backups: u64 = 0u64
+    let errors: Vec<str> = Vec.new<str>()
+
+    for dir in HarnessFs.list_dir(root) {
+        if !HarnessFs.is_dir(dir) {
+            continue
+        }
+        let manifest_path = fs_join(dir, "manifest.json")
+        let raw_opt: Option<str> = try {
+            let text = HarnessFs.read_file(manifest_path)?
+            .Some(move text)
+        } catch {
+            _ => .None
+        }
+        let raw = match raw_opt {
+            .Some(s) => s
+            .None => {
+                errors.push("$dir missing manifest.json")
+                continue
+            }
+        }
+        let manifest_opt: Option<BackupManifest> = try {
+            let m = std.json.decode<BackupManifest>(raw)?
+            .Some(move m)
+        } catch {
+            err => {
+                errors.push("$dir invalid manifest.json (${err.format()})")
+                .None
+            }
+        }
+        let manifest = match manifest_opt {
+            .Some(m) => m
+            .None => continue
+        }
+
+        let all_ok = true
+        for file in manifest.files {
+            if file.existed {
+                match file.backup_file {
+                    .Some(rel) => {
+                        if !HarnessFs.is_file(fs_join(dir, rel)) {
+                            errors.push("backup ${manifest.backup_id} missing artifact '$rel'")
+                            all_ok = false
+                        }
+                    }
+                    .None => {
+                        errors.push("backup ${manifest.backup_id} entry ${file.index} missing backup_file path")
+                        all_ok = false
+                    }
+                }
+            }
+        }
+        if all_ok {
+            valid_backups += 1u64
+        }
+    }
+
+    if errors.is_empty() {
+        HarnessDoctorCheck {
+            name: "backup_store_health"
+            status: "ok"
+            latency_ms: 0u64
+            detail: "$valid_backups valid transactional backup(s) verified"
+        }
+    } else {
+        let joined = std.text.join(errors, "; ")
+        HarnessDoctorCheck {
+            name: "backup_store_health"
+            status: "fail"
+            latency_ms: 0u64
+            detail: "${errors.len()} backup integrity issue(s): $joined"
+        }
+    }
+}
